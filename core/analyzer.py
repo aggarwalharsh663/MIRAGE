@@ -55,8 +55,8 @@ def compare(manifest, tool_dir, events):
     rules = policy.build(manifest, tool_dir)
     rows = {}
     for event in events:
-        if event["event"] == "env_read":
-            continue  # env reads are judged by core/access_audit.py
+        if event["event"] in ("env_read", "runner_control"):
+            continue  # env reads are judged by core/access_audit.py; runner_control is supervisor metadata
         if event["event"] == "socket_connect":
             kind, subject = "network", policy.address(event["target"])
         elif event["event"] == "process_create":

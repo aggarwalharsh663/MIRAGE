@@ -1,78 +1,184 @@
 """Launches a tool in its own monitored process with a fake HOME.
 
+The child streams raw audit events over a per-run authenticated loopback pipe
+to this supervisor, which owns the authoritative log file and signs every
+entry into an HMAC-SHA256 integrity chain (core/evidence.py).
+
 Usage: python -m core.runner <tool folder> [key=value ...]
 """
+import hmac
 import json
 import os
+import re
+import secrets
+import socket
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
 import fake_env
 from config import BASE_DIR
+from core import evidence, proctree, redact
 from core.wrapper import RESULT_MARK
 
+_SENSITIVE_ENV_RE = re.compile(r"KEY|SECRET|TOKEN|PASSWORD|PASS|CRED|AUTH|COOKIE|PRIVATE", re.I)
+_ENV_ALLOWLIST = ("PATH", "SYSTEMROOT", "SYSTEMDRIVE", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL")
+
 LOG_DIR = BASE_DIR / "data" / "logs"
+_ALLOWED_EVENTS = frozenset({"file_open", "socket_connect", "process_create", "env_read"})
 
 
-def _new_events(log_path, events, on_event, home):
-    """Add complete log lines not seen yet."""
-    text = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
-    for line in text.split("\n")[:-1][len(events):]:
-        event = json.loads(line)
-        if event["event"] == "file_open":  # the temp home changes every run; show it as ~
-            event["target"] = event["target"].replace(os.path.normcase(os.path.realpath(home)), "~")
-        events.append(event)
-        if on_event:
-            on_event(events[-1])
+def _normalize_event(event: dict, home_norm: str) -> dict | None:
+    if not isinstance(event, dict):
+        return None
+    if event.get("event") not in _ALLOWED_EVENTS:
+        return None
+    if not isinstance(event.get("target"), str) or not isinstance(event.get("time"), str):
+        return None
+    out = dict(event)
+    if out["event"] == "file_open":
+        out["target"] = out["target"].replace(home_norm, "~")
+    return out
 
 
 def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
-             extra_env=None, fake_date=None, home_files=None, clean_env=False):
-    """on_event is called for each event. A policy (see core/policy.py) turns on blocking.
-
-    home_files: only create these decoy files in the fake home (None = all).
-    clean_env: give the tool only a few system variables, not your real environment.
-    """
+             extra_env=None, fake_date=None, home_files=None, clean_env=True):
+    """on_event is called for each event. A policy (see core/policy.py) turns on blocking."""
     base_resolved = BASE_DIR.resolve()
     tool_file = (base_resolved / tool_dir / "tool.py").resolve()
     if not tool_file.is_relative_to(base_resolved):
         raise ValueError(f"tool_dir escapes project directory: {tool_dir}")
     if not tool_file.is_file():
         raise FileNotFoundError(f"no tool at {tool_file}")
+    if isinstance(policy, dict) and policy.get("manifest_sha256"):
+        from core import policy as policy_mod
+        policy_mod.verify_manifest_integrity(tool_file.parent, policy["manifest_sha256"])
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     log_path = LOG_DIR / f"{tool_file.parent.parent.name}.{tool_file.parent.name}.{stamp}.jsonl"
 
     events = []
+    pending_callbacks = []
+    ev_lock = threading.Lock()
+    stop_accepting = threading.Event()
     home = fake_env.create(home_files)
+    home_norm = os.path.normcase(os.path.realpath(home))
+    exec_id = secrets.token_urlsafe(16)
+    sink_token = secrets.token_hex(16)
+    writer = evidence.EvidenceWriter(log_path, exec_id=exec_id)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(timeout + 2)
+    port = srv.getsockname()[1]
+
+    def _receive_events():
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            return
+        with conn:
+            fh = conn.makefile("r", encoding="utf-8", errors="replace")
+            auth_line = fh.readline().rstrip("\r\n")
+            if not hmac.compare_digest(auth_line, sink_token):
+                return
+            try:
+                for line in fh:
+                    if stop_accepting.is_set():
+                        break
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    try:
+                        parsed = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    norm_ev = _normalize_event(parsed, home_norm)
+                    if norm_ev is None or stop_accepting.is_set():
+                        continue
+                    writer.append(norm_ev)
+                    with ev_lock:
+                        events.append(norm_ev)
+                        pending_callbacks.append(norm_ev)
+            except OSError:
+                pass
+
+    def _flush_callbacks():
+        if not on_event:
+            return
+        with ev_lock:
+            batch = list(pending_callbacks)
+            pending_callbacks.clear()
+        for ev in batch:
+            on_event(ev)
+
+    recv_thread = threading.Thread(target=_receive_events, daemon=True)
+    recv_thread.start()
+
+    tree = None
+    timed_out = False
+    tree_clean = True
     try:
-        base = os.environ
         if clean_env:
-            keep = ("PATH", "SYSTEMROOT", "SYSTEMDRIVE", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL")
-            base = {k: os.environ[k] for k in keep if k in os.environ}
-        env = dict(base, HOME=str(home), USERPROFILE=str(home), MIRAGE_FAKE_HOME=str(home))
-        for secret_key in ("LLM_API_KEY", "MIRAGE_API_TOKEN"):
+            base = {k: os.environ[k] for k in _ENV_ALLOWLIST if k in os.environ}
+        else:
+            base = {k: v for k, v in os.environ.items() if not _SENSITIVE_ENV_RE.search(k)}
+        env = dict(
+            base,
+            HOME=str(home),
+            USERPROFILE=str(home),
+            MIRAGE_FAKE_HOME=str(home),
+            MIRAGE_EVENT_ADDR=f"127.0.0.1:{port}",
+            MIRAGE_EVENT_TOKEN=sink_token,
+        )
+        for secret_key in ("LLM_API_KEY", "MIRAGE_API_TOKEN", "MIRAGE_SESSION_SECRET", "MIRAGE_EVIDENCE_KEY"):
             env.pop(secret_key, None)
-        for name, value in (extra_env or {}).items():  # None removes a variable
+        for name, value in (extra_env or {}).items():
             env.pop(name, None) if value is None else env.update({name: value})
+        runtime_secrets = [sink_token]
+        for k in ("LLM_API_KEY", "MIRAGE_API_TOKEN", "MIRAGE_SESSION_SECRET", "MIRAGE_EVIDENCE_KEY"):
+            if os.environ.get(k):
+                runtime_secrets.append(os.environ[k])
+        for v in (extra_env or {}).values():
+            if isinstance(v, str) and v:
+                runtime_secrets.append(v)
+        tree = proctree.ProcessTree()
         proc = subprocess.Popen(
             [sys.executable, "-B", "-m", "core.wrapper",
-             str(tool_file), json.dumps(args or {}), str(log_path), json.dumps(policy), fake_date or ""],
-            cwd=BASE_DIR, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+             str(tool_file), json.dumps(args or {}), "-", json.dumps(policy), fake_date or ""],
+            cwd=BASE_DIR, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            **tree.popen_kwargs(),
+        )
+        tree.attach(proc)
         deadline = time.monotonic() + timeout
         try:
             while True:
                 try:
-                    out, err = proc.communicate(timeout=0.2)
+                    out, err = proc.communicate(timeout=0.15)
                     break
                 except subprocess.TimeoutExpired:
-                    _new_events(log_path, events, on_event, home)
+                    _flush_callbacks()
                     if time.monotonic() > deadline:
                         raise
         except subprocess.TimeoutExpired:
+            timed_out = True
+            stop_accepting.set()
+            srv.close()
+            tree_clean, remaining = tree.terminate()
+            timeout_ev = {
+                "time": datetime.now().isoformat(),
+                "event": "runner_control",
+                "target": f"timeout:tree_terminated={tree_clean}:remaining={remaining}",
+                "decoy": False,
+                "blocked": False,
+            }
+            writer.append(timeout_ev)
+            with ev_lock:
+                events.append(timeout_ev)
             output = {"result": None, "error": "timed out"}
         else:
             _, mark, tail = out.rpartition(RESULT_MARK)
@@ -82,23 +188,45 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                 except json.JSONDecodeError:
                     output = {"result": None, "error": "malformed tool output"}
             else:
-                output = {"result": None, "error": err[-500:]}
+                output = {"result": None, "error": redact.redact_text(err[-500:], runtime_secrets)}
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.communicate()
-        _new_events(log_path, events, on_event, home)
+            if proc.poll() is None or tree.active_count() > 0:
+                tree_clean, _ = tree.terminate()
+            try:
+                proc.communicate(timeout=1)
+            except Exception:
+                pass
+        if output.get("error"):
+            output["error"] = redact.redact_text(str(output["error"]), runtime_secrets)
+        recv_thread.join(timeout=3)
+        _flush_callbacks()
     finally:
+        stop_accepting.set()
+        if tree is not None:
+            if tree.active_count() > 0:
+                tree.terminate()
+            tree.close()
+        srv.close()
+        writer.close()
         fake_env.destroy(home)
 
-    return {**output, "events": events, "log": str(log_path)}
+    verified = evidence.verify_log(log_path, expected_exec_id=exec_id)
+    return {
+        **output,
+        "events": verified,
+        "log": str(log_path),
+        "exec_id": exec_id,
+        "evidence_verified": True,
+        "timed_out": timed_out,
+        "tree_terminated": tree_clean,
+    }
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit(__doc__)
-    report = run_tool(sys.argv[1], dict(a.split("=", 1) for a in sys.argv[2:]))
-    for event in report["events"]:
+    rep = run_tool(sys.argv[1], dict(a.split("=", 1) for a in sys.argv[2:]))
+    for event in rep["events"]:
         print(json.dumps(event))
-    print("result:", report["result"], "| error:", report["error"])
-    print("log:", report["log"])
+    print("result:", rep["result"], "| error:", rep["error"])
+    print("log:", rep["log"])

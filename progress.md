@@ -110,3 +110,15 @@ compares with claims, blocks risky behaviour.
   failed start, explicit opt-in for uploaded tools in `mode="local"`, `exit_code=124` on
   timeout, and clear "blocking is local mode only" messaging.
 - Supply chain: `requirements.txt` pinned, `requirements-dev.txt` added, `pip-audit` run.
+
+## Security Remediation Pass (Tasks 1–8)
+- API auth, RBAC, CSRF & narrow tool allowlist (`api/security.py`, `api/main.py`).
+- Local policy & filesystem bypass fixes: `os.rename`, `os.link`/`symlink`, `os.listdir`/`scandir`, DNS hooks, `os.environb` (`core/monitor.py`, `core/policy.py`).
+- Manifest self-authorization prevention & fail-closed trusted policy (`core/policy.py`).
+- Supervisor-owned HMAC-SHA256 evidence chain (`core/evidence.py`, `core/runner.py`).
+- Centralized secret redaction & default `clean_env=True` allowlist (`core/redact.py`, `core/runner.py`, `core/access_audit.py`).
+- Cross-platform process-tree containment & timeout termination (`core/proctree.py`, Win32 Job Objects / POSIX `pgid`).
+- Concurrency-safe counters & SQLite WAL locking (`core/counter.py`, `core/db.py`), ASGI streaming request-size limits (`api/main.py`), and atomic non-overwriting uploads (`core/uploads.py`).
+- Execution state machine (`api/main.py`, `frontend/preview.html`) preventing pre-run block slider fabrication.
+- Dependency audit: `pillow 13.0.0` (transitive via `streamlit==1.68.0`) has open advisory `GHSA-rr9w-vmjp-9cg9` (`CVE-2026-137940`) with no upstream fix on PyPI yet; `ImageMath` and untrusted TIFFs are not used at runtime.
+- Latest verified local suite: `py -m unittest discover -s tests -t .` -> 87 tests discovered, 86 passed, 1 skipped (`tests/test_docker_mode.py`, Docker Desktop not running).

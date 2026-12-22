@@ -10,7 +10,7 @@ import re
 import config
 import fake_env
 from config import BASE_DIR
-from core import claims, llm, policy
+from core import claims, llm, policy, redact
 
 SECRET_NAME = re.compile(r"KEY|SECRET|TOKEN|PASSWORD|PASS|CRED|AUTH", re.I)
 KINDS = ("env", "files", "network")
@@ -237,7 +237,10 @@ def build_report(tool_dir, grants, events, needed=None, exit_code=0):
     for item in llm_extra:
         add("llm_extra", item, f"code needs more than the manifest claims: {item}")
 
-    real_events = [e for e in events if not (e.get("type") == "process" and e.get("target") == "runner:start")]
+    real_events = [
+        e for e in events
+        if not (e.get("type") == "process" and (e.get("target") == "runner:start" or str(e.get("target", "")).startswith("timeout:")))
+    ]
     failed_start = exit_code != 0 and not real_events
     if failed_start:
         add("failed_start", tool_dir, f"Tool failed to start (exit_code={exit_code}) with no behaviour events; score cannot confirm safety.")
@@ -316,10 +319,18 @@ def verify_minimal(tool_dir, grants, mode="local"):
             verdict = "FAIL"
             reason = "output or error changed under Trigger Hunter conditions with minimal grants"
 
+    grant_secrets = [v for v in (grants.get("env") or {}).values() if isinstance(v, str) and v]
     if verdict.startswith("PASS") and run_a["exit_code"] != 0:
         reason += " (note: the original run also failed)"
-    return {"verdict": verdict, "reason": reason, "minimal_grants": minimal,
-            "before": {"run": run_a, "report": before}, "after": {"run": run_b, "report": after}}
+    run_a_safe = {**run_a, "stderr": redact.redact_text(run_a.get("stderr", ""), grant_secrets)}
+    run_b_safe = {**run_b, "stderr": redact.redact_text(run_b.get("stderr", ""), grant_secrets)}
+    return {
+        "verdict": verdict,
+        "reason": redact.redact_text(reason, grant_secrets),
+        "minimal_grants": redact.redact_grants(minimal),
+        "before": {"run": run_a_safe, "report": redact.redact_value(before, grant_secrets)},
+        "after": {"run": run_b_safe, "report": redact.redact_value(after, grant_secrets)},
+    }
 
 
 if __name__ == "__main__":  # python -m core.access_audit <tool_dir> <grants.json>

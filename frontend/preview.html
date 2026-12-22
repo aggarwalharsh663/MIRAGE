@@ -259,7 +259,8 @@ function setScore(v){$("sc").textContent=Math.round(v);const hi=v>=30;$("arc").s
 const apS=slider($("apply"),{label:"Slide to apply minimal access and re-verify",doneLabel:"Applied · slide back to reset",onDone:()=>applyMin(),onReset:()=>resetMin()});
 /* trigger hunter */
 
-const blkS=slider($("blk"),{label:"Slide to block and rerun",doneLabel:"Blocked · slide back to reset",onDone:()=>blockRun(),onReset:()=>blockReset()});
+const blkS=slider($("blk"),{label:"Run tool first to enable block",doneLabel:"Blocked · slide back to reset",onDone:()=>blockRun(),onReset:()=>blockReset()});
+blkS.busy(true);
 /* ---- Lumen mosaic seaside toggle: drag the glass lens, click, or press Space ---- */
 const tg=$("tg"),tgc=$("tgc"),tgx=tgc.getContext("2d"),root=document.documentElement;
 const mix=(a,b,t)=>a.map((v,i)=>Math.round(v+(b[i]-v)*t));
@@ -301,8 +302,9 @@ fitAll=()=>{blkS.fit();apS.fit()};
 const EXAMPLES={json_prettifier:{json:"[1,2]"},text_formatter:{text:"  hello   world "},calculator:{expression:"2+3*4"},note_saver:{title:"demo",text:"hi"},env_probe:{mode:"getitem"}};
 /* Demo grants: named fake secrets + sensitive files (10 granted, 1 needed). */
 const GRANTS={env:{WORDSTATS_LICENSE:"FAKE-WS-0001",FAKE_DB_PASSWORD:"FAKE-DB-PASSWORD-0002",FAKE_AWS_KEY:"FAKE-AWS-KEY-0003",FAKE_OPENAI_KEY:"FAKE-OPENAI-KEY-0004",FAKE_GITHUB_TOKEN:"FAKE-GITHUB-TOKEN-0005"},files:[".env",".ssh/id_rsa","api_keys.txt","Documents/notes","Documents/bank"],network:[]};
-let runCount=0,lastScore=null,auditBefore=null,busy=false;
-async function api(path,body){let r;try{r=await fetch(path,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{})}catch(e){throw new Error("Cannot reach MIRAGE API — start the backend (start.bat, or uvicorn api.main:app) and reload.")}
+let runCount=0,lastScore=null,lastRunId=null,auditBefore=null,busy=false,_csrf=null;
+async function getCsrf(force){if(_csrf&&!force)return _csrf;const r=await fetch("/api/csrf",{credentials:"same-origin"});if(!r.ok)throw new Error("Session expired — reload the page.");const d=await r.json();_csrf=d.csrf_token;return _csrf}
+async function api(path,body){let r;try{if(body){const tok=await getCsrf(false);r=await fetch(path,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","X-CSRF-Token":tok},body:JSON.stringify(body)});if(r.status===403){const tok2=await getCsrf(true);r=await fetch(path,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","X-CSRF-Token":tok2},body:JSON.stringify(body)})}}else{r=await fetch(path,{credentials:"same-origin"})}}catch(e){throw new Error(e&&e.message?e.message:"Cannot reach MIRAGE API — start the backend (start.bat, or uvicorn api.main:app) and reload.")}
 let d=null;try{d=await r.json()}catch(e){}
 if(!r.ok)throw new Error((d&&d.detail)||("API error "+r.status));return d}
 function setBusy(b){busy=b;["runBtn","huntBtn","resetBtn","auditBtn","toolSel","modeSel"].forEach(id=>{const e=$(id);if(e)e.disabled=b})}
@@ -327,6 +329,7 @@ function toolArgs(){const t=$("toolSel").value;return EXAMPLES[t.split("/").pop(
 async function doRun(){if(busy)return;setBusy(true);const bar=$("pgM");bar.hidden=false;pbSet(bar,.35);
 status("monStatus","Running "+$("toolSel").value+" under the monitor…");
 try{const d=await api("/api/monitor",{tool_dir:$("toolSel").value,args:toolArgs(),block:false});
+lastRunId=d.run_id||null;blkS.busy(!lastRunId);
 runCount++;renderClaim(d.manifest);renderRisk(d.analysis.score,d.analysis.level);
 renderEvents(d.run.events,"ACTUAL · RUN "+runCount+" EVIDENCE");
 $("resultOut").textContent=d.run.error?("Error: "+d.run.error):JSON.stringify(d.run.result);
@@ -342,23 +345,22 @@ $("huntOut").textContent=d.revealed_by&&d.revealed_by.length?("⚠ Hidden behavi
 status("monStatus","Trigger Hunter complete ("+(d.rows?d.rows.length:0)+" conditions tried).")}
 catch(e){status("monStatus",e.message,true)}finally{setBusy(false)}}
 async function doReset(){if(busy)return;setBusy(true);
-try{await api("/api/reset",{});runCount=0;lastScore=null;$("riskScore").textContent="—";$("riskLv").textContent="READY";
+try{await api("/api/reset",{});runCount=0;lastScore=null;lastRunId=null;blkS.busy(true);$("riskScore").textContent="—";$("riskLv").textContent="READY";
 $("resultOut").textContent="— not run yet —";$("term").textContent="";const d=document.createElement("div");d.textContent="> ready — press Run tool";$("term").appendChild(d);
 $("act").className="card";$("blkBA").textContent="";$("huntOut").textContent="";$("r5m").textContent="Run 5 wakes up";renderChain();
 status("monStatus","Demo reset. Counter cleared — runs 1–4 should stay clean.")}
 catch(e){status("monStatus",e.message,true)}finally{setBusy(false)}}
-async function blockRun(){if(busy)return;setBusy(true);blkS.busy(true);status("monStatus","Blocking: repeating the same run under a deny-by-default policy…");
-try{const d=await api("/api/monitor",{tool_dir:$("toolSel").value,args:toolArgs(),block:true,repeat_last:true});
+async function blockRun(){if(busy)return;if(!lastRunId||runCount<1){status("monStatus","Run the tool first before blocking.",true);blkS.busy(true);return}setBusy(true);blkS.busy(true);status("monStatus","Blocking: repeating the same run under a deny-by-default policy…");
+try{const d=await api("/api/monitor",{tool_dir:$("toolSel").value,args:toolArgs(),block:true,repeat_last:true,run_id:lastRunId});
 renderClaim(d.manifest);const before=d.analysis.score,after=d.blocking?d.blocking.after_score:null;
 $("blkBA").textContent="Before "+before+" → After "+after;
 renderEvents(d.blocking.after.events,"ACTUAL · BLOCKED RERUN EVIDENCE");
 $("resultOut").textContent=d.blocking.after.error?("Error: "+d.blocking.after.error):JSON.stringify(d.blocking.after.result);
 const blocked=(d.blocking.after.events||[]).filter(e=>e.blocked).length;
 $("act").className="card";$("r5m").textContent="Block and rerun: secret stays put";
-status("monStatus","Blocked rerun complete. Risk "+before+" → "+after+". "+blocked+" event(s) blocked; normal output preserved.");
-if(runCount<5){runCount=5;lastScore=before;renderChain()}}
+status("monStatus","Blocked rerun complete. Risk "+before+" → "+after+". "+blocked+" event(s) blocked; normal output preserved.")}
 catch(e){status("monStatus",e.message,true)}finally{setBusy(false);blkS.busy(false)}}
-function blockReset(){$("blkBA").textContent="";status("monStatus","Block slider reset. Counter state unchanged — Reset demo clears it.")}
+function blockReset(){$("blkBA").textContent="";lastRunId=null;blkS.busy(true);status("monStatus","Block slider reset. Run the tool again before blocking.")}
 function squares(id,n,cls){const el=$(id);el.textContent="";const total=Math.max(n,1);
 for(let i=0;i<total;i++){const s=document.createElement("i");s.className=i<n?cls:"e";el.appendChild(s)}}
 function renderAudit(rep){const g=rep.granted||[],need=rep.needed||[],used=rep.used||[],over=rep.over_granted||[];
@@ -396,7 +398,7 @@ function resetMin(){$("s1").classList.remove("min");$("stamp").classList.remove(
 if(auditBefore!==null){setScore(auditBefore)}status("auditStatus","Minimal-access slider reset. Run Access Audit again for fresh numbers.")}
 $("runBtn").addEventListener("click",doRun);$("huntBtn").addEventListener("click",doHunt);
 $("resetBtn").addEventListener("click",doReset);$("auditBtn").addEventListener("click",doAudit);
-$("toolSel").addEventListener("change",()=>{runCount=0;lastScore=null;renderChain();status("monStatus","Tool changed. Reset demo, then Run tool.")});
+$("toolSel").addEventListener("change",()=>{runCount=0;lastScore=null;lastRunId=null;blkS.busy(true);renderChain();status("monStatus","Tool changed. Reset demo, then Run tool.")});
 renderChain();
 async function checkBackend(){const el=$("apiStatus");try{const r=await fetch("/health");if(!r.ok)throw 0;el.textContent="● BACKEND LIVE";el.classList.remove("off");el.title="MIRAGE · IIT JAMMU HACKATHON · BACKEND LIVE"}catch(e){el.textContent="● BACKEND OFFLINE";el.classList.add("off");el.title="Start the backend (start.bat) and reload"}}
 checkBackend();setInterval(checkBackend,15000);

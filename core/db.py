@@ -21,15 +21,22 @@ CREATE TABLE IF NOT EXISTS events (
 @contextmanager
 def connect():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB_PATH, timeout=10)
+    con = sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)
     con.row_factory = sqlite3.Row
     try:
         con.execute("PRAGMA foreign_keys = ON")
+        con.execute("PRAGMA busy_timeout = 10000")
+        con.execute("PRAGMA journal_mode = WAL")
         con.executescript(SCHEMA)
         if "blocked" not in [c["name"] for c in con.execute("PRAGMA table_info(events)")]:
             con.execute("ALTER TABLE events ADD COLUMN blocked INTEGER DEFAULT 0")  # older database
-        with con:  # commits, or rolls back on error
+        con.execute("BEGIN IMMEDIATE")
+        try:
             yield con
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
     finally:
         con.close()
 

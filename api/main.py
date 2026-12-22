@@ -1,7 +1,8 @@
 """MIRAGE backend: submit a tool, run it, fetch the results."""
-import hmac
 import json
 import os
+import secrets
+import threading
 import time
 from collections import defaultdict, deque
 from pathlib import Path
@@ -12,37 +13,121 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from config import BASE_DIR
-from core import access_audit, analyzer, claims, db, hunter, policy
+from api import security as api_security
+from core import access_audit, analyzer, claims, counter as counter_mod, db, hunter, policy, redact
 from core.runner import run_tool
 from mirage.sandbox import DockerUnavailableError
 
 app = FastAPI(title="MIRAGE")
 
-# Only tools already inside these folders can run. No code uploads.
-ALLOWED = [(BASE_DIR / name).resolve() for name in ("tools", "malicious_tools")]
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_ARGS_BYTES = 32 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024
 RATE_LIMIT_WINDOW_SEC = 60
 
+_rate_lock = threading.Lock()
 _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+
+
+class _PayloadTooLarge(Exception):
+    pass
+
+
+class RequestSizeLimitMiddleware:
+    """ASGI middleware enforcing request body limits for both Content-Length and chunked streams."""
+
+    def __init__(self, app, max_bytes: int = MAX_REQUEST_BYTES):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        cl_values = [
+            v.decode("latin-1").strip()
+            for k, v in scope.get("headers", [])
+            if k.lower() == b"content-length"
+        ]
+        if cl_values:
+            if len(set(cl_values)) > 1:
+                resp = JSONResponse(status_code=400, content={"detail": "Conflicting Content-Length headers"})
+                await resp(scope, receive, send)
+                return
+            try:
+                declared = int(cl_values[0])
+            except ValueError:
+                resp = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length"})
+                await resp(scope, receive, send)
+                return
+            if declared < 0:
+                resp = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length"})
+                await resp(scope, receive, send)
+                return
+            if declared > self.max_bytes:
+                resp = JSONResponse(status_code=413, content={"detail": "Request payload too large"})
+                await resp(scope, receive, send)
+                return
+
+        total = 0
+        exceeded = False
+        response_started = False
+
+        async def _send_413():
+            nonlocal response_started
+            if response_started:
+                return
+            response_started = True
+            resp = JSONResponse(status_code=413, content={"detail": "Request payload too large"})
+            await resp(scope, receive, send)
+
+        async def tracked_send(message):
+            nonlocal response_started
+            if exceeded:
+                if message["type"] == "http.response.start":
+                    await _send_413()
+                return
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        async def limited_receive():
+            nonlocal total, exceeded
+            msg = await receive()
+            if msg["type"] == "http.request":
+                body = msg.get("body", b"")
+                total += len(body)
+                if total > self.max_bytes:
+                    exceeded = True
+                    raise _PayloadTooLarge()
+            return msg
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except _PayloadTooLarge:
+            await _send_413()
+
+
+app.add_middleware(RequestSizeLimitMiddleware, max_bytes=MAX_REQUEST_BYTES)
 
 
 def _check_rate_limit(request: Request, bucket: str, limit: int) -> None:
     client = request.client.host if request.client else "unknown"
     key = f"{bucket}:{client}"
     now = time.monotonic()
-    q = _rate_buckets[key]
-    while q and now - q[0] >= RATE_LIMIT_WINDOW_SEC:
-        q.popleft()
-    if len(q) >= limit:
-        retry_after = max(1, int(RATE_LIMIT_WINDOW_SEC - (now - q[0])))
-        raise HTTPException(
-            status_code=429,
-            detail="Rate limit exceeded. Try again later.",
-            headers={"Retry-After": str(retry_after)},
-        )
-    q.append(now)
+    with _rate_lock:
+        q = _rate_buckets[key]
+        while q and now - q[0] >= RATE_LIMIT_WINDOW_SEC:
+            q.popleft()
+        if len(q) >= limit:
+            retry_after = max(1, int(RATE_LIMIT_WINDOW_SEC - (now - q[0])))
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded. Try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        q.append(now)
 
 
 @app.middleware("http")
@@ -54,21 +139,78 @@ async def add_security_headers(request: Request, call_next):
                 return JSONResponse(status_code=413, content={"detail": "Request payload too large"})
         except ValueError:
             return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length"})
-    expected_token = os.getenv("MIRAGE_API_TOKEN", "")
-    if expected_token and request.url.path not in ("/health", "/") and not request.url.path.startswith("/assets/"):
-        auth = request.headers.get("authorization", "")
-        scheme, _, token = auth.partition(" ")
-        if scheme.lower() != "bearer" or not hmac.compare_digest(token, expected_token):
-            return JSONResponse(
-                status_code=401,
-                content={"detail": "Unauthorized"},
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+
+    method = request.method.upper()
+    path = request.url.path
+    is_public = (method == "GET" and (path in api_security.PUBLIC_GET_PATHS or path.startswith("/assets/")))
+
+    principal = None
+    if not is_public:
+        auth_hdr = request.headers.get("authorization")
+        if auth_hdr is not None:
+            scheme, _, raw_token = auth_hdr.partition(" ")
+            if scheme.lower() != "bearer" or not raw_token:
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unauthorized"},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            principal = api_security.verify_bearer_token(raw_token)
+            if principal is None:
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Invalid or expired token"},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        else:
+            cookie_val = request.cookies.get(api_security.SESSION_COOKIE_NAME)
+            principal = api_security.verify_session(cookie_val)
+            if principal is None:
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Authentication required"},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+
+        if method in api_security.STATE_CHANGING_METHODS:
+            if not api_security.is_trusted_request_origin(request, require_header=False):
+                return JSONResponse(status_code=403, content={"detail": "Cross-origin request rejected"})
+            if principal.get("auth_type") == "session":
+                csrf_tok = request.headers.get(api_security.CSRF_HEADER_NAME)
+                if not api_security.verify_csrf_token(principal.get("sid", ""), csrf_tok):
+                    return JSONResponse(status_code=403, content={"detail": "Invalid or missing CSRF token"})
+
+        perm = api_security.required_permission(method, path)
+        if perm is None:
+            return JSONResponse(status_code=403, content={"detail": "Operation not permitted"})
+        if perm == "csrf":
+            if principal.get("auth_type") != "session":
+                return JSONResponse(status_code=403, content={"detail": "Browser session required"})
+        elif perm not in principal.get("scopes", ()):
+            return JSONResponse(status_code=403, content={"detail": "Insufficient permissions"})
+        request.state.principal = principal
+
     response = await call_next(request)
+    if method == "GET" and path == "/" and response.status_code == 200:
+        existing = api_security.verify_session(request.cookies.get(api_security.SESSION_COOKIE_NAME))
+        if existing is None:
+            cookie_val, _ = api_security.issue_session()
+            is_secure = request.url.scheme == "https" or os.getenv("MIRAGE_COOKIE_SECURE") == "1"
+            response.set_cookie(
+                key=api_security.SESSION_COOKIE_NAME,
+                value=cookie_val,
+                httponly=True,
+                samesite="strict",
+                secure=is_secure,
+                path="/",
+                max_age=api_security.DEFAULT_TTL_SECONDS,
+            )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Cache-Control"] = "no-store"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     return response
 
 
@@ -94,6 +236,7 @@ class MonitorIn(BaseModel):
     # (restore the run counter to what it was before that run), so the
     # before/after pair shows the same attempt with and without policy.
     repeat_last: bool = False
+    run_id: str | None = None
 
 
 class AuditIn(BaseModel):
@@ -128,40 +271,43 @@ if _dist_assets.is_dir():
 
 
 def _validated_tool_folder(tool_dir: str) -> Path:
-    base = BASE_DIR.resolve()
-    raw = Path(tool_dir)
-    if raw.is_absolute() or ".." in raw.parts:
-        raise HTTPException(400, "invalid tool_dir")
-    folder = (base / raw).resolve()
-    if not folder.is_relative_to(base) or not (folder / "tool.py").is_file() or not (folder / "manifest.json").is_file():
-        raise HTTPException(400, "tool_dir not found")
-    return folder
+    return api_security.resolve_approved_tool(tool_dir, allow_test_fixtures=True)
+
+
+@app.get("/api/csrf")
+def api_csrf(request: Request):
+    principal = getattr(request.state, "principal", None)
+    if not principal or principal.get("auth_type") != "session":
+        raise HTTPException(403, "Browser session required")
+    return {"csrf_token": api_security.issue_csrf_token(principal["sid"])}
 
 
 COUNTER = BASE_DIR / "data" / "run_counter.txt"
 MOCK_LOG = BASE_DIR / "data" / "mock_server.log"
+_state_lock = threading.Lock()
 _last_counter_before: dict[str, tuple[str | None, int]] = {}
+_execution_records: dict[str, dict] = {}
+_latest_run_by_tool: dict[str, str] = {}
 
 
 def _read_counter():
-    return COUNTER.read_text(encoding="utf-8") if COUNTER.exists() else None
+    return counter_mod.read_counter(COUNTER)
 
 
 def _restore_counter(value):
-    if value is None:
-        COUNTER.unlink(missing_ok=True)
-    else:
-        COUNTER.parent.mkdir(parents=True, exist_ok=True)
-        COUNTER.write_text(value, encoding="utf-8")
+    counter_mod.set_counter(COUNTER, value)
 
 
 @app.post("/api/reset")
 def api_reset(request: Request):
     """Reset demo state: run counter, mock-server log, repeat memory."""
     _check_rate_limit(request, "runs", int(os.getenv("MIRAGE_RATE_LIMIT_RUNS", "30")))
-    _restore_counter(None)
-    MOCK_LOG.unlink(missing_ok=True)
-    _last_counter_before.clear()
+    with _state_lock:
+        _restore_counter(None)
+        MOCK_LOG.unlink(missing_ok=True)
+        _last_counter_before.clear()
+        _execution_records.clear()
+        _latest_run_by_tool.clear()
     return {"status": "reset"}
 
 
@@ -175,18 +321,44 @@ def api_monitor(body: MonitorIn, request: Request):
     _check_rate_limit(request, "runs", int(os.getenv("MIRAGE_RATE_LIMIT_RUNS", "30")))
     if len(json.dumps(body.args).encode("utf-8")) > MAX_ARGS_BYTES:
         raise HTTPException(413, "args payload too large")
+    if body.repeat_last and not body.block:
+        raise HTTPException(400, "repeat_last requires block=true")
     folder = _validated_tool_folder(body.tool_dir)
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-    if body.block and body.repeat_last and body.tool_dir in _last_counter_before:
-        saved_counter, saved_score = _last_counter_before[body.tool_dir]
-        # Repeat only a triggering run; after clean runs, blocking should
-        # perform the next run (e.g. runs 1-4 -> slide performs run 5).
-        if saved_score > 0:
-            _restore_counter(saved_counter)
-    counter_before = _read_counter()
+
+    target_run_id = None
+    with _state_lock:
+        if body.block:
+            target_run_id = body.run_id or _latest_run_by_tool.get(body.tool_dir)
+            if not target_run_id or target_run_id not in _execution_records:
+                raise HTTPException(409, "No completed execution found for this tool; run the tool before blocking")
+            rec = _execution_records[target_run_id]
+            if rec["tool_dir"] != body.tool_dir:
+                raise HTTPException(409, "Execution record does not match tool_dir")
+            if rec["state"] != "executed" or target_run_id != _latest_run_by_tool.get(body.tool_dir):
+                raise HTTPException(409, "Stale or already-blocked execution; run the tool again before blocking")
+            if body.repeat_last and rec["score"] > 0:
+                _restore_counter(rec["counter_before"])
+        counter_before = _read_counter()
+
     run = run_tool(body.tool_dir, body.args)
     analysis = analyzer.analyze(manifest, body.tool_dir, run["events"])
-    _last_counter_before[body.tool_dir] = (counter_before, analysis["score"])
+
+    with _state_lock:
+        if not body.block:
+            run_id = secrets.token_urlsafe(12)
+            _execution_records[run_id] = {
+                "run_id": run_id,
+                "tool_dir": body.tool_dir,
+                "counter_before": counter_before,
+                "score": analysis["score"],
+                "state": "executed",
+            }
+            _latest_run_by_tool[body.tool_dir] = run_id
+            _last_counter_before[body.tool_dir] = (counter_before, analysis["score"])
+        else:
+            run_id = target_run_id
+
     rows = analyzer.compare(manifest, body.tool_dir, run["events"])
     blocking = None
     if body.block:
@@ -199,7 +371,10 @@ def api_monitor(body: MonitorIn, request: Request):
         after_score = min(100, sum(f["points"] for f in analyzer.find_mismatches(manifest, body.tool_dir, passed)))
         blocking = {"after": after, "after_score": after_score,
                     "changes": analyzer.before_after(manifest, body.tool_dir, run["events"], after["events"])}
-    return {"run": run, "analysis": analysis, "rows": rows, "blocking": blocking,
+        with _state_lock:
+            if target_run_id in _execution_records:
+                _execution_records[target_run_id]["state"] = "blocked"
+    return {"run_id": run_id, "run": run, "analysis": analysis, "rows": rows, "blocking": blocking,
             "manifest": {"name": manifest.get("name"), "description": manifest.get("description"),
                          "claimed_permissions": manifest.get("claimed_permissions", [])}}
 
@@ -221,7 +396,8 @@ def api_audit(body: AuditIn, request: Request):
     except DockerUnavailableError as exc:
         raise HTTPException(503, "Docker is not running; use local mode") from exc
     except (ValueError, PermissionError) as exc:
-        raise HTTPException(400, str(exc)) from exc
+        env_secrets = [v for v in (body.grants.get("env") or {}).values() if isinstance(v, str)]
+        raise HTTPException(400, redact.redact_text(str(exc), env_secrets)) from exc
 
 
 @app.post("/api/audit/minimal")
@@ -233,7 +409,8 @@ def api_audit_minimal(body: AuditIn, request: Request):
     except DockerUnavailableError as exc:
         raise HTTPException(503, "Docker is not running; use local mode") from exc
     except (ValueError, PermissionError) as exc:
-        raise HTTPException(400, str(exc)) from exc
+        env_secrets = [v for v in (body.grants.get("env") or {}).values() if isinstance(v, str)]
+        raise HTTPException(400, redact.redact_text(str(exc), env_secrets)) from exc
 
 
 @app.get("/health")
@@ -244,14 +421,7 @@ def health():
 @app.post("/tools")
 def submit_tool(body: ToolIn, request: Request):
     _check_rate_limit(request, "tools", int(os.getenv("MIRAGE_RATE_LIMIT_TOOLS", "60")))
-    raw_path = Path(body.path)
-    if raw_path.is_absolute() or ".." in raw_path.parts:
-        raise HTTPException(400, "path must be tools/<name> or malicious_tools/<name>")
-    folder = (BASE_DIR / raw_path).resolve()
-    if folder.parent not in ALLOWED or folder.is_symlink():
-        raise HTTPException(400, "path must be tools/<name> or malicious_tools/<name>")
-    if not (folder / "tool.py").is_file() or not (folder / "manifest.json").is_file():
-        raise HTTPException(400, "tool.py or manifest.json is missing")
+    folder = api_security.resolve_approved_tool(body.path, allow_test_fixtures=False)
     manifest_file = folder / "manifest.json"
     if manifest_file.stat().st_size > MAX_MANIFEST_BYTES:
         raise HTTPException(413, "manifest.json too large")
@@ -269,6 +439,7 @@ def create_run(body: RunIn, request: Request):
     if len(json.dumps(body.args).encode("utf-8")) > MAX_ARGS_BYTES:
         raise HTTPException(413, "args payload too large")
     tool = found(db.get_tool(body.tool_id))
+    api_security.resolve_approved_tool(tool["path"], allow_test_fixtures=False)
     report = run_tool(tool["path"], body.args)
     run_id = db.save_run(tool["id"], body.args, report)
     return db.get_run(run_id)

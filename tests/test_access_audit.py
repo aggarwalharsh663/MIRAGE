@@ -78,7 +78,7 @@ class MinimalVerifyTest(unittest.TestCase):
     def test_verify_minimal_passes_for_over_granted_tool(self):
         res = access_audit.verify_minimal(PROBE, GRANTS, mode="local")
         self.assertTrue(res["verdict"].startswith("PASS"))
-        self.assertEqual(res["minimal_grants"], {"env": {"FAKE_DB_PASSWORD": "FAKE-PASSWORD-12345"}, "files": [], "network": []})
+        self.assertEqual(res["minimal_grants"], {"env": {"FAKE_DB_PASSWORD": "[REDACTED]"}, "files": [], "network": []})
         self.assertEqual(res["after"]["report"]["score"], 0)
 
 

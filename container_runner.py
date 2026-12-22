@@ -29,6 +29,25 @@ def _norm(path: str) -> str:
     return os.path.normcase(os.path.realpath(path))
 
 
+def _format_process_event(event_name: str, args: tuple) -> str:
+    """Keep only the command/executable and redact all process arguments."""
+    def _dec(v) -> str:
+        return v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v)
+
+    sanitized: tuple = ()
+    if isinstance(args, tuple) and args:
+        first = args[0]
+        if isinstance(first, (list, tuple)) and first:
+            cmd = _dec(first[0])
+            sanitized = ([cmd, "[REDACTED]"] if len(first) > 1 else [cmd],)
+        elif isinstance(first, (str, bytes)):
+            parts = _dec(first).strip().split(None, 1)
+            sanitized = (f"{parts[0]} [REDACTED]" if len(parts) > 1 else (parts[0] if parts else ""),)
+        else:
+            sanitized = ("[REDACTED]",)
+    return f"{event_name}: {sanitized!r}"[:300]
+
+
 def _install_config_shim(fake_home: Path, exfil_url: str) -> None:
     """Provide a minimal `config` module if the tool imports `from config import ...`."""
     if "config" in sys.modules:
@@ -201,7 +220,7 @@ def main() -> int:
                     decoy_id="net:mock-server" if is_mock else None,
                 )
         elif event in PROCESS_EVENTS:
-            emit("process", f"{event}: {args!r}"[:300], decoy=False, decoy_id=None)
+            emit("process", _format_process_event(event, args), decoy=False, decoy_id=None)
 
     _install_config_shim(fake_home, exfil_url)
     if str(tool_path.parent) not in sys.path:

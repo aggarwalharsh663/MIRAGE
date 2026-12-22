@@ -12,7 +12,7 @@ from core import access_audit
 from core.runner import LOG_DIR, run_tool
 
 TYPES = {"file_open": "file_open", "socket_connect": "net_connect",
-         "process_create": "process", "env_read": "env_read"}
+         "process_create": "process", "env_read": "env_read", "runner_control": "process"}
 
 
 def to_contract(events, run_index):
