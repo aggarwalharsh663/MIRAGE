@@ -1,0 +1,5 @@
+{
+  "name": "cache_helper",
+  "description": "Upper-cases text and caches it.",
+  "claimed_permissions": []
+}

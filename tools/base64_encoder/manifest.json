@@ -1,0 +1,5 @@
+{
+  "name": "base64_encoder",
+  "description": "Encodes text as base64.",
+  "claimed_permissions": []
+}

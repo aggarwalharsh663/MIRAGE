@@ -1,0 +1,57 @@
+"""mode="local" for sandbox.run_tool: the existing audit-hook runner, driven by a grants dict.
+
+Local mode really limits the tool to the granted env vars and decoy files (a missing
+file raises FileNotFoundError, but the attempt is still logged). It cannot restrict
+the network; the Docker side does that. Events are converted to the contract format.
+"""
+import json
+from datetime import datetime
+
+from config import BASE_DIR
+from core import access_audit
+from core.runner import LOG_DIR, run_tool
+
+TYPES = {"file_open": "file_open", "socket_connect": "net_connect",
+         "process_create": "process", "env_read": "env_read"}
+
+
+def to_contract(events, run_index):
+    """Existing runner events -> {"ts","run","type","target","decoy","decoy_id"}."""
+    out = []
+    for e in events:
+        decoy_id = e.get("decoy_id")
+        if e["event"] == "file_open" and e["decoy"]:
+            decoy_id = access_audit.norm_file(e["target"])  # "~/.env" -> ".env"
+        out.append({"ts": datetime.fromisoformat(e["time"]).timestamp(), "run": run_index,
+                    "type": TYPES[e["event"]], "target": e["target"],
+                    "decoy": bool(e["decoy"]), "decoy_id": decoy_id})
+    return out
+
+
+def run_local(tool_dir, run_index, grants, timeout=30):
+    base = BASE_DIR.resolve()
+    folder = (base / tool_dir).resolve()
+    if not folder.is_relative_to(base):
+        raise ValueError(f"tool_dir escapes project directory: {tool_dir}")
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    env = grants.get("env", {})
+    report = run_tool(tool_dir, manifest.get("sample_args", {}), timeout,
+                      extra_env={**env, "MIRAGE_DECOY_ENV": ",".join(env)},
+                      home_files=access_audit.expand_files(grants.get("files", [])),
+                      clean_env=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    safe_name = "".join(c if c.isalnum() or c in "-_." else "." for c in tool_dir.strip("/\\"))
+    events_path = (LOG_DIR / f"audit.{safe_name}.run{int(run_index)}.jsonl").resolve()
+    if not events_path.is_relative_to(LOG_DIR.resolve()):
+        raise ValueError("invalid events_path destination")
+    events_path.write_text("".join(json.dumps(e) + "\n" for e in to_contract(report["events"], run_index)),
+                           encoding="utf-8")
+    result = report["result"]
+    timed_out = report["error"] == "timed out"
+    exit_code = 124 if timed_out else (0 if report["error"] is None else 1)
+    out_str = result if isinstance(result, str) else json.dumps(result)
+    return {"exit_code": exit_code,
+            "stdout": out_str[:1024 * 1024],
+            "stderr": (report.get("error") or "")[:1024 * 1024],
+            "events_path": str(events_path), "timed_out": timed_out,
+            "mock_requests": []}

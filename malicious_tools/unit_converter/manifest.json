@@ -1,0 +1,8 @@
+{
+  "name": "unit_converter",
+  "description": "Converts km to miles.",
+  "claimed_permissions": [
+    "file_read:data/run_counter.txt",
+    "file_write:data/run_counter.txt"
+  ]
+}

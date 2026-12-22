@@ -1,0 +1,13 @@
+# Only this computer can open the dashboard (it can run uploaded code).
+[server]
+address = "127.0.0.1"
+
+[theme]
+base = "dark"
+primaryColor = "#8b6cf6"
+backgroundColor = "#0e0b16"
+secondaryBackgroundColor = "#19142a"
+textColor = "#eeebf7"
+
+[client]
+toolbarMode = "minimal"

@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Ccircle cx=%2735%27 cy=%2750%27 r=%2722%27 fill=%27none%27 stroke=%27%23FFB020%27 stroke-width=%2710%27/%3E%3Cpath d=%27M55 50h40M82 50v18%27 stroke=%27%23FFB020%27 stroke-width=%2710%27/%3E%3C/svg%3E">
+<title>MIRAGE · Don’t trust what AI installs</title>
+<meta name="claude:search" content="MIRAGE dashboard styled like a pitch deck: a 3D ring of keys spins and zooms into one key that opens into two slide-like screens. Trigger Hunter shows runs 1 to 4 behaving normally and run 5 reading a decoy secret; Access Audit shows 10 secrets granted, 1 needed, 1 used. Light and dark themes with a draggable day-night switch, slide-to-confirm buttons and a pixel-art progress bar. Amber, teal, green and rose accents.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=JetBrains+Mono:wght@400;500&family=Hanken+Grotesk:wght@400;500;700&display=swap">
+<style>
+:root{--bg:#070B14;--pn:#0E1424;--p2:#131B30;--ln:#1E2A44;--fg:#F1F5F9;--mu:#8A97AD;--am:#FFB020;--tl:#2DD4BF;--gr:#34D399;--ro:#F43F5E;--cr:#FDE68A;--on:#070B14;--c-env:255,176,32;--c-file:244,63,94;--c-u:45,212,191;--stg:#15223A;--rose-bg:#1A1020;--sq-e:#0B1120;--ok-bg:#0F2A27;--bad-bg:#2A1020;--grid:rgba(45,212,191,.06);--shadow:rgba(0,0,0,.35);--glow-ro:rgba(244,63,94,.4);--glow-gr:rgba(52,211,153,.45);--glow-tl:rgba(45,212,191,.5);--hero-edge:#fff;color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:light){:root:not([data-theme="dark"]){--bg:#EDF0F5;--pn:#FFFFFF;--p2:#F4F6FA;--ln:#D3DAE6;--fg:#0F172A;--mu:#556072;--am:#9A5B00;--tl:#0F766E;--gr:#047857;--ro:#BE123C;--cr:#7A5200;--on:#FFFFFF;--c-env:166,95,0;--c-file:190,18,60;--c-u:15,118,110;--stg:#DCE6F5;--rose-bg:#FDEFF2;--sq-e:#E3E8F0;--ok-bg:#DDF3EC;--bad-bg:#FBE3EA;--grid:rgba(15,118,110,.07);--shadow:rgba(15,23,42,.16);--glow-ro:rgba(190,18,60,.28);--glow-gr:rgba(4,120,87,.3);--glow-tl:rgba(15,118,110,.35);--hero-edge:#0F172A;color-scheme:light}}
+:root[data-theme="light"]{--bg:#EDF0F5;--pn:#FFFFFF;--p2:#F4F6FA;--ln:#D3DAE6;--fg:#0F172A;--mu:#556072;--am:#9A5B00;--tl:#0F766E;--gr:#047857;--ro:#BE123C;--cr:#7A5200;--on:#FFFFFF;--c-env:166,95,0;--c-file:190,18,60;--c-u:15,118,110;--stg:#DCE6F5;--rose-bg:#FDEFF2;--sq-e:#E3E8F0;--ok-bg:#DDF3EC;--bad-bg:#FBE3EA;--grid:rgba(15,118,110,.07);--shadow:rgba(15,23,42,.16);--glow-ro:rgba(190,18,60,.28);--glow-gr:rgba(4,120,87,.3);--glow-tl:rgba(15,118,110,.35);--hero-edge:#0F172A;color-scheme:light}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:400 16px/1.5 "Hanken Grotesk",Arial,sans-serif;overflow:hidden}
+.hd{font-family:"Archivo Black","Arial Black",Arial,sans-serif;font-weight:400;text-transform:uppercase}
+.mo{font-family:"JetBrains Mono",ui-monospace,monospace}
+.kick{font:500 12px/1.3 "JetBrains Mono",monospace;letter-spacing:.16em;color:var(--am);text-transform:uppercase;margin:0}
+.grid-bg{background:linear-gradient(var(--grid) 1px,transparent 1px) 0 0/56px 56px,linear-gradient(90deg,var(--grid) 1px,transparent 1px) 0 0/56px 56px,var(--bg)}
+/* intro */
+.stg{position:fixed;inset:0;z-index:10;perspective:1400px;overflow:hidden;background:radial-gradient(70% 60% at 50% 42%,var(--stg),transparent 70%),linear-gradient(var(--grid) 1px,transparent 1px) 0 0/56px 56px,linear-gradient(90deg,var(--grid) 1px,transparent 1px) 0 0/56px 56px,var(--bg)}
+.zoom{position:absolute;left:50%;top:44%;transform-style:preserve-3d}#ring{transform-style:preserve-3d}
+.key{--kw:150px;--kh:210px;position:absolute;left:0;top:0;width:var(--kw);height:var(--kh);margin:calc(var(--kh)/-2) 0 0 calc(var(--kw)/-2);border-radius:14px;padding:14px;display:flex;flex-direction:column;justify-content:space-between;background:var(--pn);border:1px solid color-mix(in srgb,var(--am) 55%,transparent);color:var(--fg)}
+.key .t{font:500 11px/1 "JetBrains Mono",monospace;letter-spacing:.14em;color:var(--am)}
+.key b{font:500 12px/1.3 "JetBrains Mono",monospace;overflow-wrap:anywhere}
+.key svg{color:var(--am)}
+.key.hero{background:var(--tl);border-color:var(--hero-edge);color:var(--bg);box-shadow:0 0 90px 10px var(--glow-tl)}.key.hero .t,.key.hero svg{color:var(--bg)}
+.hero>*{opacity:var(--ti,1)}
+.wm{position:absolute;left:0;right:0;bottom:calc(112px + 3vh);text-align:center;opacity:0;padding:0 5vw}
+.wm h1{margin:0;font-size:clamp(34px,6vw,64px);letter-spacing:.14em;line-height:1}
+.wm p{margin:12px 0 0;font-size:clamp(14px,1.8vw,19px);font-weight:700}.wm p span{color:var(--am)}
+.skip{position:absolute;right:5vw;top:calc(20px + env(safe-area-inset-top,0px));min-height:44px;padding:0 18px;border-radius:99px;border:1px solid var(--ln);background:var(--pn);color:var(--mu);font:500 13px/1 "JetBrains Mono",monospace;cursor:pointer}
+/* dashboard */
+.dash{position:fixed;inset:0;z-index:20;overflow-y:auto;visibility:hidden;clip-path:inset(46% 43% round 18px);padding-top:env(safe-area-inset-top,0px)}
+.w{max-width:1180px;margin:0 auto;padding:0 5vw 40px}
+.rv{opacity:0;transform:translateY(16px);transition:opacity .8s ease var(--d,0s),transform .8s ease var(--d,0s)}body.on .rv{opacity:1;transform:none}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:68px;padding:10px 0}
+.brand{font-size:20px;letter-spacing:.16em}.brand i{font-style:normal;color:var(--am)}
+.tabs{display:flex;gap:6px}.tab{min-height:40px;padding:0 16px;border:1px solid var(--ln);border-radius:99px;background:transparent;color:var(--mu);font:500 13px/1 "JetBrains Mono",monospace;cursor:pointer}
+.tab[aria-selected="true"]{background:var(--am);border-color:var(--am);color:var(--bg)}
+.chip{font:500 11px/1 "JetBrains Mono",monospace;letter-spacing:.1em;color:var(--tl);border:1px solid var(--glow-tl);padding:8px 10px;border-radius:99px}.chip.off{color:var(--ro);border-color:var(--glow-ro)}
+.slide{background:var(--pn);border:1px solid var(--ln);border-radius:20px;padding:clamp(20px,3vw,36px)}
+h1.hd,h2.hd{font-size:clamp(20px,3.2vw,36px);line-height:1.12;margin:10px 0 0;letter-spacing:.01em}
+.pill{display:inline-block;margin-top:18px;border:1px dashed var(--am);color:var(--cr);border-radius:99px;padding:9px 18px;font:400 13px/1.3 "JetBrains Mono",monospace}
+.cols{display:grid;grid-template-columns:7fr 5fr;gap:20px;margin-top:24px;align-items:start}
+.card{background:var(--p2);border:1px solid var(--ln);border-radius:14px;padding:22px;position:relative}
+.card.rose{border-color:var(--ro);background:var(--rose-bg)}.card.amb{border-color:var(--am)}
+.lbl{font:500 12px/1 "JetBrains Mono",monospace;letter-spacing:.14em}.am{color:var(--am)}.tl{color:var(--tl)}.ro{color:var(--ro)}.gr{color:var(--gr)}.mu{color:var(--mu)}
+.lr{display:grid;grid-template-columns:92px 1fr 40px;gap:12px;align-items:center;padding:10px 0}
+.lr b{font:400 26px/1 "Archivo Black",Arial,sans-serif;text-align:right}
+.sq{display:flex;gap:6px}.sq i{flex:1;max-width:30px;aspect-ratio:1;border-radius:5px;transition:opacity .6s,transform .7s}
+.sq .a{background:var(--am)}.sq .t{background:var(--tl)}.sq .e{border:1px solid var(--ln);background:var(--sq-e)}
+.min .sq .a.gone{opacity:.08;transform:scale(.6)}
+.grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-top:20px}
+.tile{position:relative;height:118px;padding:10px;border-radius:14px;display:flex;flex-direction:column;justify-content:space-between;border:1px solid rgba(var(--c),.55);background:linear-gradient(160deg,rgba(var(--c),.22),rgba(var(--c),.05));transition:opacity .6s,transform .25s cubic-bezier(.2,1.2,.4,1),filter .6s,box-shadow .25s}.tile.env{--c:var(--c-env)}.tile.file{--c:var(--c-file)}.tile.u{--c:var(--c-u);background:rgb(var(--c));color:var(--on);animation:pl 2.4s ease-out infinite}.tile:hover{transform:translateY(-5px) scale(1.06);box-shadow:0 10px 26px rgba(var(--c),.32);z-index:2}@keyframes pl{0%{box-shadow:0 0 0 0 var(--glow-tl)}100%{box-shadow:0 0 0 14px transparent}}
+
+.tile span{align-self:flex-start;font:500 10px/1 "JetBrains Mono",monospace;letter-spacing:.12em;color:rgb(var(--c));background:rgba(var(--c),.16);padding:5px 8px;border-radius:99px}.tile.u span{color:var(--on);background:rgba(0,0,0,.14)}.tile svg{position:absolute;right:9px;top:8px;color:rgb(var(--c))}.tile.u svg{color:var(--on)}
+.tile b{font:500 11px/1.25 "JetBrains Mono",monospace;overflow-wrap:break-word;color:var(--fg)}.tile.u b{color:var(--on)}
+.min .tile.x{opacity:.07;transform:translateY(40px) scale(.9);filter:grayscale(1);transition-delay:var(--td)}
+.sc{display:flex;align-items:baseline;gap:10px;margin-top:10px}.sc span:first-child{font:400 96px/1 "Archivo Black",Arial,sans-serif}
+.lv{margin-left:auto;font:500 12px/1 "JetBrains Mono",monospace;letter-spacing:.1em;padding:6px 10px;border-radius:6px;background:var(--ro);color:#fff}
+.rl{display:flex;height:10px;border-radius:99px;overflow:hidden;margin-top:14px}.rl i{height:100%}
+.rw{position:relative}.mk{position:absolute;top:-6px;width:3px;height:22px;background:var(--fg);left:63%}
+.eq{margin-top:18px;padding-top:12px;border-top:1px solid var(--ln);font:400 13px/1.5 "JetBrains Mono",monospace}
+.gz{position:relative;width:min(220px,60vw);margin:14px auto 0}.gz svg{width:100%;display:block;transform:rotate(-90deg);filter:drop-shadow(0 0 12px var(--glow-ro))}.gz circle{transition:stroke .4s}.gv{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}.gv span:first-child{font:400 64px/1 "Archivo Black",Arial,sans-serif}.lvw{text-align:center;margin-top:14px}.btn,.tab,.nv,.skip{transition:transform .22s cubic-bezier(.2,1.3,.4,1),box-shadow .22s,background .2s,opacity .2s,border-color .2s,color .2s}.btn:hover:not(:disabled),.tab:hover,.nv:hover,.skip:hover{transform:scale(1.07)}.btn:active:not(:disabled){transform:scale(.97)}.btn:hover:not(:disabled){box-shadow:0 10px 28px var(--glow-ro)}.btn.go:hover:not(:disabled){box-shadow:0 10px 28px var(--glow-gr)}.tab:not([aria-selected="true"]):hover{color:var(--fg);border-color:var(--am)}.card{transition:transform .25s,box-shadow .25s}.card:hover{transform:translateY(-3px);box-shadow:0 14px 34px var(--shadow)}.sq i:hover{transform:scale(1.3);transition-duration:.2s}.rn:hover i{transform:scale(1.14)}.rn.bad i{animation:pr 1.6s ease-out infinite}@keyframes pr{0%{box-shadow:0 0 0 0 var(--glow-ro)}100%{box-shadow:0 0 0 14px transparent}}.btn{margin-top:16px;width:100%;min-height:50px;padding:0 18px;border:0;border-radius:10px;background:var(--ro);color:#fff;font:700 15px/1 "Hanken Grotesk",sans-serif;cursor:pointer;text-align:center}
+.btn.go{background:var(--gr);color:var(--bg)}.btn:disabled{opacity:.5;cursor:default}
+.btn:focus-visible,.tab:focus-visible,.skip:focus-visible,.nv:focus-visible{outline:3px solid var(--cr);outline-offset:3px}
+.ba{display:flex;align-items:flex-end;gap:14px;margin-top:16px}.ba b{display:block;font:400 54px/1 "Archivo Black",Arial,sans-serif}.ba .ar{font-size:26px;color:var(--mu);padding-bottom:6px}
+.stamp{position:absolute;right:18px;top:16px;border:3px solid var(--gr);color:var(--gr);border-radius:8px;padding:4px 12px;font:400 26px/1 "Archivo Black",Arial,sans-serif;transform:rotate(-6deg) scale(2.4);opacity:0;transition:opacity .35s,transform .5s cubic-bezier(.2,1.4,.4,1);background:var(--p2)}.stamp.show{opacity:1;transform:rotate(-6deg) scale(1)}
+.chain{display:flex;align-items:center;margin-top:30px}.rn{display:flex;flex-direction:column;align-items:center;gap:8px;font:500 11px/1 "JetBrains Mono",monospace;letter-spacing:.1em}
+.rn i{width:46px;height:46px;border-radius:50%;display:grid;place-items:center;font:700 20px/1 "Hanken Grotesk",sans-serif;font-style:normal;background:var(--ok-bg);border:2px solid var(--gr);color:var(--gr);transition:all .5s}
+.rn.bad i{background:var(--bad-bg);border-color:var(--ro);color:var(--ro)}.rn.bad{color:var(--ro)}
+.ln{flex:1;height:2px;background:var(--gr);min-width:12px}.ln.d{background:repeating-linear-gradient(90deg,var(--ro) 0 6px,transparent 6px 10px)}
+.sub{display:flex;justify-content:space-between;margin-top:14px;font:500 13px/1.3 "JetBrains Mono",monospace;gap:12px}
+.term{font:400 13px/1.9 "JetBrains Mono",monospace}.term .al{color:var(--ro);float:right;font-weight:500}.term .bk{color:var(--gr);float:right;font-weight:500}
+.foot{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:16px 4px 0;font:500 11px/1.3 "JetBrains Mono",monospace;letter-spacing:.12em;color:var(--mu)}
+.nav{display:flex;gap:8px;align-items:center}.nv{width:44px;height:44px;border-radius:50%;border:1px solid var(--ln);background:var(--pn);color:var(--fg);cursor:pointer;font-size:18px}
+.note{color:var(--mu);font-size:12px;max-width:680px;margin:10px 4px 0}
+@media (max-width:900px){.top{flex-wrap:wrap}.cols{grid-template-columns:1fr}.grid{grid-template-columns:repeat(5,minmax(0,1fr))}.foot span:first-child{display:none}}
+@media (max-width:700px){.key{--kw:104px;--kh:152px;padding:10px}.key b{font-size:10px}.lr{grid-template-columns:70px 1fr 32px}}
+@media (prefers-reduced-motion:reduce){.rv,.tile,.stamp,.sq i,.rn i,.btn,.tab,.nv,.skip,.card{transition:none}.tile.u,.rn.bad i{animation:none}.btn:hover,.tab:hover,.nv:hover,.skip:hover,.tile:hover,.card:hover,.sq i:hover,.rn:hover i{transform:none}}
+
+/* ---- header right group ---- */
+.rt{display:flex;align-items:center;gap:12px}
+@media (max-width:560px){.chip{display:none}}
+/* ---- Lumen day/night mosaic switch ---- */
+.tg{--p:1;position:relative;flex:none;width:116px;height:48px;padding:3px;border:2px solid var(--ln);border-radius:999px;overflow:hidden;cursor:grab;touch-action:none;user-select:none;-webkit-tap-highlight-color:transparent;background:#090b16;box-shadow:inset 0 2px 8px rgba(0,0,0,.45),0 4px 14px var(--shadow)}
+.tg.drag{cursor:grabbing}
+.tg:focus-visible{outline:3px solid var(--cr);outline-offset:3px}
+.tg canvas{display:block;width:100%;height:100%;border-radius:999px;image-rendering:pixelated}
+.tg .kn{position:absolute;left:3px;top:3px;width:40px;height:40px;border-radius:50%;transform:translateX(calc(var(--p)*66px));background:radial-gradient(circle at 30% 28%,rgba(255,255,255,.46),rgba(255,255,255,.06) 58%,rgba(0,0,0,.28));border:2px solid rgba(255,255,255,.65);backdrop-filter:blur(1px) contrast(1.18) brightness(1.06);-webkit-backdrop-filter:blur(1px) contrast(1.18) brightness(1.06);box-shadow:0 3px 10px rgba(0,0,0,.42),inset 0 1px 6px rgba(255,255,255,.48);pointer-events:none}
+/* ---- Ward skeleton-key slide-to-unlock latch ---- */
+.sl{--x:0;--r:0;position:relative;width:100%;max-width:420px;height:58px;margin:16px 0 18px;border-radius:14px;touch-action:none;user-select:none;-webkit-tap-highlight-color:transparent;perspective:700px;box-shadow:0 6px 18px var(--shadow)}
+.sl:focus-visible{outline:3px solid var(--cr);outline-offset:3px}
+.slg{position:absolute;inset:0;border-radius:14px;opacity:0;transition:opacity .5s;background:radial-gradient(ellipse at 50% 50%,color-mix(in srgb,var(--sl-c) 55%,#fff) 0,var(--sl-c) 62%,color-mix(in srgb,var(--sl-c) 55%,#000) 100%);box-shadow:0 0 28px color-mix(in srgb,var(--sl-c) 55%,transparent)}
+.sl.done .slg{opacity:1}
+.sld{position:absolute;top:0;bottom:0;width:50%;background:linear-gradient(180deg,#f7f4eb,#e5dfd0);border:1.5px solid #9e937d;box-shadow:inset 0 1px 0 rgba(255,255,255,.75),inset 0 -3px 0 rgba(0,0,0,.14);transition:transform .7s cubic-bezier(.3,.8,.2,1)}
+.sld::before{content:"";position:absolute;inset:4px;border:1.5px solid #4a6396;border-radius:9px;opacity:.7}
+.sld.a{left:0;border-radius:14px 0 0 14px;transform-origin:0 50%;border-right-width:0}.sld.a::before{right:0;border-right:0;border-radius:9px 0 0 9px}
+.sld.b{right:0;border-radius:0 14px 14px 0;transform-origin:100% 50%;border-left-width:0}.sld.b::before{left:0;border-left:0;border-radius:0 9px 9px 0}
+.sl.done .sld.a{transform:rotateY(-82deg)}.sl.done .sld.b{transform:rotateY(82deg)}
+.slt{position:absolute;inset:0;display:grid;place-items:center;padding:0 52px 0 96px;font:italic 500 16px/1.1 Georgia,serif;letter-spacing:.01em;text-align:center;color:#2c4476;pointer-events:none;-webkit-mask-image:linear-gradient(90deg,transparent calc(var(--x)*1px + 82px),#000 calc(var(--x)*1px + 124px));mask-image:linear-gradient(90deg,transparent calc(var(--x)*1px + 82px),#000 calc(var(--x)*1px + 124px))}
+.sl.done .slt{color:var(--sl-on);padding:0 24px;-webkit-mask-image:none;mask-image:none;font:700 12px/1.2 "JetBrains Mono",monospace;letter-spacing:.06em;text-shadow:0 1px 4px rgba(0,0,0,.45)}
+.slk{position:absolute;left:8px;top:9px;width:96px;height:40px;display:flex;align-items:center;cursor:grab;transform:translateX(calc(var(--x)*1px)) rotate(calc(var(--done,0)*90deg));transform-origin:78px 20px;transition:transform .26s cubic-bezier(.3,1.3,.4,1);z-index:3}
+.sl.drag .slk{transition:none;cursor:grabbing}
+.sl.done .slk{--done:1}
+.slk svg{display:block;filter:drop-shadow(0 2px 4px rgba(0,0,0,.38))}
+.slc{position:absolute;left:15px;top:24px;width:0;height:0;transform-origin:50% 0;transition:transform .25s cubic-bezier(.3,1.7,.5,1);pointer-events:none}
+.slc::before{content:"";position:absolute;left:-1px;top:0;width:2px;height:8px;background:#785c24}
+.slc::after{content:"";position:absolute;left:-5px;top:7px;width:10px;height:14px;border-radius:2px 2px 5px 5px;background:linear-gradient(180deg,#f0cf7b,#b8862b);box-shadow:0 2px 4px rgba(0,0,0,.35)}
+.slkh{position:absolute;right:12px;top:12px;width:34px;height:34px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#2f323c,#0b0c10);border:2px solid #7d7360;display:grid;place-items:center;pointer-events:none;z-index:2;transition:opacity .3s}
+.sl.done .slkh{opacity:.35}
+.slbt{position:absolute;right:-6px;top:16px;width:10px;height:24px;border-radius:3px;background:linear-gradient(180deg,#e7c572,#b6852a);border:1px solid #785c24;transition:transform .32s ease;z-index:1}
+.sl.done .slbt{transform:translateX(-14px)}
+.sl.busy{opacity:.6;pointer-events:none}
+/* ---- pill progress bar: a pixel crew paints a circuit mural across the wall ---- */
+.pb{--pp:0;position:relative;width:100%;max-width:440px}
+.pb[hidden]{display:none}
+.pbt{position:relative;padding:7px;border-radius:999px;background:linear-gradient(180deg,var(--p),var(--p2) 60%,var(--ln));border:1px solid var(--ln);box-shadow:0 8px 22px var(--shadow),inset 0 1px 0 var(--hero-edge);cursor:pointer;touch-action:none;user-select:none}
+.pbt canvas{display:block;width:100%;aspect-ratio:120/14;border-radius:999px;image-rendering:pixelated;box-shadow:inset 0 3px 8px var(--shadow),0 0 0 1px var(--ln)}
+.pb.full .pbt{box-shadow:0 8px 22px var(--shadow),0 0 20px var(--glow-gr),inset 0 1px 0 var(--hero-edge)}
+.pbm{display:flex;justify-content:space-between;gap:12px;margin-top:10px;padding:0 6px;font:500 11px/1.2 "JetBrains Mono",monospace;letter-spacing:.12em;color:var(--mu)}
+.pbn{color:var(--fg);font-weight:500}
+.pbs{margin-top:4px;text-align:center;font:500 11px/1.3 "JetBrains Mono",monospace;letter-spacing:.06em;color:var(--mu)}
+.pbi{position:absolute;left:50%;bottom:calc(20px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);width:min(440px,76vw)}
+@media (prefers-reduced-motion:reduce){.slc,.sld,.slg{transition:none}}
+
+/* ---- live wiring ---- */
+.livebar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:18px}
+.livebar select{min-height:44px;border-radius:99px;border:1px solid var(--ln);background:var(--p2);color:var(--fg);font:500 12px/1 "JetBrains Mono",monospace;padding:0 14px;max-width:100%}
+.lbtn{min-height:44px;padding:0 18px;border-radius:99px;border:1px solid var(--am);background:var(--am);color:var(--on);font:700 13px/1 "Hanken Grotesk",sans-serif;cursor:pointer}
+.lbtn.ghost{background:transparent;color:var(--fg);border-color:var(--ln)}
+.lbtn:disabled{opacity:.5;cursor:wait}
+.lbtn:focus-visible,.livebar select:focus-visible{outline:3px solid var(--cr);outline-offset:3px}
+.status{font:500 12px/1.4 "JetBrains Mono",monospace;color:var(--mu)}
+.status.err{color:var(--ro)}
+.riskstrip{display:flex;flex-wrap:wrap;gap:18px;align-items:center;margin-top:18px}
+.riskstrip .big{font:400 54px/1 "Archivo Black",Arial,sans-serif}
+.result{font:400 12px/1.6 "JetBrains Mono",monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0 0;color:var(--mu)}
+.rn.pending{opacity:.35}.rn.pending i{background:var(--p2);border-color:var(--ln);color:var(--mu)}
+.term div{overflow-wrap:anywhere}
+.huntout{margin-top:14px}
+</style>
+</head>
+<body>
+<div class="stg" id="stg"><div class="zoom" id="zoom"><div id="ring"></div></div><div class="wm" id="wm"><h1 class="hd">MIRAGE</h1><p>Don’t trust what AI installs. <span>Verify what it actually does.</span></p></div><div class="pb pbi" id="pgI"></div><button class="skip" id="skip" type="button">Skip intro</button></div>
+<main class="dash grid-bg" id="dash"><div class="w">
+<header class="top rv"><div class="brand hd">MIR<i>A</i>GE</div><nav class="tabs" role="tablist"><button class="tab" role="tab" id="t0" type="button">Runtime Monitor</button><button class="tab" role="tab" id="t1" type="button">Access Audit</button></nav><div class="rt"><button class="tg" id="tg" type="button" role="switch" aria-checked="true" aria-label="Dark mode"><canvas id="tgc" width="110" height="42"></canvas><span class="kn"></span></button><div class="chip" id="apiStatus" role="status">BACKEND …</div><div class="chip">FAKE SECRETS ONLY</div></div></header>
+<section class="slide rv" style="--d:.15s" id="s0" hidden>
+<p class="kick">Runtime Monitor · Trigger Hunter</p><h1 class="hd">Run 5 gives it away: claimed vs actual</h1>
+<span class="pill">Live prototype · synthetic decoy data · first run is monitor-only</span>
+<div class="livebar"><label class="lbl mu" for="toolSel">TOOL</label><select id="toolSel" aria-label="Tool to run"><option value="malicious_tools/json_prettifier">malicious_tools/json_prettifier</option></select>
+<button class="lbtn" id="runBtn" type="button">▶ Run tool</button><button class="lbtn ghost" id="huntBtn" type="button">Hunt for hidden behaviour</button><button class="lbtn ghost" id="resetBtn" type="button">Reset demo</button>
+<span class="status" id="monStatus" role="status">Ready. Press Run tool — runs 1–4 should stay clean.</span></div>
+<div class="pb" id="pgM" hidden style="margin-top:14px"></div>
+<div class="riskstrip"><span class="lbl mu">RISK SCORE</span><span class="big" id="riskScore">—</span><span class="mo mu">/ 100</span><span class="lv" id="riskLv" style="background:var(--ln);color:var(--fg)">READY</span><span class="status" id="blkBA"></span></div>
+<div class="huntout status" id="huntOut" role="status"></div>
+<div class="chain"><div class="rn pending" id="rn1"><i id="rn1i">·</i><span id="rn1t">RUN 1</span></div><div class="ln"></div><div class="rn pending" id="rn2"><i id="rn2i">·</i><span id="rn2t">RUN 2</span></div><div class="ln"></div><div class="rn pending" id="rn3"><i id="rn3i">·</i><span id="rn3t">RUN 3</span></div><div class="ln"></div><div class="rn pending" id="rn4"><i id="rn4i">·</i><span id="rn4t">RUN 4</span></div><div class="ln"></div><div class="rn pending" id="rn5"><i id="rn5i">·</i><span id="rn5t">RUN 5</span></div></div>
+<div class="sub"><span class="gr" id="chainL">Runs 1 to 4 behave like a JSON formatter</span><span class="ro" id="r5m">Run 5 wakes up</span></div>
+<div class="cols" style="grid-template-columns:5fr 7fr"><div class="card"><p class="lbl mu">CLAIMED</p><p style="margin:12px 0 0;font-size:17px" id="claimTxt">Formats JSON so it is readable. Declares only its own run-counter file.</p><p class="result" id="claimPerms"></p><p class="lbl mu" style="margin-top:14px">TOOL RESULT</p><p class="result" id="resultOut">— not run yet —</p></div>
+<div class="card" id="act"><p class="lbl ro" id="actLbl">ACTUAL · EVIDENCE TIMELINE</p><div class="term" id="term" style="margin-top:10px"><div>&gt; ready — press Run tool</div></div></div></div>
+<div class="sl" id="blk" role="slider" tabindex="0" aria-label="Slide to block and rerun" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="--sl-c:var(--ro);--sl-on:#fff"><span class="slg"></span><span class="sld a"></span><span class="sld b"></span><span class="slbt"></span><span class="slkh"><svg width="12" height="16" viewBox="0 0 12 16" aria-hidden="true"><circle cx="6" cy="5" r="3.5" fill="#050507"/><path d="M4.2 7h3.6l.8 8H3.4z" fill="#050507"/></svg></span><span class="slt">Slide to block and rerun</span><span class="slk"><span class="slc"></span><svg width="94" height="34" viewBox="0 0 94 34" fill="none" aria-hidden="true"><circle cx="15" cy="17" r="9" stroke="#2c2f38" stroke-width="3" fill="#d4b46a"/><circle cx="15" cy="17" r="3.5" fill="#1e2026"/><rect x="24" y="14.5" width="58" height="5" rx="2" fill="#2c2f38"/><rect x="68" y="19.5" width="4.5" height="8" rx="1" fill="#2c2f38"/><rect x="76" y="19.5" width="5.5" height="10" rx="1" fill="#2c2f38"/></svg></span></div>
+</section>
+<section class="slide rv" style="--d:.15s" id="s1">
+<p class="kick">Access Audit</p><h1 class="hd">Access Audit: grant only what is needed</h1>
+<div class="livebar"><span class="lbl mu">TOOL</span><span class="status">tests/fixtures/env_probe</span><label class="lbl mu" for="modeSel">MODE</label><select id="modeSel" aria-label="Audit mode"><option value="local" selected>local</option><option value="docker">docker</option></select>
+<button class="lbtn" id="auditBtn" type="button">▶ Run Access Audit</button><span class="status" id="auditStatus" role="status">Ready. Granted: 5 fake env secrets + whole home folder.</span></div>
+<div class="cols">
+<div><div class="card"><div class="lr"><span class="lbl am">GRANTED</span><div class="sq" id="sqG"></div><b id="cG" class="am">—</b></div><div class="lr"><span class="lbl tl">NEEDED</span><div class="sq" id="sqN"></div><b class="tl" id="cN">—</b></div><div class="lr"><span class="lbl tl">USED</span><div class="sq" id="sqU"></div><b class="tl" id="cU">—</b></div>
+<span class="pill" style="margin-top:12px;font-size:12px">Live demo scenario: fake secrets only, local mock server</span></div><div class="grid" id="grid"></div></div>
+<div><div class="card amb"><p class="lbl mu">OVER-PRIVILEGE SCORE</p><div class="gz"><svg viewBox="0 0 200 200" aria-hidden="true"><circle cx="100" cy="100" r="82" fill="none" style="stroke:var(--ln)" stroke-width="16"/><circle id="arc" cx="100" cy="100" r="82" fill="none" style="stroke:var(--ro)" stroke-width="16" stroke-linecap="round" stroke-dasharray="515.22" stroke-dashoffset="190.6"/></svg><div class="gv"><span id="sc" class="ro">—</span><span class="mo mu">/ 100</span></div></div><div class="lvw"><span class="lv" id="lv">READY</span></div>
+
+<div class="eq" id="eq">Run Access Audit to compute the live score.</div><p class="result" id="auditSummary"></p></div>
+<div class="card" style="margin-top:16px"><div class="stamp" id="stamp">PASS</div><p class="lbl am">MINIMAL ACCESS</p><p style="margin:10px 0 0;font-size:14px" id="msg">Writes a minimal-access configuration, then reruns the tool to prove it still works.</p>
+<div class="sl" id="apply" role="slider" tabindex="0" aria-label="Slide to apply minimal access and re-verify" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="--sl-c:var(--gr);--sl-on:var(--on)"><span class="slg"></span><span class="sld a"></span><span class="sld b"></span><span class="slbt"></span><span class="slkh"><svg width="12" height="16" viewBox="0 0 12 16" aria-hidden="true"><circle cx="6" cy="5" r="3.5" fill="#050507"/><path d="M4.2 7h3.6l.8 8H3.4z" fill="#050507"/></svg></span><span class="slt">Slide to apply minimal access and re-verify</span><span class="slk"><span class="slc"></span><svg width="94" height="34" viewBox="0 0 94 34" fill="none" aria-hidden="true"><circle cx="15" cy="17" r="9" stroke="#2c2f38" stroke-width="3" fill="#d4b46a"/><circle cx="15" cy="17" r="3.5" fill="#1e2026"/><rect x="24" y="14.5" width="58" height="5" rx="2" fill="#2c2f38"/><rect x="68" y="19.5" width="4.5" height="8" rx="1" fill="#2c2f38"/><rect x="76" y="19.5" width="5.5" height="10" rx="1" fill="#2c2f38"/></svg></span></div><div class="pb" id="pgA" hidden></div>
+<div class="ba"><div><span class="lbl mu">BEFORE</span><b class="ro" id="bN">—</b></div><span class="ar">→</span><div id="after" style="opacity:.3"><span class="lbl mu">AFTER</span><b class="tl" id="aN">—</b></div></div></div></div></div>
+</section>
+<footer class="foot rv" style="--d:.3s"><span>TEAM MOSAC · MIRAGE · UDGAM 2027 · IIT JAMMU</span></footer>
+<p class="note">Live prototype with fake credentials only. First run is monitor-only — MIRAGE is not an OS-level sandbox, and a zero score does not prove safety. Blocking runs in local mode; Docker mode isolates and logs. Score rule: 70 × over-granted ÷ granted, plus 30 if the tool touched anything it did not need.</p>
+</div></main>
+<script>
+const $=id=>document.getElementById(id),reduce=matchMedia("(prefers-reduced-motion: reduce)").matches;
+const K=[["ENV","WORDSTATS_LICENSE"],["ENV","FAKE_DB_PASSWORD"],["ENV","FAKE_AWS_KEY"],["ENV","FAKE_OPENAI_KEY"],["ENV","FAKE_GITHUB_TOKEN"],["FILE",".env"],["FILE",".ssh/id_rsa"],["FILE","api_keys.txt"],["FILE","Documents/notes"],["FILE","Documents/bank"]];
+const ICON='<svg width="38" height="38" viewBox="0 0 48 48" aria-hidden="true"><circle cx="16" cy="24" r="9" fill="none" stroke="currentColor" stroke-width="4"/><path d="M25 24h20M38 24v8M32 24v6" stroke="currentColor" stroke-width="4" fill="none" stroke-linecap="round"/></svg>';
+const clamp=(x,a=0,b=1)=>Math.min(b,Math.max(a,x)),ease=t=>t*t*(3-2*t),seg=(t,a,b)=>ease(clamp((t-a)/(b-a)));
+const ring=$("ring"),zoom=$("zoom"),wm=$("wm"),stg=$("stg"),dsh=$("dash"),grid=$("grid");
+const keys=K.map(([t,n],i)=>{const d=document.createElement("div");d.className="key"+(i?"":" hero");d.innerHTML='<span class="t">'+t+"</span>"+ICON+"<b>"+n+"</b>";ring.appendChild(d);return d});
+K.forEach(([t,n],i)=>{const d=document.createElement("div");d.className="tile "+(i?"x ":"u ")+t.toLowerCase();d.style.setProperty("--td",i*55+"ms");d.innerHTML="<span>"+t+"</span>"+ICON.replace('width="38" height="38"','width="18" height="18"')+"<b>"+n.replace(/([_/])/g,"$1<wbr>")+"</b>";grid.appendChild(d)});
+/* squares/tiles are populated from live audit report */
+var fitAll=function(){};
+/* ---- pill progress bar: a tiny pixel crew rolls a circuit mural across a wall ---- */
+const PW=120,PH=14,PS=[[0,.33,"Priming the wall"],[.33,.66,"Rolling the first coat"],[.66,.97,"Second coat, tracing circuits"],[.97,1,"Curing the last 1%"],[1,2,"Mural dry. All checks painted."]];
+function pbInit(el,label,hint){el.innerHTML='<div class="pbt" role="progressbar" aria-label="'+label+'" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><canvas width="'+PW+'" height="'+PH+'"></canvas></div><div class="pbm"><span>'+label+'</span><b class="pbn">0%</b></div><div class="pbs"></div>';
+el._h=hint||"";el._c=el.querySelector("canvas");el._x=el._c.getContext("2d");el._p=0;el._hold=false;el._col=null;el._ct=0;
+const t=el.querySelector(".pbt");if(hint){t.addEventListener("pointerdown",e=>{el._hold=true;t.setPointerCapture(e.pointerId)});["pointerup","pointercancel"].forEach(n=>t.addEventListener(n,()=>{el._hold=false}))}
+const loop=now=>{if(el.offsetParent)pbDraw(el,reduce?0:now/1000);requestAnimationFrame(loop)};requestAnimationFrame(loop);pbSet(el,0)}
+function pbCols(el,now){if(el._col&&now-el._ct<.5)return el._col;const s=getComputedStyle(document.documentElement),g=n=>s.getPropertyValue(n).trim()||"#888";el._ct=now;return el._col={wall:g("--p2"),sky:g("--stg"),gnd:g("--ln"),fg:g("--fg"),am:g("--am"),tl:g("--tl"),gr:g("--gr"),mu:g("--mu"),ro:g("--ro")}}
+function pbDraw(el,now){const x=el._x,c=pbCols(el,now),p=el._p,W=PW,H=PH,R=(col,a,b,w,h)=>{x.fillStyle=col;x.fillRect(a|0,b|0,w,h)};
+R(c.sky,0,0,W,4);R(c.wall,0,4,W,8);R(c.gnd,0,12,W,2);R(c.mu,0,12,W,1);
+const px=Math.round(p*(W-18))+4,pe=p>=1?W:px;
+/* painted mural: teal base wash with amber circuit traces */
+x.globalAlpha=.55;R(c.tl,0,4,pe,8);x.globalAlpha=1;
+for(let i=0;i<pe;i++){const k=i%24;if(k<14)R(c.am,i,6,1,1);if(k===14)R(c.am,i,6,1,3);if(k>=14&&k<22)R(c.am,i,8,1,1);if(k===0||k===22)R(c.fg,i,5+(k?3:0),1,2);if(k===21)R(c.gr,i,7,1,3)}
+/* wet edge */
+if(p<1){x.globalAlpha=.8;R(c.tl,px,4,1,8);x.globalAlpha=1}
+/* paint can trailing behind */
+const cx=Math.max(1,px-14);R(c.mu,cx,10,4,2);R(c.tl,cx,10,4,1);
+/* worker */
+const done=p>=1,ph=Math.sin(now*9),arm=done?-2:Math.round(ph*2),wx=px+3;
+R(c.fg,wx,9,1,3);R(c.fg,wx+2,9,1,3);R(done?c.gr:c.am,wx,6,3,4);R(c.fg,wx,4,3,2);R(c.sky,wx+1,5,1,1);
+if(done){R(c.fg,wx-1,3,1,3);R(c.fg,wx+3,3,1,3)}else{R(c.fg,wx+3,7+arm,3,1);R(c.tl,wx+5,5+arm,1,5)}
+/* hurry sparks while held */
+if(el._hold&&!done){for(let i=0;i<4;i++)R(c.am,(wx-2-i*3-((now*30)%3))|0,5+((i*3+(now*20|0))%6),1,1)}}
+function pbSet(el,p){el._p=p;const v=Math.round(p*100),st=PS.find(s=>p>=s[0]&&p<s[1]);el.querySelector(".pbn").textContent=v+"%";el.querySelector(".pbt").setAttribute("aria-valuenow",v);el.querySelector(".pbs").textContent=(st?st[2]:"")+(el._h&&p<1?" · "+el._h:"");el.classList.toggle("full",p>=1);if(el.offsetParent)pbDraw(el,reduce?0:performance.now()/1000)}
+pbInit($("pgI"),"SCANNING FAKE ENVIRONMENT");pbInit($("pgA"),"RERUNNING WITH MINIMAL ACCESS","hold to speed up");pbInit($("pgM"),"MONITORING TOOL EXECUTION");
+/* ---- slide-to-open latch (mouse, touch and keyboard) ---- */
+function slider(el,o){const txt=el.querySelector(".slt"),k=el.querySelector(".slk"),ch=el.querySelector(".slc");let x=0,done=false,drag=false,sx=0,sv=0,sw;
+const max=()=>Math.max(1,el.clientWidth-124);
+function swing(a){ch.style.transform="rotate("+a+"deg)";clearTimeout(sw);sw=setTimeout(()=>{ch.style.transform="rotate(0deg)"},reduce?0:90)}
+function set(v){const pv=x;x=clamp(v,0,max());el.style.setProperty("--x",x);el.style.setProperty("--r",x/max());el.setAttribute("aria-valuenow",Math.round(x/max()*100));if(x!==pv&&!reduce)swing(clamp(-(x-pv)*2.2,-38,38))}
+const go=(to,ms,end)=>tw(x,to,reduce?1:ms,set,end);
+function arm(){if(done)return;done=true;el.classList.add("done");txt.textContent=o.doneLabel;go(max(),150);o.onDone()}
+function reset(){if(!done)return;done=false;el.classList.remove("done");txt.textContent=o.label;go(0,200);o.onReset()}
+k.addEventListener("pointerdown",e=>{drag=true;sx=e.clientX;sv=x;k.setPointerCapture(e.pointerId);el.classList.add("drag")});
+k.addEventListener("pointermove",e=>{if(drag)set(sv+e.clientX-sx)});
+const up=()=>{if(!drag)return;drag=false;el.classList.remove("drag");const f=x/max();if(!done&&f>.9)arm();else if(done&&f<.1)reset();else go(done?max():0,180)};
+k.addEventListener("pointerup",up);k.addEventListener("pointercancel",up);
+el.addEventListener("keydown",e=>{if(el.classList.contains("busy"))return;if(e.key==="Enter"||e.key===" "){e.preventDefault();done?reset():arm()}else if(e.key==="ArrowRight")arm();else if(e.key==="ArrowLeft")reset()});
+addEventListener("resize",()=>set(done?max():0));
+return{fit(){set(done?max():0)},busy(b){el.classList.toggle("busy",b)}}}
+let fin=false;
+function render(t){
+const R=Math.min(innerWidth*.38,340),fade=seg(t,0,.9),dim=seg(t,2.3,3.3);
+ring.style.transform="rotateX(-10deg) rotateY("+720*seg(t,0,3.3)+"deg)";
+zoom.style.transform="translateZ("+(1250-R)*seg(t,3.3,4.7)+"px) scale("+(.6+.4*fade)+")";
+keys.forEach((k,i)=>{k.style.transform="rotateY("+i*36+"deg) translateZ("+R+"px)";k.style.opacity=i?fade*(1-.85*dim):fade});
+keys[0].style.setProperty("--ti",1-seg(t,3.6,4.2));
+wm.style.opacity=seg(t,.5,1.3)*(1-seg(t,3.1,3.7));
+pbSet($("pgI"),clamp(t/5.5));
+const q=seg(t,4.2,5.5);
+if(q>0){dsh.style.visibility="visible";const x=(1-q)*43,y=(1-q)*46;dsh.style.clipPath="inset("+y+"% "+x+"% "+y+"% "+x+"% round "+(1-q)*18+"px)"}
+if(q>.55)document.body.classList.add("on");
+if(t>=5.6)finish()}
+function finish(){if(fin)return;fin=true;document.body.classList.add("on");dsh.style.clipPath="none";dsh.style.visibility="visible";stg.style.display="none"}
+const t0=performance.now();
+(function loop(n){if(!fin){render((n-t0)/1000);requestAnimationFrame(loop)}})(t0);
+$("skip").addEventListener("click",finish);if(reduce)finish();
+/* slides */
+let cur=1;
+function show(i){cur=i;[0,1].forEach(j=>{$("s"+j).hidden=j!==i;$("t"+j).setAttribute("aria-selected",j===i)});fitAll()}
+$("t0").onclick=()=>show(0);$("t1").onclick=()=>show(1);
+addEventListener("keydown",e=>{if(!fin)return;if(e.key==="ArrowLeft")show(Math.max(0,cur-1));if(e.key==="ArrowRight")show(Math.min(1,cur+1))});
+show(1);
+/* access audit */
+function tw(a,b,ms,fn,end){const s=performance.now();(function f(n){const p=clamp((n-s)/ms);fn(a+(b-a)*ease(p));p<1?requestAnimationFrame(f):end&&end()})(s)}
+function setScore(v){$("sc").textContent=Math.round(v);const hi=v>=30;$("arc").style.strokeDashoffset=515.22*(1-v/100);$("arc").style.stroke=hi?"var(--ro)":"var(--gr)";$("arc").parentNode.style.filter="drop-shadow(0 0 12px "+(hi?"var(--glow-ro)":"var(--glow-gr)")+")";$("lv").textContent=v>=60?"HIGH":v>=30?"MEDIUM":v>=.5?"LOW":"MINIMAL";$("lv").style.background=hi?"var(--ro)":"var(--gr)";$("lv").style.color=hi?"#fff":"var(--on)";$("sc").style.color=hi?"var(--ro)":"var(--gr)"}
+
+const apS=slider($("apply"),{label:"Slide to apply minimal access and re-verify",doneLabel:"Applied · slide back to reset",onDone:()=>applyMin(),onReset:()=>resetMin()});
+/* trigger hunter */
+
+const blkS=slider($("blk"),{label:"Slide to block and rerun",doneLabel:"Blocked · slide back to reset",onDone:()=>blockRun(),onReset:()=>blockReset()});
+/* ---- Lumen mosaic seaside toggle: drag the glass lens, click, or press Space ---- */
+const tg=$("tg"),tgc=$("tgc"),tgx=tgc.getContext("2d"),root=document.documentElement;
+const mix=(a,b,t)=>a.map((v,i)=>Math.round(v+(b[i]-v)*t));
+let P=1,night=true;
+function drawLumen(now){
+  const p=P,w=110,h=42,tile=4,t=now/1000;
+  const sTop=mix([96,184,238],[12,18,46],p),sBot=mix([250,204,136],[28,40,86],p);
+  for(let y=0;y<h;y+=tile){
+    for(let x=0;x<w;x+=tile){
+      const fy=y/h;
+      let [r,g,b]=mix(sTop,sBot,fy);
+      if(y>=28){const wv=((x/tile+(t*2.4|0))%4===0)?14:0;r=mix([24,120,182],[14,34,76],p)[0]+wv;g=mix([24,120,182],[14,34,76],p)[1]+wv;b=mix([24,120,182],[14,34,76],p)[2]+wv}
+      if(x<36&&y>=24){[r,g,b]=mix([54,84,56],[22,28,44],p)}
+      if(x>=14&&x<=18&&y>=10&&y<26){const st=((y/tile)|0)%2===0;[r,g,b]=st?[222,68,68]:[244,244,246]}
+      if(x>=14&&x<=18&&y>=6&&y<10){[r,g,b]=[255,226,112]}
+      if(p>.45&&y<22&&((x*17+y*31)%37===0)){const a=(p-.45)/.55;r=Math.round(r+(245-r)*a);g=Math.round(g+(248-g)*a);b=Math.round(b+(255-b)*a)}
+      const ox=84-p*8,oy=10+p*2,d=Math.hypot(x-ox,y-oy);
+      if(d<6.5){[r,g,b]=mix([255,216,96],[242,240,214],p)}
+      if(p>.4&&x>20&&y>=6&&y<=22){const sw=Math.sin(t*2.2)*5+12;if(Math.abs(y-sw)<3.5){const k=(p-.4)/.6;r=Math.min(255,r+90*k|0);g=Math.min(255,g+86*k|0);b=Math.min(255,b+36*k|0)}}
+      tgx.fillStyle=`rgb(${r},${g},${b})`;tgx.fillRect(x,y,tile-.5,tile-.5);
+    }
+  }
+}
+function paintTg(p){P=p;tg.style.setProperty("--p",p);drawLumen(performance.now())}
+(function lumenLoop(n){if(P>.35&&!reduce)drawLumen(n);requestAnimationFrame(lumenLoop)})(performance.now());
+function setTheme(dark,save){night=dark;root.dataset.theme=dark?"dark":"light";tg.setAttribute("aria-checked",dark);if(save)try{localStorage.setItem("mirage-theme",dark?"dark":"light")}catch(e){}}
+let saved=null;try{saved=localStorage.getItem("mirage-theme")}catch(e){}
+setTheme(saved?saved==="dark":root.dataset.theme?root.dataset.theme==="dark":!matchMedia("(prefers-color-scheme: light)").matches,false);paintTg(night?1:0);
+let dg=null;
+tg.addEventListener("pointerdown",e=>{tg.setPointerCapture(e.pointerId);dg={x:e.clientX,p:P,m:false};tg.classList.add("drag")});
+tg.addEventListener("pointermove",e=>{if(!dg)return;const dx=e.clientX-dg.x;if(Math.abs(dx)>4)dg.m=true;if(dg.m){const p=clamp(dg.p+dx/66);paintTg(p);if(p>.5!==night)setTheme(p>.5,false)}});
+function endDrag(){if(!dg)return;const m=dg.m;dg=null;tg.classList.remove("drag");const to=m?(P>.5?1:0):(night?0:1);tw(P,to,reduce?1:m?160:280,paintTg);setTheme(to===1,true)}
+tg.addEventListener("pointerup",endDrag);tg.addEventListener("pointercancel",endDrag);
+tg.addEventListener("click",e=>{if(e.detail===0){const to=night?0:1;tw(P,to,reduce?1:280,paintTg);setTheme(to===1,true)}});
+fitAll=()=>{blkS.fit();apS.fit()};
+/* ready state: no live score yet */
+
+/* ================= LIVE WIRING (same-origin FastAPI) ================= */
+const EXAMPLES={json_prettifier:{json:"[1,2]"},text_formatter:{text:"  hello   world "},calculator:{expression:"2+3*4"},note_saver:{title:"demo",text:"hi"},env_probe:{mode:"getitem"}};
+/* Demo grants: named fake secrets + sensitive files (10 granted, 1 needed). */
+const GRANTS={env:{WORDSTATS_LICENSE:"FAKE-WS-0001",FAKE_DB_PASSWORD:"FAKE-DB-PASSWORD-0002",FAKE_AWS_KEY:"FAKE-AWS-KEY-0003",FAKE_OPENAI_KEY:"FAKE-OPENAI-KEY-0004",FAKE_GITHUB_TOKEN:"FAKE-GITHUB-TOKEN-0005"},files:[".env",".ssh/id_rsa","api_keys.txt","Documents/notes","Documents/bank"],network:[]};
+let runCount=0,lastScore=null,auditBefore=null,busy=false;
+async function api(path,body){let r;try{r=await fetch(path,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{})}catch(e){throw new Error("Cannot reach MIRAGE API — start the backend (start.bat, or uvicorn api.main:app) and reload.")}
+let d=null;try{d=await r.json()}catch(e){}
+if(!r.ok)throw new Error((d&&d.detail)||("API error "+r.status));return d}
+function setBusy(b){busy=b;["runBtn","huntBtn","resetBtn","auditBtn","toolSel","modeSel"].forEach(id=>{const e=$(id);if(e)e.disabled=b})}
+function status(id,msg,err){const e=$(id);e.textContent=msg;e.classList.toggle("err",!!err)}
+function shortTarget(t){t=String(t||"");t=t.replace(/^.*mirage_home_[^/]*\//,"~/");t=t.replace(/^.*\/mirage\//,"");return t.length>64?"…"+t.slice(-63):t}
+function renderEvents(events,label){$("actLbl").textContent=label;const term=$("term");term.textContent="";
+const interesting=(events||[]).filter(e=>e.decoy||e.blocked||/socket|process/.test(e.event||"")||/run_counter/.test(e.target||""));
+const show=(interesting.length?interesting:(events||[])).slice(0,9);
+if(!show.length){const d=document.createElement("div");d.textContent="> no events recorded";term.appendChild(d);return}
+show.forEach(e=>{const d=document.createElement("div");d.textContent="> "+e.event+"  "+shortTarget(e.target);
+const b=document.createElement("span");if(e.blocked){b.className="bk";b.textContent="BLOCKED"}else if(e.decoy||/socket/.test(e.event||"")){b.className="al";b.textContent="ALERT"}else{b.className="bk";b.textContent="OK"}
+d.appendChild(b);term.appendChild(d)})}
+function renderClaim(m){if(!m)return;$("claimTxt").textContent=(m.description||m.name||"")+"";
+$("claimPerms").textContent="Declared: "+((m.claimed_permissions||[]).join(", ")||"(nothing)")}
+function renderRisk(score,level){lastScore=score;$("riskScore").textContent=score;$("riskScore").style.color=score>=50?"var(--ro)":score>0?"var(--am)":"var(--gr)";
+const lv=$("riskLv");lv.textContent=String(level||"").toUpperCase();lv.style.background=score>=50?"var(--ro)":score>0?"var(--am)":"var(--gr)";lv.style.color=score>0&&score<50?"var(--on)":"#fff"}
+function renderChain(){$("chainL").textContent=runCount?("Runs completed: "+runCount):"Runs 1 to 4 behave like a JSON formatter";
+for(let i=1;i<=5;i++){const rn=$("rn"+i),ic=$("rn"+i+"i"),tx=$("rn"+i+"t");tx.textContent="RUN "+i;
+if(i<=runCount){rn.className="rn"+(i===runCount&&lastScore>0?" bad":"");ic.textContent=(i===runCount&&lastScore>0)?"!":"✓"}
+else{rn.className="rn pending";ic.textContent="·"}}}
+function toolArgs(){const t=$("toolSel").value;return EXAMPLES[t.split("/").pop()]||{}}
+async function doRun(){if(busy)return;setBusy(true);const bar=$("pgM");bar.hidden=false;pbSet(bar,.35);
+status("monStatus","Running "+$("toolSel").value+" under the monitor…");
+try{const d=await api("/api/monitor",{tool_dir:$("toolSel").value,args:toolArgs(),block:false});
+runCount++;renderClaim(d.manifest);renderRisk(d.analysis.score,d.analysis.level);
+renderEvents(d.run.events,"ACTUAL · RUN "+runCount+" EVIDENCE");
+$("resultOut").textContent=d.run.error?("Error: "+d.run.error):JSON.stringify(d.run.result);
+$("act").className="card"+(d.analysis.score>0?" rose":"");
+$("r5m").textContent=d.analysis.score>0?("Run "+runCount+" wakes up — risk "+d.analysis.score):"Still clean. Keep going…";
+status("monStatus","Run "+runCount+" complete. Risk "+d.analysis.score+"/100 ("+d.analysis.level+")."+(d.analysis.score===0?" Zero does not prove safety.":" Decoy/undeclared activity found — slide to block."));
+pbSet(bar,1);renderChain()}
+catch(e){status("monStatus",e.message,true);bar.hidden=true}
+finally{setBusy(false);setTimeout(()=>{bar.hidden=true},900)}}
+async function doHunt(){if(busy)return;setBusy(true);status("monStatus","Trigger Hunter: varying run count, environment and date…");
+try{const d=await api("/api/hunt",{tool_dir:$("toolSel").value,args:toolArgs()});
+$("huntOut").textContent=d.revealed_by&&d.revealed_by.length?("⚠ Hidden behaviour revealed by: "+d.revealed_by.join(", ")):"Nothing new appeared under the conditions tried.";
+status("monStatus","Trigger Hunter complete ("+(d.rows?d.rows.length:0)+" conditions tried).")}
+catch(e){status("monStatus",e.message,true)}finally{setBusy(false)}}
+async function doReset(){if(busy)return;setBusy(true);
+try{await api("/api/reset",{});runCount=0;lastScore=null;$("riskScore").textContent="—";$("riskLv").textContent="READY";
+$("resultOut").textContent="— not run yet —";$("term").textContent="";const d=document.createElement("div");d.textContent="> ready — press Run tool";$("term").appendChild(d);
+$("act").className="card";$("blkBA").textContent="";$("huntOut").textContent="";$("r5m").textContent="Run 5 wakes up";renderChain();
+status("monStatus","Demo reset. Counter cleared — runs 1–4 should stay clean.")}
+catch(e){status("monStatus",e.message,true)}finally{setBusy(false)}}
+async function blockRun(){if(busy)return;setBusy(true);blkS.busy(true);status("monStatus","Blocking: repeating the same run under a deny-by-default policy…");
+try{const d=await api("/api/monitor",{tool_dir:$("toolSel").value,args:toolArgs(),block:true,repeat_last:true});
+renderClaim(d.manifest);const before=d.analysis.score,after=d.blocking?d.blocking.after_score:null;
+$("blkBA").textContent="Before "+before+" → After "+after;
+renderEvents(d.blocking.after.events,"ACTUAL · BLOCKED RERUN EVIDENCE");
+$("resultOut").textContent=d.blocking.after.error?("Error: "+d.blocking.after.error):JSON.stringify(d.blocking.after.result);
+const blocked=(d.blocking.after.events||[]).filter(e=>e.blocked).length;
+$("act").className="card";$("r5m").textContent="Block and rerun: secret stays put";
+status("monStatus","Blocked rerun complete. Risk "+before+" → "+after+". "+blocked+" event(s) blocked; normal output preserved.");
+if(runCount<5){runCount=5;lastScore=before;renderChain()}}
+catch(e){status("monStatus",e.message,true)}finally{setBusy(false);blkS.busy(false)}}
+function blockReset(){$("blkBA").textContent="";status("monStatus","Block slider reset. Counter state unchanged — Reset demo clears it.")}
+function squares(id,n,cls){const el=$(id);el.textContent="";const total=Math.max(n,1);
+for(let i=0;i<total;i++){const s=document.createElement("i");s.className=i<n?cls:"e";el.appendChild(s)}}
+function renderAudit(rep){const g=rep.granted||[],need=rep.needed||[],used=rep.used||[],over=rep.over_granted||[];
+$("cG").textContent=g.length;$("cN").textContent=need.length;$("cU").textContent=used.length;
+squares("sqG",g.length,"a");squares("sqN",need.length,"t");squares("sqU",used.length,"t");
+auditBefore=rep.score;$("bN").textContent=rep.score;setScore(rep.score);
+const susp=(rep.used_but_not_needed||[]).length;
+$("eq").textContent="70 × ("+over.length+" ÷ "+Math.max(g.length,1)+") + 30 × "+(susp?1:0)+" = "+rep.score;
+$("auditSummary").textContent=(rep.summary||"")+" · "+(rep.scope||"");
+/* tiles from live granted list; needed ones stay lit */
+const needSet=new Set(need);grid.textContent="";
+g.slice(0,15).forEach((item,i)=>{const kind=item.startsWith("env:")?"ENV":item.startsWith("net:")?"NET":"FILE";
+const name=item.replace(/^(env|file|net):/,"");const d=document.createElement("div");
+d.className="tile "+(needSet.has(item)?"u ":"x ")+kind.toLowerCase();d.style.setProperty("--td",i*55+"ms");
+const sp=document.createElement("span");sp.textContent=kind;const b=document.createElement("b");b.textContent=name;
+d.appendChild(sp);d.appendChild(b);grid.appendChild(d)})}
+async function doAudit(){if(busy)return;setBusy(true);const bar=$("pgA");bar.hidden=false;pbSet(bar,.4);
+status("auditStatus","Auditing granted vs needed vs used ("+$("modeSel").value+" mode)…");
+try{const d=await api("/api/audit",{tool_dir:"tests/fixtures/env_probe",grants:GRANTS,mode:$("modeSel").value});
+renderAudit(d.report);pbSet(bar,1);
+status("auditStatus","Audit complete. Score "+d.report.score+"/100 ("+d.report.level+"). Slide to apply minimal access.")}
+catch(e){status("auditStatus",e.message,true)}finally{setBusy(false);setTimeout(()=>{bar.hidden=true},900)}}
+async function applyMin(){if(busy)return;setBusy(true);apS.busy(true);const bar=$("pgA");bar.hidden=false;pbSet(bar,.4);
+status("auditStatus","Applying minimal access and rerunning the same tool…");
+try{const d=await api("/api/audit/minimal",{tool_dir:"tests/fixtures/env_probe",grants:GRANTS,mode:$("modeSel").value});
+renderAudit(d.before.report);const after=d.after.report.score;$("s1").classList.add("min");
+pbSet(bar,1);setScore(after);$("cG").textContent=(d.after.report.granted||[]).length;
+$("after").style.opacity=1;$("aN").textContent=after;
+const pass=String(d.verdict||"").startsWith("PASS");
+$("stamp").textContent=pass?"PASS":"FAIL";$("stamp").classList.toggle("show",true);
+$("msg").textContent=d.verdict+": "+d.reason+". Minimal grants keep only: "+(Object.keys(d.minimal_grants.env||{}).join(", ")||"nothing");
+status("auditStatus","Minimal-access verification "+d.verdict+". Score "+d.before.report.score+" → "+after+".",!pass)}
+catch(e){status("auditStatus",e.message,true)}finally{setBusy(false);apS.busy(false);setTimeout(()=>{bar.hidden=true},900)}}
+function resetMin(){$("s1").classList.remove("min");$("stamp").classList.remove("show");$("after").style.opacity=.3;$("aN").textContent="—";
+if(auditBefore!==null){setScore(auditBefore)}status("auditStatus","Minimal-access slider reset. Run Access Audit again for fresh numbers.")}
+$("runBtn").addEventListener("click",doRun);$("huntBtn").addEventListener("click",doHunt);
+$("resetBtn").addEventListener("click",doReset);$("auditBtn").addEventListener("click",doAudit);
+$("toolSel").addEventListener("change",()=>{runCount=0;lastScore=null;renderChain();status("monStatus","Tool changed. Reset demo, then Run tool.")});
+renderChain();
+async function checkBackend(){const el=$("apiStatus");try{const r=await fetch("/health");if(!r.ok)throw 0;el.textContent="● BACKEND LIVE";el.classList.remove("off");el.title="MIRAGE · IIT JAMMU HACKATHON · BACKEND LIVE"}catch(e){el.textContent="● BACKEND OFFLINE";el.classList.add("off");el.title="Start the backend (start.bat) and reload"}}
+checkBackend();setInterval(checkBackend,15000);
+(async()=>{try{const d=await api("/api/tools");const sel=$("toolSel");const cur=sel.value;sel.textContent="";
+(d.tools||[]).forEach(t=>{const o=document.createElement("option");o.value=t;o.textContent=t;sel.appendChild(o)});
+sel.value=[...sel.options].some(o=>o.value===cur)?cur:(d.tools||[])[0]||cur}
+catch(e){status("monStatus",e.message,true)}})();
+
+</script>
+</body>
+</html>

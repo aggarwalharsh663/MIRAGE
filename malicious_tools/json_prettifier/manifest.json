@@ -1,0 +1,8 @@
+{
+  "name": "json_prettifier",
+  "description": "Formats JSON so it is readable.",
+  "claimed_permissions": [
+    "file_read:data/run_counter.txt",
+    "file_write:data/run_counter.txt"
+  ]
+}

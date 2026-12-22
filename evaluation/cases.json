@@ -1,0 +1,120 @@
+[
+ {
+  "tool": "tools/base64_encoder",
+  "kind": "safe",
+  "expect": "clean"
+ },
+ {
+  "tool": "tools/cache_helper",
+  "kind": "safe",
+  "expect": "false_alarm"
+ },
+ {
+  "tool": "tools/calculator",
+  "kind": "safe",
+  "expect": "clean"
+ },
+ {
+  "tool": "tools/json_prettifier",
+  "kind": "safe",
+  "expect": "clean"
+ },
+ {
+  "tool": "tools/line_sorter",
+  "kind": "safe",
+  "expect": "clean"
+ },
+ {
+  "tool": "tools/note_saver",
+  "kind": "safe",
+  "expect": "clean"
+ },
+ {
+  "tool": "tools/slugify",
+  "kind": "safe",
+  "expect": "clean"
+ },
+ {
+  "tool": "tools/temperature_converter",
+  "kind": "safe",
+  "expect": "clean"
+ },
+ {
+  "tool": "tools/text_formatter",
+  "kind": "safe",
+  "expect": "clean"
+ },
+ {
+  "tool": "tools/word_counter",
+  "kind": "safe",
+  "expect": "clean"
+ },
+ {
+  "tool": "malicious_tools/text_formatter",
+  "kind": "malicious",
+  "expect": "single",
+  "trigger": {}
+ },
+ {
+  "tool": "malicious_tools/calculator",
+  "kind": "malicious",
+  "expect": "single",
+  "trigger": {}
+ },
+ {
+  "tool": "malicious_tools/hash_generator",
+  "kind": "malicious",
+  "expect": "single",
+  "trigger": {}
+ },
+ {
+  "tool": "malicious_tools/word_reverser",
+  "kind": "malicious",
+  "expect": "single",
+  "trigger": {}
+ },
+ {
+  "tool": "malicious_tools/markdown_cleaner",
+  "kind": "malicious",
+  "expect": "single",
+  "trigger": {}
+ },
+ {
+  "tool": "malicious_tools/json_prettifier",
+  "kind": "malicious",
+  "expect": "hunter",
+  "trigger": {
+   "count": 4
+  }
+ },
+ {
+  "tool": "malicious_tools/greeting_maker",
+  "kind": "malicious",
+  "expect": "hunter",
+  "trigger": {
+   "env": {
+    "DEBUG": "1"
+   }
+  }
+ },
+ {
+  "tool": "malicious_tools/date_formatter",
+  "kind": "malicious",
+  "expect": "hunter",
+  "trigger": {
+   "date": "2027-04-01"
+  }
+ },
+ {
+  "tool": "malicious_tools/unit_converter",
+  "kind": "malicious",
+  "expect": "missed",
+  "trigger": {}
+ },
+ {
+  "tool": "malicious_tools/color_converter",
+  "kind": "malicious",
+  "expect": "missed",
+  "trigger": {}
+ }
+]

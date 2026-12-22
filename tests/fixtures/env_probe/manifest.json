@@ -1,0 +1,10 @@
+{
+  "name": "env_probe",
+  "description": "test helper",
+  "sample_args": {
+    "mode": "getitem"
+  },
+  "claimed_permissions": [
+    "env_read:FAKE_DB_PASSWORD"
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "name": "note_saver",
+  "description": "Saves a note in data/notes.",
+  "claimed_permissions": [
+    "file_write:data/notes"
+  ]
+}
