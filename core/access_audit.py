@@ -80,11 +80,7 @@ def needed_set(tool_dir):
     folder = _resolve_tool_dir(tool_dir)
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     base = claims.from_manifest(manifest)
-    manifest_env = sorted(
-        f"env:{p.partition(':')[2]}"
-        for p in manifest.get("claimed_permissions", [])
-        if p.startswith("env_read:")
-    )
+    manifest_env = sorted(f"env:{e}" for e in base.get("env", []))
     manifest_files = sorted(f"file:{n}" for n in expand_files([f["path"] for f in base["files"]]))
     manifest_net = sorted({f"net:{norm_net(n)}" for n in base["network"]})
     manifest_all = set(manifest_env) | set(manifest_files) | set(manifest_net)
@@ -239,7 +235,7 @@ def build_report(tool_dir, grants, events, needed=None, exit_code=0):
 
     real_events = [
         e for e in events
-        if not (e.get("type") == "process" and (e.get("target") == "runner:start" or str(e.get("target", "")).startswith("timeout:")))
+        if not (e.get("type") == "process" and str(e.get("target", "")).startswith(("runner:start", "timeout:", "exec_start", "exec_complete", "tamper:")))
     ]
     failed_start = exit_code != 0 and not real_events
     if failed_start:
@@ -322,8 +318,16 @@ def verify_minimal(tool_dir, grants, mode="local"):
     grant_secrets = [v for v in (grants.get("env") or {}).values() if isinstance(v, str) and v]
     if verdict.startswith("PASS") and run_a["exit_code"] != 0:
         reason += " (note: the original run also failed)"
-    run_a_safe = {**run_a, "stderr": redact.redact_text(run_a.get("stderr", ""), grant_secrets)}
-    run_b_safe = {**run_b, "stderr": redact.redact_text(run_b.get("stderr", ""), grant_secrets)}
+    run_a_safe = {
+        **run_a,
+        "stdout": redact.redact_text(run_a.get("stdout", ""), grant_secrets),
+        "stderr": redact.redact_text(run_a.get("stderr", ""), grant_secrets),
+    }
+    run_b_safe = {
+        **run_b,
+        "stdout": redact.redact_text(run_b.get("stdout", ""), grant_secrets),
+        "stderr": redact.redact_text(run_b.get("stderr", ""), grant_secrets),
+    }
     return {
         "verdict": verdict,
         "reason": redact.redact_text(reason, grant_secrets),

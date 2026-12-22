@@ -45,6 +45,17 @@ class RequestSizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
+        raw_hosts = [
+            v.decode("latin-1")
+            for k, v in scope.get("headers", [])
+            if k.lower() == b"host"
+        ]
+        if api_security.validate_host_headers(raw_hosts) is None:
+            api_security.log_security_event("untrusted_host", f"path={scope.get('path', '')}")
+            resp = JSONResponse(status_code=403, content={"detail": "Untrusted Host header"})
+            await resp(scope, receive, send)
+            return
+
         cl_values = [
             v.decode("latin-1").strip()
             for k, v in scope.get("headers", [])
@@ -142,7 +153,18 @@ async def add_security_headers(request: Request, call_next):
 
     method = request.method.upper()
     path = request.url.path
-    is_public = (method == "GET" and (path in api_security.PUBLIC_GET_PATHS or path.startswith("/assets/")))
+    raw_hosts = request.headers.getlist("host") if hasattr(request.headers, "getlist") else (
+        [request.headers["host"]] if "host" in request.headers else []
+    )
+    valid_host = api_security.validate_host_headers(raw_hosts)
+    if valid_host is None:
+        api_security.log_security_event("untrusted_host", f"method={method} path={path}")
+        return JSONResponse(status_code=403, content={"detail": "Untrusted Host header"})
+
+    is_public = (
+        (method == "GET" and (path in api_security.PUBLIC_GET_PATHS or path.startswith("/assets/")))
+        or (method == "POST" and path == "/api/auth/session")
+    )
 
     principal = None
     if not is_public:
@@ -150,6 +172,7 @@ async def add_security_headers(request: Request, call_next):
         if auth_hdr is not None:
             scheme, _, raw_token = auth_hdr.partition(" ")
             if scheme.lower() != "bearer" or not raw_token:
+                api_security.log_security_event("invalid_bearer_format", f"path={path}")
                 return JSONResponse(
                     status_code=401,
                     content={"detail": "Unauthorized"},
@@ -157,6 +180,7 @@ async def add_security_headers(request: Request, call_next):
                 )
             principal = api_security.verify_bearer_token(raw_token)
             if principal is None:
+                api_security.log_security_event("invalid_bearer_token", f"path={path}")
                 return JSONResponse(
                     status_code=401,
                     content={"detail": "Invalid or expired token"},
@@ -164,8 +188,9 @@ async def add_security_headers(request: Request, call_next):
                 )
         else:
             cookie_val = request.cookies.get(api_security.SESSION_COOKIE_NAME)
-            principal = api_security.verify_session(cookie_val)
+            principal = api_security.verify_session(cookie_val, expected_host=valid_host)
             if principal is None:
+                api_security.log_security_event("unauthenticated_request", f"method={method} path={path}")
                 return JSONResponse(
                     status_code=401,
                     content={"detail": "Authentication required"},
@@ -173,38 +198,30 @@ async def add_security_headers(request: Request, call_next):
                 )
 
         if method in api_security.STATE_CHANGING_METHODS:
-            if not api_security.is_trusted_request_origin(request, require_header=False):
-                return JSONResponse(status_code=403, content={"detail": "Cross-origin request rejected"})
+            req_origin_needed = principal.get("auth_type") == "session"
+            if not api_security.is_trusted_request_origin(request, require_header=req_origin_needed):
+                api_security.log_security_event("untrusted_origin", f"method={method} path={path}")
+                return JSONResponse(status_code=403, content={"detail": "Cross-origin or missing Origin rejected"})
             if principal.get("auth_type") == "session":
                 csrf_tok = request.headers.get(api_security.CSRF_HEADER_NAME)
                 if not api_security.verify_csrf_token(principal.get("sid", ""), csrf_tok):
+                    api_security.log_security_event("invalid_csrf", f"path={path}")
                     return JSONResponse(status_code=403, content={"detail": "Invalid or missing CSRF token"})
 
         perm = api_security.required_permission(method, path)
         if perm is None:
+            api_security.log_security_event("unmapped_route_denied", f"method={method} path={path}")
             return JSONResponse(status_code=403, content={"detail": "Operation not permitted"})
         if perm == "csrf":
             if principal.get("auth_type") != "session":
                 return JSONResponse(status_code=403, content={"detail": "Browser session required"})
         elif perm not in principal.get("scopes", ()):
+            api_security.log_security_event("insufficient_scope", f"perm={perm} path={path}")
             return JSONResponse(status_code=403, content={"detail": "Insufficient permissions"})
         request.state.principal = principal
+    request.state.valid_host = valid_host
 
     response = await call_next(request)
-    if method == "GET" and path == "/" and response.status_code == 200:
-        existing = api_security.verify_session(request.cookies.get(api_security.SESSION_COOKIE_NAME))
-        if existing is None:
-            cookie_val, _ = api_security.issue_session()
-            is_secure = request.url.scheme == "https" or os.getenv("MIRAGE_COOKIE_SECURE") == "1"
-            response.set_cookie(
-                key=api_security.SESSION_COOKIE_NAME,
-                value=cookie_val,
-                httponly=True,
-                samesite="strict",
-                secure=is_secure,
-                path="/",
-                max_age=api_security.DEFAULT_TTL_SECONDS,
-            )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -274,6 +291,52 @@ def _validated_tool_folder(tool_dir: str) -> Path:
     return api_security.resolve_approved_tool(tool_dir, allow_test_fixtures=True)
 
 
+class AuthSessionIn(BaseModel):
+    token: str
+
+
+@app.post("/api/auth/session")
+def api_auth_session(body: AuthSessionIn, request: Request):
+    """Explicitly exchange a valid operator launch/API token for a host-bound browser session."""
+    _check_rate_limit(request, "auth", int(os.getenv("MIRAGE_RATE_LIMIT_AUTH", "20")))
+    if not api_security.is_trusted_request_origin(request, require_header=True):
+        api_security.log_security_event("auth_untrusted_origin", "path=/api/auth/session")
+        raise HTTPException(403, "Cross-origin or missing Origin rejected")
+    if not api_security.verify_launch_token(body.token):
+        api_security.log_security_event("auth_invalid_token", "path=/api/auth/session")
+        raise HTTPException(401, "Invalid authorization token")
+    # Revoke any pre-existing session cookie to prevent session fixation/reuse.
+    old_cookie = request.cookies.get(api_security.SESSION_COOKIE_NAME)
+    old_payload = api_security.verify_session(old_cookie)
+    if old_payload:
+        api_security.revoke_session(old_payload.get("sid"))
+    valid_host = getattr(request.state, "valid_host", "")
+    cookie_val, payload = api_security.issue_session(host=valid_host)
+    csrf_tok = api_security.issue_csrf_token(payload["sid"])
+    is_secure = request.url.scheme == "https" or os.getenv("MIRAGE_COOKIE_SECURE") == "1"
+    resp = JSONResponse(content={"authenticated": True, "csrf_token": csrf_tok})
+    resp.set_cookie(
+        key=api_security.SESSION_COOKIE_NAME,
+        value=cookie_val,
+        httponly=True,
+        samesite="strict",
+        secure=is_secure,
+        path="/",
+        max_age=api_security.DEFAULT_TTL_SECONDS,
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout(request: Request):
+    principal = getattr(request.state, "principal", None)
+    if principal and principal.get("auth_type") == "session":
+        api_security.revoke_session(principal.get("sid"))
+    resp = JSONResponse(content={"authenticated": False})
+    resp.delete_cookie(api_security.SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
 @app.get("/api/csrf")
 def api_csrf(request: Request):
     principal = getattr(request.state, "principal", None)
@@ -325,6 +388,12 @@ def api_monitor(body: MonitorIn, request: Request):
         raise HTTPException(400, "repeat_last requires block=true")
     folder = _validated_tool_folder(body.tool_dir)
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    try:
+        policy.validate_manifest(manifest, body.tool_dir)
+    except (policy.PolicyDeniedError, PermissionError) as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
     target_run_id = None
     with _state_lock:
@@ -374,15 +443,30 @@ def api_monitor(body: MonitorIn, request: Request):
         with _state_lock:
             if target_run_id in _execution_records:
                 _execution_records[target_run_id]["state"] = "blocked"
-    return {"run_id": run_id, "run": run, "analysis": analysis, "rows": rows, "blocking": blocking,
-            "manifest": {"name": manifest.get("name"), "description": manifest.get("description"),
-                         "claimed_permissions": manifest.get("claimed_permissions", [])}}
+    any_blocked = any(e.get("blocked") for e in run.get("events", [])) or (
+        bool(blocking and any(e.get("blocked") for e in blocking.get("after", {}).get("events", [])))
+    )
+    exec_status = "blocked" if any_blocked else ("error" if run.get("error") else "completed")
+    return redact.redact_value(
+        {"run_id": run_id, "execution_status": exec_status, "blocked": any_blocked,
+         "run": run, "analysis": analysis, "rows": rows, "blocking": blocking,
+         "manifest": {"name": manifest.get("name"), "description": manifest.get("description"),
+                      "claimed_permissions": manifest.get("claimed_permissions", [])}},
+        redact_keys=True,
+    )
 
 
 @app.post("/api/hunt")
 def api_hunt(body: MonitorIn, request: Request):
     _check_rate_limit(request, "runs", int(os.getenv("MIRAGE_RATE_LIMIT_RUNS", "30")))
-    _validated_tool_folder(body.tool_dir)
+    folder = _validated_tool_folder(body.tool_dir)
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    try:
+        policy.validate_manifest(manifest, body.tool_dir)
+    except (policy.PolicyDeniedError, PermissionError) as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     return hunter.hunt(body.tool_dir, body.args)
 
 

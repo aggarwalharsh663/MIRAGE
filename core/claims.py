@@ -30,16 +30,23 @@ def clean_code(source):
 
 
 def from_manifest(manifest):
-    """Turn claimed permissions like 'file_write:data/notes' into the same JSON."""
-    access = {"files": [], "network": [], "processes": []}
+    """Turn claimed permissions like 'file_write:data/notes' into structured access."""
+    from core.capabilities import KNOWN_CAPABILITY_TYPES
+    access = {"files": [], "network": [], "processes": [], "env": []}
     for item in manifest.get("claimed_permissions", []):
+        if not isinstance(item, str) or ":" not in item:
+            continue
         kind, _, target = item.partition(":")
+        if kind not in KNOWN_CAPABILITY_TYPES:
+            continue
         if kind in ("file_read", "file_write"):
             access["files"].append({"path": target, "access": kind[5:]})
         elif kind == "network":
             access["network"].append(target)
         elif kind == "process":
             access["processes"].append(target)
+        elif kind == "env_read":
+            access["env"].append(target)
     return access
 
 

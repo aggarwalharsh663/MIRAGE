@@ -373,6 +373,12 @@ def _run_docker(
             out_str, err_str = proc.communicate()
         stdout = (out_str or "")[:MAX_STDOUT_BYTES]
         stderr = (err_str or "")[:MAX_STDOUT_BYTES]
+        try:
+            from core import redact
+            stdout = redact.redact_text(stdout)
+            stderr = redact.redact_text(stderr)
+        except Exception:
+            pass
         exit_code = 124 if timed_out else proc.returncode
 
         if not timed_out and not _verify_events_file(events_path):

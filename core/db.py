@@ -1,10 +1,20 @@
-"""SQLite storage for submitted tools, runs and events."""
+"""SQLite storage for submitted tools, runs and events with redaction and AEAD at rest."""
+import base64
+import hashlib
 import json
+import os
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 from config import DB_PATH
+from core import redact
+
+_EPHEMERAL_DB_KEY = secrets.token_bytes(32)
+_ENC_PREFIX = "enc:v1:"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tools (
@@ -16,6 +26,36 @@ CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, run_id INTEGER REFERENCES runs(id),
     time TEXT, event TEXT, target TEXT, decoy INTEGER, mode TEXT, blocked INTEGER DEFAULT 0);
 """
+
+
+def _db_key() -> bytes:
+    raw = os.getenv("MIRAGE_DB_KEY", "") or os.getenv("MIRAGE_SESSION_SECRET", "")
+    if raw:
+        return hashlib.sha256(raw.encode("utf-8")).digest()
+    return _EPHEMERAL_DB_KEY
+
+
+def _encrypt_text(plaintext: str | None) -> str | None:
+    if plaintext is None:
+        return None
+    if plaintext.startswith(_ENC_PREFIX):
+        return plaintext
+    nonce = secrets.token_bytes(12)
+    ct = AESGCM(_db_key()).encrypt(nonce, plaintext.encode("utf-8"), None)
+    return _ENC_PREFIX + base64.urlsafe_b64encode(nonce + ct).decode("ascii")
+
+
+def _decrypt_text(stored: str | None) -> str | None:
+    if stored is None:
+        return None
+    if not stored.startswith(_ENC_PREFIX):
+        return redact.redact_text(stored)
+    try:
+        blob = base64.urlsafe_b64decode(stored[len(_ENC_PREFIX):].encode("ascii"))
+        nonce, ct = blob[:12], blob[12:]
+        return AESGCM(_db_key()).decrypt(nonce, ct, None).decode("utf-8")
+    except Exception:
+        return None
 
 
 @contextmanager
@@ -41,11 +81,62 @@ def connect():
         con.close()
 
 
+def migrate_plaintext_records() -> dict[str, int]:
+    """Idempotently redact and encrypt any legacy plaintext rows in runs/events, then truncate WAL."""
+    migrated_runs = 0
+    migrated_events = 0
+    with connect() as con:
+        rows = con.execute("SELECT id, args, result, error FROM runs").fetchall()
+        for row in rows:
+            args_s, res_s, err_s = row["args"], row["result"], row["error"]
+            needs = (
+                (args_s is not None and not str(args_s).startswith(_ENC_PREFIX))
+                or (res_s is not None and not str(res_s).startswith(_ENC_PREFIX))
+                or (err_s is not None and not str(err_s).startswith(_ENC_PREFIX))
+            )
+            if not needs:
+                continue
+            if args_s is not None and not str(args_s).startswith(_ENC_PREFIX):
+                try:
+                    args_s = json.dumps(redact.redact_value(json.loads(args_s), redact_keys=True))
+                except Exception:
+                    args_s = redact.redact_text(str(args_s))
+            if res_s is not None and not str(res_s).startswith(_ENC_PREFIX):
+                try:
+                    res_s = json.dumps(redact.redact_value(json.loads(res_s), redact_keys=True))
+                except Exception:
+                    res_s = redact.redact_text(str(res_s))
+            if err_s is not None and not str(err_s).startswith(_ENC_PREFIX):
+                err_s = redact.redact_text(str(err_s))
+            con.execute(
+                "UPDATE runs SET args = ?, result = ?, error = ? WHERE id = ?",
+                (_encrypt_text(args_s), _encrypt_text(res_s), _encrypt_text(err_s), row["id"]),
+            )
+            migrated_runs += 1
+
+        ev_rows = con.execute("SELECT id, target FROM events").fetchall()
+        for erow in ev_rows:
+            tgt = erow["target"]
+            if isinstance(tgt, str):
+                clean_tgt = redact.redact_text(tgt)
+                if clean_tgt != tgt:
+                    con.execute("UPDATE events SET target = ? WHERE id = ?", (clean_tgt, erow["id"]))
+                    migrated_events += 1
+    # Checkpoint WAL so old plaintext frames are flushed/truncated from the WAL file.
+    con2 = sqlite3.connect(DB_PATH, timeout=10)
+    try:
+        con2.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        con2.close()
+    return {"migrated_runs": migrated_runs, "migrated_events": migrated_events}
+
+
 def save_tool(path, manifest):
+    safe_manifest = redact.redact_value(manifest, redact_keys=True)
     with connect() as con:
         con.execute("INSERT INTO tools (path, manifest) VALUES (?, ?) "
                     "ON CONFLICT(path) DO UPDATE SET manifest = excluded.manifest",
-                    (path, json.dumps(manifest)))
+                    (path, json.dumps(safe_manifest)))
         return con.execute("SELECT id FROM tools WHERE path = ?", (path,)).fetchone()["id"]
 
 
@@ -56,20 +147,39 @@ def get_tool(tool_id):
 
 
 def save_run(tool_id, args, report):
+    safe_args = redact.redact_value(args, redact_keys=True)
+    safe_result = redact.redact_value(report.get("result"), redact_keys=True)
+    safe_error = redact.redact_text(str(report["error"])) if report.get("error") else None
+    enc_args = _encrypt_text(json.dumps(safe_args))
+    enc_result = _encrypt_text(json.dumps(safe_result))
+    enc_error = _encrypt_text(safe_error)
     with connect() as con:
         run_id = con.execute(
             "INSERT INTO runs (tool_id, created, args, result, error) VALUES (?, ?, ?, ?, ?)",
-            (tool_id, datetime.now().isoformat(), json.dumps(args),
-             json.dumps(report["result"]), report["error"])).lastrowid
+            (tool_id, datetime.now().isoformat(), enc_args, enc_result, enc_error)).lastrowid
         con.executemany(
             "INSERT INTO events (run_id, time, event, target, decoy, mode, blocked) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [(run_id, e["time"], e["event"], e["target"], e["decoy"], e.get("mode"), e.get("blocked", False))
-             for e in report["events"]])
+            [(run_id, e["time"], e["event"], redact.redact_text(str(e["target"])),
+              e["decoy"], e.get("mode"), e.get("blocked", False))
+             for e in report.get("events", [])])
     return run_id
 
 
 def _run_dict(row):
-    return dict(row, args=json.loads(row["args"]), result=json.loads(row["result"]))
+    d = dict(row)
+    raw_args = _decrypt_text(d.get("args"))
+    raw_res = _decrypt_text(d.get("result"))
+    raw_err = _decrypt_text(d.get("error"))
+    try:
+        d["args"] = json.loads(raw_args) if raw_args is not None else {}
+    except Exception:
+        d["args"] = {}
+    try:
+        d["result"] = json.loads(raw_res) if raw_res is not None else None
+    except Exception:
+        d["result"] = raw_res
+    d["error"] = raw_err
+    return d
 
 
 def list_runs(limit=200):

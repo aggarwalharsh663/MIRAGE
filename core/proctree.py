@@ -1,11 +1,24 @@
-"""Cross-platform process-tree containment and termination (Win32 Job Objects / POSIX pgid)."""
+"""Cross-platform process-tree containment and truthful termination verification.
+
+Containment hierarchy:
+- Windows: Win32 Job Object (KILL_ON_JOB_CLOSE + ACTIVE_PROCESS, no breakaway).
+- Linux (when delegated cgroup v2 is writable): dedicated per-execution cgroup v2.
+- POSIX fallback: dedicated session/pgid + PPID/marker-env descendant tree scan.
+"""
 from __future__ import annotations
 
 import os
 import signal
 import subprocess
 import time
+from pathlib import Path
 from typing import Any
+
+TERMINATION_REQUESTED = "termination_requested"
+TERMINATION_IN_PROGRESS = "termination_in_progress"
+TREE_TERMINATED = "tree_terminated"
+TERMINATION_INCOMPLETE = "termination_incomplete"
+CONTAINMENT_UNAVAILABLE = "containment_unavailable"
 
 if os.name == "nt":
     import ctypes
@@ -77,15 +90,91 @@ if os.name == "nt":
     _k32.CloseHandle.restype = wt.BOOL
 
 
+def _find_posix_cgroup_parent() -> Path | None:
+    """Return a writable cgroup v2 directory if available on Linux."""
+    if os.name == "nt":
+        return None
+    try:
+        self_cg = Path("/proc/self/cgroup")
+        if not self_cg.is_file():
+            return None
+        for line in self_cg.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split(":", 2)
+            if len(parts) == 3 and parts[0] == "0":
+                rel = parts[2].lstrip("/")
+                cand = Path("/sys/fs/cgroup") / rel
+                parent = cand.parent if cand.name else Path("/sys/fs/cgroup")
+                if os.access(parent, os.W_OK | os.X_OK):
+                    return parent
+    except OSError:
+        return None
+    return None
+
+
+def _posix_descendant_pids(root_pid: int, tree_marker: str = "") -> set[int]:
+    """Enumerate live descendant PIDs via /proc (PPID walk + _MIRAGE_TREE_ID marker) or ps."""
+    found: set[int] = set()
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        ppid_map: dict[int, int] = {}
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+                rparen = stat.rfind(")")
+                if rparen != -1:
+                    fields = stat[rparen + 2:].split()
+                    if len(fields) >= 2:
+                        ppid_map[pid] = int(fields[1])
+                if tree_marker:
+                    env_bytes = (entry / "environ").read_bytes()
+                    if f"_MIRAGE_TREE_ID={tree_marker}".encode("utf-8") in env_bytes:
+                        found.add(pid)
+            except OSError:
+                continue
+        frontier = {root_pid}
+        while frontier:
+            nxt = {p for p, pp in ppid_map.items() if pp in frontier and p not in found}
+            found |= nxt
+            frontier = nxt
+        found.discard(root_pid)
+        return found
+    try:
+        res = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True, timeout=2)
+        ppid_map = {}
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                ppid_map[int(parts[0])] = int(parts[1])
+        frontier = {root_pid}
+        while frontier:
+            nxt = {p for p, pp in ppid_map.items() if pp in frontier and p not in found}
+            found |= nxt
+            frontier = nxt
+        found.discard(root_pid)
+    except Exception:
+        pass
+    return found
+
+
 class ProcessTree:
     """Manages a dedicated containment boundary for a subprocess and all its descendants."""
 
-    def __init__(self, active_process_limit: int = 64):
+    def __init__(self, active_process_limit: int = 64, tree_id: str = ""):
         self.proc: subprocess.Popen[Any] | None = None
+        self.tree_id = tree_id
+        self.status: str = "init"
+        self.containment_mode: str = CONTAINMENT_UNAVAILABLE
+        self._contained: bool = False
         self._job: int | None = None
         self._pgid: int | None = None
+        self._cgroup_dir: Path | None = None
+        self._tracked_pids: set[int] = set()
         self._closed = False
         self._active_limit = active_process_limit
+
         if os.name == "nt":
             job = _k32.CreateJobObjectW(None, None)
             if not job:
@@ -102,6 +191,19 @@ class ProcessTree:
                 _k32.CloseHandle(job)
                 raise OSError(err, "SetInformationJobObject failed")
             self._job = job
+            self.containment_mode = "win32_job_object"
+        else:
+            cg_parent = _find_posix_cgroup_parent()
+            if cg_parent is not None and tree_id:
+                cg_dir = cg_parent / f"mirage_{tree_id}"
+                try:
+                    cg_dir.mkdir(exist_ok=True)
+                    self._cgroup_dir = cg_dir
+                    self.containment_mode = "cgroup_v2"
+                except OSError:
+                    self._cgroup_dir = None
+            if self._cgroup_dir is None:
+                self.containment_mode = "posix_pgid_tree_scan"
 
     def popen_kwargs(self) -> dict[str, Any]:
         """Return platform-specific Popen keyword arguments to isolate the process tree."""
@@ -112,86 +214,193 @@ class ProcessTree:
     def attach(self, proc: subprocess.Popen[Any]) -> None:
         """Bind a freshly spawned Popen process into the containment boundary."""
         self.proc = proc
+        self.status = "active"
         if os.name == "nt":
             if self._job:
                 if not _k32.AssignProcessToJobObject(self._job, int(proc._handle)):
-                    # If the process already exited before attach, poll() will not be None.
                     if proc.poll() is None:
+                        self._contained = False
+                        self.containment_mode = CONTAINMENT_UNAVAILABLE
                         raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject failed")
+                self._contained = True
+            else:
+                self._contained = False
         else:
             self._pgid = proc.pid
+            self._tracked_pids.add(proc.pid)
+            if self._cgroup_dir is not None:
+                try:
+                    (self._cgroup_dir / "cgroup.procs").write_text(str(proc.pid), encoding="utf-8")
+                    self._contained = True
+                    return
+                except OSError:
+                    self._cgroup_dir = None
+                    self.containment_mode = "posix_pgid_tree_scan"
+            self._contained = True
 
     def active_count(self) -> int:
-        """Return the number of active processes remaining in the tree (0 when clean)."""
+        """Return the number of active processes remaining in the containment unit (0 when empty)."""
         if os.name == "nt":
-            if not self._job:
+            if not self._job or not self._contained:
                 return 0 if (self.proc is None or self.proc.poll() is not None) else 1
             acc = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
             if _k32.QueryInformationJobObject(
                 self._job, _JobObjectBasicAccountingInformation, ctypes.byref(acc), ctypes.sizeof(acc), None
             ):
                 return int(acc.ActiveProcesses)
-            return 0 if (self.proc is None or self.proc.poll() is not None) else 1
-        if self._pgid is None:
-            return 0
-        try:
-            os.killpg(self._pgid, 0)
-            return 1
-        except ProcessLookupError:
-            return 0
-        except PermissionError:
-            return 1
+            return 1  # fail closed if query fails
+        if self._cgroup_dir is not None:
+            try:
+                pids = [p for p in (self._cgroup_dir / "cgroup.procs").read_text(encoding="utf-8").splitlines() if p.strip()]
+                return len(pids)
+            except OSError:
+                return 1
+        alive = 0
+        if self._pgid is not None:
+            try:
+                os.killpg(self._pgid, 0)
+                alive += 1
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                alive += 1
+        if self.proc is not None:
+            self._tracked_pids |= _posix_descendant_pids(self.proc.pid, self.tree_id)
+        for pid in list(self._tracked_pids):
+            if pid == (self.proc.pid if self.proc else None) and self.proc and self.proc.poll() is not None:
+                self._tracked_pids.discard(pid)
+                continue
+            try:
+                os.kill(pid, 0)
+                alive += 1
+            except ProcessLookupError:
+                self._tracked_pids.discard(pid)
+            except PermissionError:
+                alive += 1
+        return alive
 
-    def terminate(self, grace_timeout: float = 0.3, wait_timeout: float = 2.0) -> tuple[bool, int]:
-        """Terminate the entire process tree, escalating to forced kill if needed.
+    def terminate(self, grace_timeout: float = 0.3, wait_timeout: float = 2.0) -> dict[str, Any]:
+        """Terminate the entire process tree and return truthful containment-verified status."""
+        self.status = TERMINATION_REQUESTED
+        if not self._contained:
+            if self.proc is not None and self.proc.poll() is None:
+                self.proc.kill()
+                try:
+                    self.proc.wait(timeout=wait_timeout)
+                except subprocess.TimeoutExpired:
+                    pass
+            self.status = CONTAINMENT_UNAVAILABLE
+            return {
+                "status": self.status,
+                "tree_terminated": False,
+                "remaining": self.active_count(),
+                "containment_mode": self.containment_mode,
+            }
 
-        Returns (all_terminated, remaining_active_count).
-        """
+        self.status = TERMINATION_IN_PROGRESS
         if os.name == "nt":
             if self._job:
                 _k32.TerminateJobObject(self._job, 124)
             elif self.proc is not None and self.proc.poll() is None:
                 self.proc.kill()
+        elif self._cgroup_dir is not None:
+            kill_file = self._cgroup_dir / "cgroup.kill"
+            if kill_file.exists():
+                try:
+                    kill_file.write_text("1", encoding="utf-8")
+                except OSError:
+                    pass
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    pids = [int(p) for p in (self._cgroup_dir / "cgroup.procs").read_text(encoding="utf-8").splitlines() if p.strip().isdigit()]
+                except OSError:
+                    pids = []
+                if not pids:
+                    break
+                for pid in pids:
+                    try:
+                        os.kill(pid, sig)
+                    except ProcessLookupError:
+                        pass
+                if sig == signal.SIGTERM:
+                    time.sleep(min(grace_timeout, 0.2))
         else:
+            if self.proc is not None:
+                self._tracked_pids |= _posix_descendant_pids(self.proc.pid, self.tree_id)
             if self._pgid is not None:
                 try:
                     os.killpg(self._pgid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
-                deadline = time.monotonic() + grace_timeout
-                while time.monotonic() < deadline and self.active_count() > 0:
-                    if self.proc is not None:
-                        self.proc.poll()
-                    time.sleep(0.02)
-                if self.active_count() > 0:
-                    try:
-                        os.killpg(self._pgid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-            elif self.proc is not None and self.proc.poll() is None:
-                self.proc.kill()
+            for pid in list(self._tracked_pids):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            deadline = time.monotonic() + grace_timeout
+            while time.monotonic() < deadline and self.active_count() > 0:
+                if self.proc is not None:
+                    self.proc.poll()
+                time.sleep(0.02)
+            if self.proc is not None:
+                self._tracked_pids |= _posix_descendant_pids(self.proc.pid, self.tree_id)
+            if self._pgid is not None:
+                try:
+                    os.killpg(self._pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            for pid in list(self._tracked_pids):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
-        # Reap direct child and verify no descendant remains active.
         if self.proc is not None:
             try:
                 self.proc.wait(timeout=wait_timeout)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-                self.proc.wait(timeout=1.0)
+                try:
+                    self.proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
 
         deadline = time.monotonic() + wait_timeout
         remaining = self.active_count()
         while remaining > 0 and time.monotonic() < deadline:
             if os.name == "nt" and self._job:
                 _k32.TerminateJobObject(self._job, 124)
-            elif os.name != "nt" and self._pgid is not None:
+            elif os.name != "nt" and self._cgroup_dir is not None:
                 try:
-                    os.killpg(self._pgid, signal.SIGKILL)
-                except ProcessLookupError:
+                    for p in (self._cgroup_dir / "cgroup.procs").read_text(encoding="utf-8").splitlines():
+                        if p.strip().isdigit():
+                            os.kill(int(p), signal.SIGKILL)
+                except OSError:
                     pass
+            elif os.name != "nt":
+                if self._pgid is not None:
+                    try:
+                        os.killpg(self._pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                for pid in list(self._tracked_pids):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
             time.sleep(0.02)
             remaining = self.active_count()
-        return (remaining == 0, remaining)
+
+        if remaining == 0:
+            self.status = TREE_TERMINATED
+        else:
+            self.status = TERMINATION_INCOMPLETE
+        return {
+            "status": self.status,
+            "tree_terminated": remaining == 0,
+            "remaining": remaining,
+            "containment_mode": self.containment_mode,
+        }
 
     def close(self) -> None:
         if self._closed:
@@ -200,3 +409,9 @@ class ProcessTree:
         if os.name == "nt" and self._job:
             _k32.CloseHandle(self._job)
             self._job = None
+        if self._cgroup_dir is not None:
+            try:
+                self._cgroup_dir.rmdir()
+            except OSError:
+                pass
+            self._cgroup_dir = None

@@ -24,10 +24,11 @@ def main():
     decoy_env = [n for n in os.environ.pop("MIRAGE_DECOY_ENV", "").split(",") if n]
     sink_addr = os.environ.pop("MIRAGE_EVENT_ADDR", "")
     sink_tok = os.environ.pop("MIRAGE_EVENT_TOKEN", "")
+    exec_id = os.environ.pop("MIRAGE_EXEC_ID", "")
     event_sink = None
     if sink_addr and sink_tok:
         host, _, port = sink_addr.rpartition(":")
-        event_sink = (host, int(port), sink_tok)
+        event_sink = (host, int(port), sink_tok, exec_id)
     monitor.install(log_path, [FAKE_HOME / name for name in fake_env.FILES], allow, decoy_env, event_sink=event_sink)
     try:
         tool = runpy.run_path(tool_file)

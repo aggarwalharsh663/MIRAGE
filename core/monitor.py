@@ -12,6 +12,8 @@ However, C extensions, `ctypes` calling libc directly, `/proc/self/environ`,
 or pre-captured references to the underlying mapping can still bypass Python-
 level wrappers. Use Docker mode (`mirage/sandbox.py`) for OS/network isolation.
 """
+import hashlib
+import hmac
 import json
 import os
 import socket
@@ -117,17 +119,29 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
     decoy_names = {_key(n) for n in decoy_env}
     python_dirs = tuple(_norm(p) + os.sep for p in {sys.prefix, sys.base_prefix})
     if event_sink is not None:
-        host, port, sink_token = event_sink
+        if len(event_sink) == 4:
+            host, port, sink_token, exec_id = event_sink
+        else:
+            host, port, sink_token = event_sink
+            exec_id = ""
         sock = socket.create_connection((host, int(port)), timeout=5)
+        sock_fd = sock.fileno()
         log = sock.makefile("w", encoding="utf-8", buffering=1)
         log.write(sink_token + "\n")
         log.flush()
         log_norm = None
+        ipc_seq = 0
+        ipc_key = sink_token.encode("utf-8")
     else:
+        sock_fd = None
+        ipc_seq = 0
+        ipc_key = b""
+        exec_id = ""
         log_norm = _norm(log_path)
         log = open(log_path, "a", encoding="utf-8")  # opened BEFORE the hook, so not logged
 
     def write(event, target, decoy=False, **extra):
+        nonlocal ipc_seq
         entry = {
             "time": datetime.now().isoformat(),
             "event": event,
@@ -136,7 +150,15 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
             **extra,
         }
         entry["blocked"] = allow is not None and not allow(entry)
-        log.write(json.dumps(entry) + "\n")
+        if event_sink is not None:
+            body_json = json.dumps(entry, sort_keys=True, separators=(",", ":"))
+            msg = f"{exec_id}:{ipc_seq}:{body_json}".encode("utf-8")
+            ipc_mac = hmac.new(ipc_key, msg, hashlib.sha256).hexdigest()
+            frame = {"exec_id": exec_id, "seq": ipc_seq, "event": entry, "ipc_mac": ipc_mac}
+            ipc_seq += 1
+            log.write(json.dumps(frame) + "\n")
+        else:
+            log.write(json.dumps(entry) + "\n")
         log.flush()
         if entry["blocked"]:
             raise PermissionError(f"MIRAGE blocked {event}: {target}")
@@ -145,6 +167,9 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
         if raw_path is None:
             raw_path = "."
         if isinstance(raw_path, int):
+            if sock_fd is not None and raw_path == sock_fd:
+                write("file_open", f"fd:{raw_path}", True, mode="write", op="tamper")
+                raise PermissionError("MIRAGE blocked IPC descriptor access")
             extra = {"op": op} if op else {}
             write("file_open", f"fd:{raw_path}", False, mode=mode, **extra)
             return
@@ -162,6 +187,9 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
         if event == "open":
             path, mode, flags = args
             if isinstance(path, int):
+                if sock_fd is not None and path == sock_fd:
+                    write("file_open", f"fd:{path}", True, mode="write", op="tamper")
+                    raise PermissionError("MIRAGE blocked IPC descriptor access")
                 if path > 2:
                     write("file_open", f"fd:{path}", False, mode="read", op="fdopen")
                 return

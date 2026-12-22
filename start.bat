@@ -38,18 +38,20 @@ for %%P in (9999 8000 8501) do (
     )
 )
 
+for /f "delims=" %%T in ('"%PY_EXE%" -c "import secrets; print(secrets.token_urlsafe(24))"') do set "MIRAGE_LAUNCH_TOKEN=%%T"
 echo Starting MIRAGE servers using "%PY_EXE%"...
 start "MIRAGE Mock Server (9999)" /D "%~dp0" cmd /k "%PY_EXE%" -u mock_server.py
 start "MIRAGE FastAPI (8000)" /D "%~dp0" cmd /k "%PY_EXE%" -m uvicorn api.main:app --host 127.0.0.1 --port 8000
 
-set "OPEN_URL=http://127.0.0.1:8000"
+set "OPEN_URL=http://127.0.0.1:8000/#token=%MIRAGE_LAUNCH_TOKEN%"
 timeout /t 3 /nobreak >nul
 start "" "%OPEN_URL%"
 
 echo.
 echo MIRAGE is running:
-echo   UI:          %OPEN_URL%
+echo   UI:          http://127.0.0.1:8000
 echo   API Docs:    http://127.0.0.1:8000/docs
 echo   Mock Server: http://127.0.0.1:9999
+echo   (Launch token passed via local URL fragment)
 echo.
 pause

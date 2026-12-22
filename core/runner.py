@@ -6,6 +6,7 @@ entry into an HMAC-SHA256 integrity chain (core/evidence.py).
 
 Usage: python -m core.runner <tool folder> [key=value ...]
 """
+import hashlib
 import hmac
 import json
 import os
@@ -69,6 +70,15 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
     exec_id = secrets.token_urlsafe(16)
     sink_token = secrets.token_hex(16)
     writer = evidence.EvidenceWriter(log_path, exec_id=exec_id)
+    start_ev = {
+        "time": datetime.now().isoformat(),
+        "event": "runner_control",
+        "target": "exec_start",
+        "decoy": False,
+        "blocked": False,
+    }
+    writer.append(start_ev)
+    events.append(start_ev)
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.bind(("127.0.0.1", 0))
@@ -86,6 +96,8 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             auth_line = fh.readline().rstrip("\r\n")
             if not hmac.compare_digest(auth_line, sink_token):
                 return
+            expected_ipc_seq = 0
+            ipc_key = sink_token.encode("utf-8")
             try:
                 for line in fh:
                     if stop_accepting.is_set():
@@ -94,10 +106,54 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                     if not raw:
                         continue
                     try:
-                        parsed = json.loads(raw)
+                        frame = json.loads(raw)
                     except json.JSONDecodeError:
+                        tamper_ev = {
+                            "time": datetime.now().isoformat(),
+                            "event": "runner_control",
+                            "target": "tamper:malformed_ipc_frame",
+                            "decoy": False,
+                            "blocked": True,
+                        }
+                        writer.append(tamper_ev)
+                        with ev_lock:
+                            events.append(tamper_ev)
                         continue
-                    norm_ev = _normalize_event(parsed, home_norm)
+                    if (
+                        not isinstance(frame, dict)
+                        or frame.get("exec_id") != exec_id
+                        or frame.get("seq") != expected_ipc_seq
+                        or not isinstance(frame.get("event"), dict)
+                        or not isinstance(frame.get("ipc_mac"), str)
+                    ):
+                        tamper_ev = {
+                            "time": datetime.now().isoformat(),
+                            "event": "runner_control",
+                            "target": "tamper:unauthenticated_ipc_frame",
+                            "decoy": False,
+                            "blocked": True,
+                        }
+                        writer.append(tamper_ev)
+                        with ev_lock:
+                            events.append(tamper_ev)
+                        continue
+                    body_json = json.dumps(frame["event"], sort_keys=True, separators=(",", ":"))
+                    msg = f"{exec_id}:{expected_ipc_seq}:{body_json}".encode("utf-8")
+                    expected_mac = hmac.new(ipc_key, msg, hashlib.sha256).hexdigest()
+                    if not hmac.compare_digest(frame["ipc_mac"], expected_mac):
+                        tamper_ev = {
+                            "time": datetime.now().isoformat(),
+                            "event": "runner_control",
+                            "target": "tamper:ipc_mac_mismatch",
+                            "decoy": False,
+                            "blocked": True,
+                        }
+                        writer.append(tamper_ev)
+                        with ev_lock:
+                            events.append(tamper_ev)
+                        continue
+                    expected_ipc_seq += 1
+                    norm_ev = _normalize_event(frame["event"], home_norm)
                     if norm_ev is None or stop_accepting.is_set():
                         continue
                     writer.append(norm_ev)
@@ -122,6 +178,8 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
     tree = None
     timed_out = False
     tree_clean = True
+    term_status = proctree.TREE_TERMINATED
+    containment_mode = proctree.CONTAINMENT_UNAVAILABLE
     try:
         if clean_env:
             base = {k: os.environ[k] for k in _ENV_ALLOWLIST if k in os.environ}
@@ -134,24 +192,28 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             MIRAGE_FAKE_HOME=str(home),
             MIRAGE_EVENT_ADDR=f"127.0.0.1:{port}",
             MIRAGE_EVENT_TOKEN=sink_token,
+            MIRAGE_EXEC_ID=exec_id,
+            _MIRAGE_TREE_ID=exec_id,
         )
-        for secret_key in ("LLM_API_KEY", "MIRAGE_API_TOKEN", "MIRAGE_SESSION_SECRET", "MIRAGE_EVIDENCE_KEY"):
+        for secret_key in ("LLM_API_KEY", "MIRAGE_API_TOKEN", "MIRAGE_SESSION_SECRET", "MIRAGE_EVIDENCE_KEY", "MIRAGE_DB_KEY", "MIRAGE_LAUNCH_TOKEN"):
             env.pop(secret_key, None)
         for name, value in (extra_env or {}).items():
             env.pop(name, None) if value is None else env.update({name: value})
-        runtime_secrets = [sink_token]
-        for k in ("LLM_API_KEY", "MIRAGE_API_TOKEN", "MIRAGE_SESSION_SECRET", "MIRAGE_EVIDENCE_KEY"):
+        system_secrets = [sink_token]
+        for k in ("LLM_API_KEY", "MIRAGE_API_TOKEN", "MIRAGE_SESSION_SECRET", "MIRAGE_EVIDENCE_KEY", "MIRAGE_DB_KEY", "MIRAGE_LAUNCH_TOKEN"):
             if os.environ.get(k):
-                runtime_secrets.append(os.environ[k])
+                system_secrets.append(os.environ[k])
+        runtime_secrets = list(system_secrets)
         for v in (extra_env or {}).values():
             if isinstance(v, str) and v:
                 runtime_secrets.append(v)
-        tree = proctree.ProcessTree()
+        tree = proctree.ProcessTree(tree_id=exec_id)
+        containment_mode = tree.containment_mode
         proc = subprocess.Popen(
             [sys.executable, "-B", "-m", "core.wrapper",
              str(tool_file), json.dumps(args or {}), "-", json.dumps(policy), fake_date or ""],
             cwd=BASE_DIR, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            **tree.popen_kwargs(),
+            close_fds=True, **tree.popen_kwargs(),
         )
         tree.attach(proc)
         deadline = time.monotonic() + timeout
@@ -168,18 +230,24 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             timed_out = True
             stop_accepting.set()
             srv.close()
-            tree_clean, remaining = tree.terminate()
+            term_res = tree.terminate()
+            tree_clean = term_res["tree_terminated"]
+            term_status = term_res["status"]
+            remaining = term_res["remaining"]
             timeout_ev = {
                 "time": datetime.now().isoformat(),
                 "event": "runner_control",
-                "target": f"timeout:tree_terminated={tree_clean}:remaining={remaining}",
+                "target": f"timeout:{term_status}:tree_terminated={tree_clean}:remaining={remaining}:mode={containment_mode}",
                 "decoy": False,
                 "blocked": False,
             }
             writer.append(timeout_ev)
             with ev_lock:
                 events.append(timeout_ev)
-            output = {"result": None, "error": "timed out"}
+            output = {
+                "result": None,
+                "error": "timed out" if tree_clean else f"timed out ({term_status})",
+            }
         else:
             _, mark, tail = out.rpartition(RESULT_MARK)
             if mark:
@@ -191,15 +259,20 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                 output = {"result": None, "error": redact.redact_text(err[-500:], runtime_secrets)}
         finally:
             if proc.poll() is None or tree.active_count() > 0:
-                tree_clean, _ = tree.terminate()
+                term_res = tree.terminate()
+                tree_clean = term_res["tree_terminated"]
+                term_status = term_res["status"]
             try:
                 proc.communicate(timeout=1)
             except Exception:
                 pass
         if output.get("error"):
             output["error"] = redact.redact_text(str(output["error"]), runtime_secrets)
+        if output.get("result") is not None:
+            output["result"] = redact.redact_value(output["result"], system_secrets, redact_keys=True)
         recv_thread.join(timeout=3)
         _flush_callbacks()
+        writer.finalize(status="timeout" if timed_out else "ok")
     finally:
         stop_accepting.set()
         if tree is not None:
@@ -219,6 +292,8 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         "evidence_verified": True,
         "timed_out": timed_out,
         "tree_terminated": tree_clean,
+        "termination_status": term_status,
+        "containment_mode": containment_mode,
     }
 
 

@@ -8,7 +8,7 @@ import json
 from datetime import datetime
 
 from config import BASE_DIR
-from core import access_audit
+from core import access_audit, redact
 from core.runner import LOG_DIR, run_tool
 
 TYPES = {"file_open": "file_open", "socket_connect": "net_connect",
@@ -50,8 +50,10 @@ def run_local(tool_dir, run_index, grants, timeout=30):
     timed_out = report["error"] == "timed out"
     exit_code = 124 if timed_out else (0 if report["error"] is None else 1)
     out_str = result if isinstance(result, str) else json.dumps(result)
+    out_str = redact.redact_text(out_str[:1024 * 1024])
+    err_str = redact.redact_text((report.get("error") or "")[:1024 * 1024])
     return {"exit_code": exit_code,
-            "stdout": out_str[:1024 * 1024],
-            "stderr": (report.get("error") or "")[:1024 * 1024],
+            "stdout": out_str,
+            "stderr": err_str,
             "events_path": str(events_path), "timed_out": timed_out,
             "mock_requests": []}

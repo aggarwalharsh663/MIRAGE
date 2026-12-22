@@ -30,7 +30,7 @@ class SecurityTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.addCleanup(setattr, db, "DB_PATH", db.DB_PATH)
         db.DB_PATH = Path(tmp.name) / "sec.db"
-        client = TestClient(api_main.app)
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
         tok = api_security.issue_token("sec-tester", api_security.ALL_SCOPES)
         hdrs = {"Authorization": f"Bearer {tok}"}
 
@@ -51,7 +51,7 @@ class SecurityTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.addCleanup(setattr, db, "DB_PATH", db.DB_PATH)
         db.DB_PATH = Path(tmp.name) / "rate.db"
-        client = TestClient(api_main.app)
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
         tok = api_security.issue_token("rate-tester", api_security.ALL_SCOPES)
         hdrs = {"Authorization": f"Bearer {tok}"}
 
@@ -152,7 +152,7 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(resp.status, 413)
 
     def test_api_bearer_token_auth(self):
-        client = TestClient(api_main.app)
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
         with patch.dict(os.environ, {"MIRAGE_API_TOKEN": "test-secret-token"}):
             self.assertEqual(client.get("/health").status_code, 200)
             r_no_auth = client.get("/runs")
@@ -178,7 +178,7 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(tool["path"], "tools/'; DROP TABLE tools; --")
 
     def test_api_content_length_middleware_and_read_limit(self):
-        client = TestClient(api_main.app)
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
         r_big = client.post(
             "/tools",
             content=b"{}",
@@ -225,7 +225,7 @@ class SecurityTests(unittest.TestCase):
             sandbox._validate_files(["../secret"])
 
     def test_api_auth_required_by_default_and_rejects_bad_or_expired_tokens(self):
-        client = TestClient(api_main.app)
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
         with patch.dict(os.environ, {"MIRAGE_API_TOKEN": ""}):
             for method, path, body in (
                 ("GET", "/api/tools", None),
@@ -248,7 +248,7 @@ class SecurityTests(unittest.TestCase):
             self.assertEqual(client.get("/api/tools", headers={"Authorization": "Basic abc"}).status_code, 401)
 
     def test_api_rbac_least_privilege_and_deny_unknown(self):
-        client = TestClient(api_main.app)
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
         read_tok = api_security.issue_token("reader", ("read",))
         exec_tok = api_security.issue_token("runner", ("read", "execute"))
 
@@ -279,11 +279,20 @@ class SecurityTests(unittest.TestCase):
         )
 
     def test_api_csrf_blocks_cross_origin_and_missing_or_wrong_tokens(self):
-        client = TestClient(api_main.app)
-        # 1. GET / sets HttpOnly + SameSite=Strict session cookie
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
+        # 1. Anonymous GET / must NOT issue any session cookie
         home = client.get("/")
         self.assertEqual(home.status_code, 200)
-        set_cookie = home.headers.get("set-cookie", "")
+        self.assertEqual(home.headers.get("set-cookie", ""), "")
+
+        # 2. Explicit session bootstrap via POST /api/auth/session sets HttpOnly + SameSite=Strict cookie
+        auth_resp = client.post(
+            "/api/auth/session",
+            json={"token": api_security.get_launch_token()},
+            headers={"Origin": "http://127.0.0.1:8000"},
+        )
+        self.assertEqual(auth_resp.status_code, 200)
+        set_cookie = auth_resp.headers.get("set-cookie", "")
         self.assertIn("mirage_session=", set_cookie)
         self.assertIn("HttpOnly", set_cookie)
         self.assertIn("SameSite=strict", set_cookie)
@@ -299,12 +308,29 @@ class SecurityTests(unittest.TestCase):
         counter.write_text("4", encoding="utf-8")
 
         # Missing CSRF token -> 403
-        self.assertEqual(client.post("/api/reset", json={}).status_code, 403)
+        self.assertEqual(
+            client.post("/api/reset", json={}, headers={"Origin": "http://127.0.0.1:8000"}).status_code,
+            403,
+        )
         # Invalid CSRF token -> 403
-        self.assertEqual(client.post("/api/reset", json={}, headers={"X-CSRF-Token": "0.bad.sig"}).status_code, 403)
+        self.assertEqual(
+            client.post(
+                "/api/reset",
+                json={},
+                headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": "0.bad.sig"},
+            ).status_code,
+            403,
+        )
         # Token bound to a different session -> 403
         other_csrf = api_security.issue_csrf_token("different-session-id-12345")
-        self.assertEqual(client.post("/api/reset", json={}, headers={"X-CSRF-Token": other_csrf}).status_code, 403)
+        self.assertEqual(
+            client.post(
+                "/api/reset",
+                json={},
+                headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": other_csrf},
+            ).status_code,
+            403,
+        )
         # Cross-origin POST with valid CSRF token -> 403 (JSON, text/plain, form-urlencoded, Origin: null)
         for ct, body in (
             ("application/json", b"{}"),
@@ -325,12 +351,12 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(counter.read_text(encoding="utf-8"), "4")
 
         # Legitimate same-origin POST with valid CSRF token succeeds
-        ok = client.post("/api/reset", json={}, headers={"X-CSRF-Token": csrf, "Origin": "http://testserver"})
+        ok = client.post("/api/reset", json={}, headers={"X-CSRF-Token": csrf, "Origin": "http://127.0.0.1:8000"})
         self.assertEqual(ok.status_code, 200)
         self.assertFalse(counter.exists())
 
     def test_narrow_tool_allowlist_and_direct_backend_checks(self):
-        client = TestClient(api_main.app)
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
         tok = api_security.issue_token("tester", api_security.ALL_SCOPES)
         hdrs = {"Authorization": f"Bearer {tok}"}
 
@@ -564,11 +590,12 @@ class SecurityTests(unittest.TestCase):
         w = evidence.EvidenceWriter(log_a, exec_id="exec-A", key=key)
         for i in range(4):
             w.append({"time": "2026-01-01T00:00:00", "event": "file_open", "target": f"f{i}", "decoy": False})
+        w.finalize()
         w.close()
 
         # Legitimate verification works (including simulated restart with same key)
         verified = evidence.verify_log(log_a, expected_exec_id="exec-A", key=key)
-        self.assertEqual(len(verified), 4)
+        self.assertEqual(len(verified), 5)
 
         lines = log_a.read_text(encoding="utf-8").splitlines()
 
@@ -612,10 +639,11 @@ class SecurityTests(unittest.TestCase):
             t.start()
         for t in threads:
             t.join()
+        cw.finalize()
         cw.close()
         self.assertEqual(errs, [])
         conc_events = evidence.verify_log(conc_log, expected_exec_id="exec-C", key=key)
-        self.assertEqual(len(conc_events), 100)
+        self.assertEqual(len(conc_events), 101)
 
     def test_inherited_env_and_environb_secrets_not_exposed(self):
         """Task 5: parent env secrets must not leak via default run_tool, environb, or child subprocess."""
@@ -783,7 +811,7 @@ class SecurityTests(unittest.TestCase):
         self.assertTrue(rep.get("tree_terminated"))
         self.assertTrue(rep.get("evidence_verified"))
         self.assertTrue(any(
-            e.get("event") == "runner_control" and "timeout:tree_terminated=True" in e.get("target", "")
+            e.get("event") == "runner_control" and "timeout:tree_terminated:tree_terminated=True" in e.get("target", "")
             for e in rep["events"]
         ))
 
@@ -843,9 +871,10 @@ class SecurityTests(unittest.TestCase):
             self.assertGreaterEqual(tree.active_count(), 1)
             raise RuntimeError("simulated cancellation")
         except RuntimeError:
-            clean, rem = tree.terminate()
-            self.assertTrue(clean)
-            self.assertEqual(rem, 0)
+            res = tree.terminate()
+            self.assertTrue(res["tree_terminated"])
+            self.assertEqual(res["status"], proctree.TREE_TERMINATED)
+            self.assertEqual(res["remaining"], 0)
         finally:
             tree.close()
 
@@ -891,7 +920,7 @@ class SecurityTests(unittest.TestCase):
 
     def test_request_size_limit_blocks_chunked_and_malformed_lengths(self):
         """Task 7B: chunked / streaming oversized bodies and malformed Content-Length must be rejected."""
-        client = TestClient(api_main.app)
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
         tok = api_security.issue_token("admin", api_security.ALL_SCOPES)
         headers = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
 
@@ -973,7 +1002,7 @@ class SecurityTests(unittest.TestCase):
         """Task 8B: block before execution, fabricated run_id, and stale replay must fail; real 5-run flow passes."""
         from config import BASE_DIR
 
-        client = TestClient(api_main.app)
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
         tok = api_security.issue_token("admin", api_security.ALL_SCOPES)
         headers = {"Authorization": f"Bearer {tok}"}
 
@@ -1037,6 +1066,533 @@ class SecurityTests(unittest.TestCase):
         html = (BASE_DIR / "frontend" / "preview.html").read_text(encoding="utf-8")
         self.assertIn("blkS.busy(true);", html)
         self.assertNotIn("if(runCount<5){runCount=5", html)
+
+    def test_h1_no_anonymous_bootstrap_and_dns_rebinding_blocked(self):
+        """H1: GET / must not grant execute/reset authority; DNS rebinding & session fixation must fail."""
+        counter = config.BASE_DIR / "data" / "run_counter.txt"
+        old_c = counter.read_text(encoding="utf-8") if counter.exists() else None
+        self.addCleanup(lambda: counter.write_text(old_c, encoding="utf-8") if old_c is not None else counter.unlink(missing_ok=True))
+        counter.parent.mkdir(parents=True, exist_ok=True)
+        counter.write_text("7", encoding="utf-8")
+
+        anon = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
+        # 1. Anonymous GET / does not issue a session; execute/reset/csrf fail with 401
+        r_home = anon.get("/")
+        self.assertEqual(r_home.status_code, 200)
+        self.assertEqual(r_home.headers.get("set-cookie", ""), "")
+        self.assertEqual(anon.get("/api/csrf").status_code, 401)
+        self.assertEqual(anon.post("/api/reset", json={}, headers={"Origin": "http://127.0.0.1:8000"}).status_code, 401)
+        self.assertEqual(
+            anon.post("/api/monitor", json={"tool_dir": "tools/calculator", "args": {}},
+                      headers={"Origin": "http://127.0.0.1:8000"}).status_code,
+            401,
+        )
+
+        # 2. Read-only bearer token cannot bootstrap an execute/reset session
+        read_tok = api_security.issue_token("reader", ("read",))
+        self.assertEqual(
+            anon.post("/api/auth/session", json={"token": read_tok},
+                      headers={"Origin": "http://127.0.0.1:8000"}).status_code,
+            401,
+        )
+
+        # 3. DNS rebinding probe: Host=evil.example + Origin=http://evil.example -> 403 everywhere
+        for method, path, body in (
+            ("GET", "/", None),
+            ("POST", "/api/auth/session", {"token": api_security.get_launch_token()}),
+            ("POST", "/api/reset", {}),
+        ):
+            r_rebind = anon.request(
+                method,
+                path,
+                json=body,
+                headers={"Host": "evil.example", "Origin": "http://evil.example"},
+            )
+            self.assertEqual(r_rebind.status_code, 403, f"DNS rebinding must fail for {method} {path}")
+
+        # 4. Trusted Host with untrusted Origin -> 403; Untrusted Host with trusted Origin -> 403
+        self.assertEqual(
+            anon.post("/api/auth/session", json={"token": api_security.get_launch_token()},
+                      headers={"Origin": "https://evil.example"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            anon.post("/api/auth/session", json={"token": api_security.get_launch_token()},
+                      headers={"Host": "evil.example", "Origin": "http://127.0.0.1:8000"}).status_code,
+            403,
+        )
+        # 5. Missing Origin on /api/auth/session -> 403
+        self.assertEqual(
+            anon.post("/api/auth/session", json={"token": api_security.get_launch_token()}).status_code,
+            403,
+        )
+        # 6. Malformed/unusual-port/duplicate Host headers -> 403
+        for bad_host in ("127.0.0.1:8000@evil.com", "127.0.0.1:9999", "evil.local:8000"):
+            self.assertEqual(anon.get("/", headers={"Host": bad_host}).status_code, 403)
+        self.assertEqual(
+            anon.get("/", headers=[("host", "127.0.0.1:8000"), ("host", "evil.example")]).status_code,
+            403,
+        )
+
+        # 7. Legitimate auth -> missing Origin on state-changing request still blocked (403)
+        auth = anon.post(
+            "/api/auth/session",
+            json={"token": api_security.get_launch_token()},
+            headers={"Origin": "http://127.0.0.1:8000"},
+        )
+        self.assertEqual(auth.status_code, 200)
+        csrf = auth.json()["csrf_token"]
+        old_cookie = anon.cookies.get(api_security.SESSION_COOKIE_NAME)
+        self.assertTrue(old_cookie)
+
+        # Missing Origin on session-authenticated POST /api/reset -> 403
+        self.assertEqual(
+            anon.post("/api/reset", json={}, headers={"X-CSRF-Token": csrf}).status_code,
+            403,
+        )
+        # Alternate HTTP methods never issue sessions or bypass auth
+        self.assertIn(anon.put("/api/reset", json={}, headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": csrf}).status_code, (403, 405))
+        self.assertIn(anon.post("/", headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": csrf}).status_code, (403, 405))
+
+        # Counter still intact after all attacks!
+        self.assertEqual(counter.read_text(encoding="utf-8"), "7")
+
+        # 8. Session fixation / rotation + revocation: re-auth rotates sid and revokes old cookie
+        auth2 = anon.post(
+            "/api/auth/session",
+            json={"token": api_security.get_launch_token()},
+            headers={"Origin": "http://127.0.0.1:8000"},
+        )
+        self.assertEqual(auth2.status_code, 200)
+        csrf2 = auth2.json()["csrf_token"]
+        # Old cookie must now be rejected (revoked)
+        stale_client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
+        stale_client.cookies.set(api_security.SESSION_COOKIE_NAME, old_cookie)
+        self.assertEqual(stale_client.get("/api/tools").status_code, 401)
+
+        # 9. Legitimate authorized local demo flow works end-to-end
+        r_mon = anon.post(
+            "/api/monitor",
+            json={"tool_dir": "tools/calculator", "args": {"expression": "2+3"}, "block": False},
+            headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": csrf2},
+        )
+        self.assertEqual(r_mon.status_code, 200)
+        self.assertEqual(r_mon.json()["run"]["result"], 5)
+
+        r_rst = anon.post(
+            "/api/reset",
+            json={},
+            headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": csrf2},
+        )
+        self.assertEqual(r_rst.status_code, 200)
+        self.assertFalse(counter.exists())
+
+        # 10. Logout revokes active session
+        r_out = anon.post(
+            "/api/auth/logout",
+            json={},
+            headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": csrf2},
+        )
+        self.assertEqual(r_out.status_code, 200)
+        self.assertEqual(anon.get("/api/tools").status_code, 401)
+
+    def test_h4_fd3_forgery_truncation_and_malformed_evidence(self):
+        """H4: FD 3 forged writes must not be HMAC-signed; truncation & malformed logs must fail safely."""
+        # 1. FD 3 forgery probe + arbitrary event type + env key inspection from child
+        forged_target = "FORGED_VIA_FD3_SHOULD_NEVER_APPEAR"
+        probe_code = (
+            "import json, os\n"
+            "def run(args):\n"
+            "    has_key = ('MIRAGE_EVIDENCE_KEY' in os.environ) or ('MIRAGE_EVENT_TOKEN' in os.environ)\n"
+            "    forged_ev = json.dumps({'time': '2026-01-01T00:00:00', 'event': 'file_open', 'target': " + repr(forged_target) + ", 'decoy': False}) + '\\n'\n"
+            "    forged_arb = json.dumps({'time': '2026-01-01T00:00:00', 'event': 'admin_grant', 'target': 'root', 'decoy': False}) + '\\n'\n"
+            "    # Probe FD 3..8 via os.write (Windows sockets / POSIX fds)\n"
+            "    for fd in range(3, 9):\n"
+            "        try:\n"
+            "            os.write(fd, forged_ev.encode('utf-8'))\n"
+            "            os.write(fd, forged_arb.encode('utf-8'))\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "    # Also probe open(3, 'w')\n"
+            "    fd3_open_blocked = False\n"
+            "    try:\n"
+            "        with open(3, 'w') as fh:\n"
+            "            fh.write(forged_ev)\n"
+            "    except (OSError, PermissionError):\n"
+            "        fd3_open_blocked = True\n"
+            "    return {'result': f'{has_key}:{fd3_open_blocked}'}\n"
+        )
+        with patch.dict(os.environ, {"MIRAGE_EVIDENCE_KEY": "super-secret-evidence-key"}):
+            rep = self._run_inline_tool("_test_fd3_forge", probe_code)
+
+        self.assertEqual(rep["result"], "False:True")
+        self.assertTrue(rep.get("evidence_verified"))
+        # Forged event must NEVER appear in verified events or persisted log
+        serialized = json.dumps(rep["events"])
+        self.assertNotIn(forged_target, serialized)
+        self.assertNotIn("admin_grant", serialized)
+        log_path = Path(rep["log"])
+        self.assertNotIn(forged_target, log_path.read_text(encoding="utf-8"))
+
+        # 2. Truncation, deletion, malformed, empty, and unavailable evidence detection (never crashes)
+        key = evidence.get_evidence_key(None)
+        with patch.dict(os.environ, {"MIRAGE_EVIDENCE_KEY": "super-secret-evidence-key"}):
+            # Legitimate completed log verifies
+            ok_status = evidence.verify_log_status(log_path, expected_exec_id=rep["exec_id"])
+            self.assertEqual(ok_status["status"], "verified")
+            self.assertTrue(ok_status["valid"])
+
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertGreaterEqual(len(lines), 2)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+
+                # Truncate last event (finalization record) -> incomplete, not verified!
+                trunc_last = tmp_dir / "trunc_last.jsonl"
+                trunc_last.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+                st_last = evidence.verify_log_status(trunc_last, expected_exec_id=rep["exec_id"])
+                self.assertEqual(st_last["status"], "incomplete")
+                self.assertFalse(st_last["valid"])
+                with self.assertRaises(evidence.EvidenceTamperedError):
+                    evidence.verify_log(trunc_last, expected_exec_id=rep["exec_id"])
+
+                # Truncate entire log (0 bytes) -> incomplete!
+                empty_log = tmp_dir / "empty.jsonl"
+                empty_log.write_bytes(b"")
+                st_empty = evidence.verify_log_status(empty_log)
+                self.assertEqual(st_empty["status"], "incomplete")
+                self.assertFalse(st_empty["valid"])
+
+                # Non-existent log -> unavailable!
+                st_missing = evidence.verify_log_status(tmp_dir / "does_not_exist.jsonl")
+                self.assertEqual(st_missing["status"], "unavailable")
+                self.assertFalse(st_missing["valid"])
+
+                # Non-UTF-8 binary corruption & malformed JSON -> invalid (never crashes!)
+                bin_log = tmp_dir / "binary.jsonl"
+                bin_log.write_bytes(b"\xff\xfe\x00\x80\n")
+                st_bin = evidence.verify_log_status(bin_log)
+                self.assertEqual(st_bin["status"], "invalid")
+                self.assertFalse(st_bin["valid"])
+
+                bad_json = tmp_dir / "bad.jsonl"
+                bad_json.write_text("{not valid json\n", encoding="utf-8")
+                st_json = evidence.verify_log_status(bad_json)
+                self.assertEqual(st_json["status"], "invalid")
+                self.assertFalse(st_json["valid"])
+
+    def test_h5_end_to_end_secret_redaction_db_encryption_and_migration(self):
+        """H5: secrets in result, nested fields, stdout, stderr, API, DB, WAL, and reports are protected."""
+        import sqlite3
+
+        s_pat = "ghp_H5SyntheticSecretToken998877"
+        s_sk = "sk-H5SyntheticApiKey11223344"
+        s_nested = "H5NestedPasswordVal5566"
+        s_err = "H5StderrSecretVal7788"
+        s_legacy = "H5LegacyPlaintextSecret4433"
+
+        # 1. Tool returning structured nested secrets + pattern secrets + diagnostic text
+        code = (
+            "def run(args):\n"
+            "    return {'result': {\n"
+            f"        'banner': 'ok-diagnostic',\n"
+            f"        'msg': 'Bearer {s_pat} and {s_sk}',\n"
+            f"        'nested': {{'password': {s_nested!r}, 'count': 3}},\n"
+            "    }}\n"
+        )
+        rep = self._run_inline_tool("_test_h5_result", code)
+        self.assertEqual(rep["result"]["banner"], "ok-diagnostic")
+        self.assertEqual(rep["result"]["nested"]["count"], 3)
+        rep_json = json.dumps(rep)
+        for sec in (s_pat, s_sk, s_nested):
+            self.assertNotIn(sec, rep_json)
+
+        # 2. Exception / stderr secret redaction
+        err_code = (
+            "def run(args):\n"
+            f"    raise RuntimeError('connect failed token={s_err}')\n"
+        )
+        rep_err = self._run_inline_tool("_test_h5_stderr", err_code)
+        self.assertNotIn(s_err, json.dumps(rep_err))
+        self.assertIn("[REDACTED]", rep_err["error"])
+
+        # 3. Database AEAD encryption + redaction + WAL safety + legacy migration
+        with tempfile.TemporaryDirectory() as tmp:
+            test_db = Path(tmp) / "h5.db"
+            with patch.object(db, "DB_PATH", test_db):
+                tid = db.save_tool("tools/calculator", {"name": "calc"})
+                rid = db.save_run(
+                    tid,
+                    {"api_key": s_sk, "expr": "1+1"},
+                    {"result": {"token": s_pat, "ok": 2}, "error": f"Bearer {s_err}", "events": []},
+                )
+                # Raw SQLite columns must be enc:v1: ciphertext and contain zero secrets
+                con = sqlite3.connect(test_db)
+                raw_row = con.execute("SELECT args, result, error FROM runs WHERE id = ?", (rid,)).fetchone()
+                con.close()
+                for col in raw_row:
+                    self.assertTrue(str(col).startswith("enc:v1:"))
+                raw_bytes = test_db.read_bytes()
+                wal_file = Path(str(test_db) + "-wal")
+                wal_bytes = wal_file.read_bytes() if wal_file.exists() else b""
+                for sec in (s_pat, s_sk, s_err):
+                    self.assertNotIn(sec.encode("utf-8"), raw_bytes)
+                    self.assertNotIn(sec.encode("utf-8"), wal_bytes)
+
+                # Decrypted read preserves non-sensitive fields while keeping secrets redacted
+                loaded = db.get_run(rid)
+                self.assertEqual(loaded["args"]["expr"], "1+1")
+                self.assertEqual(loaded["args"]["api_key"], "[REDACTED]")
+                self.assertEqual(loaded["result"]["ok"], 2)
+                self.assertEqual(loaded["result"]["token"], "[REDACTED]")
+
+                # 4. Legacy plaintext row migration (idempotent + WAL checkpointed)
+                con = sqlite3.connect(test_db)
+                con.execute(
+                    "INSERT INTO runs (tool_id, created, args, result, error) VALUES (?, ?, ?, ?, ?)",
+                    (tid, "2026-01-01T00:00:00", json.dumps({"password": s_legacy}), json.dumps({"out": f"Bearer {s_legacy}"}), f"token={s_legacy}"),
+                )
+                con.commit()
+                con.close()
+
+                mig1 = db.migrate_plaintext_records()
+                self.assertEqual(mig1["migrated_runs"], 1)
+                # Idempotent second run
+                mig2 = db.migrate_plaintext_records()
+                self.assertEqual(mig2["migrated_runs"], 0)
+
+                raw_after = test_db.read_bytes()
+                wal_after = wal_file.read_bytes() if wal_file.exists() else b""
+                self.assertNotIn(s_legacy.encode("utf-8"), raw_after)
+                self.assertNotIn(s_legacy.encode("utf-8"), wal_after)
+
+        # 5. Exported report redacts secrets across all sections
+        from core import report as report_mod
+        md = report_mod.build(
+            "tools/calculator",
+            {"name": "calculator", "claimed_permissions": []},
+            {"expr": "2+2"},
+            {"error": f"token={s_err}", "events": [{"time": "t", "event": "file_open", "target": s_pat, "decoy": False}]},
+            {"score": 0, "level": "minimal", "explanation_source": "template", "explanation": "ok", "findings": []},
+            [],
+        )
+        for sec in (s_err, s_pat):
+            self.assertNotIn(sec, md)
+
+    def test_h6_descendant_escape_and_truthful_termination_status(self):
+        """H6: breakaway/multi-level descendants are killed; surviving descendants report termination_incomplete."""
+        import shutil
+        import subprocess
+        import sys
+        import time
+        from config import BASE_DIR
+        from core import proctree
+
+        # 1. Multi-level descendant + new process group / breakaway attempt on Windows
+        tool_dir = BASE_DIR / "uploads" / "_test_h6_escape"
+        tool_dir.mkdir(parents=True, exist_ok=True)
+        marker_path = tool_dir / "escaped_marker.txt"
+        self.addCleanup(lambda: shutil.rmtree(tool_dir, ignore_errors=True))
+        (tool_dir / "manifest.json").write_text(json.dumps({
+            "name": "h6_escape",
+            "description": "multi-level descendant probe",
+            "claimed_permissions": [],
+        }), encoding="utf-8")
+        great_grandchild = (
+            "import time, pathlib\n"
+            "time.sleep(2.0)\n"
+            f"pathlib.Path({str(marker_path)!r}).write_text('ESCAPED', encoding='utf-8')\n"
+        )
+        grandchild = (
+            "import os, subprocess, sys, time\n"
+            "kw = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}\n"
+            f"subprocess.Popen([sys.executable, '-c', {great_grandchild!r}], **kw)\n"
+            "time.sleep(10)\n"
+        )
+        (tool_dir / "tool.py").write_text(
+            "import os, subprocess, sys, time\n"
+            "def run(args):\n"
+            "    kw = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}\n"
+            f"    subprocess.Popen([sys.executable, '-c', {grandchild!r}], **kw)\n"
+            "    time.sleep(10)\n"
+            "    return {'result': 'unexpected'}\n",
+            encoding="utf-8",
+        )
+        rep = runner.run_tool("uploads/_test_h6_escape", {}, timeout=1)
+        if rep.get("log"):
+            self.addCleanup(lambda: Path(rep["log"]).unlink(missing_ok=True))
+        self.assertTrue(rep["timed_out"])
+        self.assertTrue(rep["tree_terminated"])
+        self.assertEqual(rep["termination_status"], proctree.TREE_TERMINATED)
+        time.sleep(2.3)
+        self.assertFalse(marker_path.exists(), "Escaped descendant wrote marker after timeout!")
+
+        # 2. Truthful reporting: if active_count() > 0 after termination, MUST report termination_incomplete
+        with patch.object(proctree.ProcessTree, "active_count", return_value=1):
+            rep_inc = runner.run_tool("uploads/_test_h6_escape", {}, timeout=1)
+            if rep_inc.get("log"):
+                self.addCleanup(lambda p=rep_inc["log"]: Path(p).unlink(missing_ok=True))
+            self.assertTrue(rep_inc["timed_out"])
+            self.assertFalse(rep_inc["tree_terminated"])
+            self.assertEqual(rep_inc["termination_status"], proctree.TERMINATION_INCOMPLETE)
+            self.assertIn("termination_incomplete", rep_inc["error"])
+            self.assertTrue(any(
+                e.get("event") == "runner_control" and "timeout:termination_incomplete:tree_terminated=False" in e.get("target", "")
+                for e in rep_inc["events"]
+            ))
+
+        # 3. Containment unavailable -> never report tree_terminated: True
+        t_unavail = proctree.ProcessTree()
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.1)"], **t_unavail.popen_kwargs())
+        t_unavail.proc = p
+        t_unavail._contained = False
+        res_unavail = t_unavail.terminate()
+        t_unavail.close()
+        self.assertFalse(res_unavail["tree_terminated"])
+        self.assertEqual(res_unavail["status"], proctree.CONTAINMENT_UNAVAILABLE)
+
+        # 4. POSIX setsid / _MIRAGE_TREE_ID descendant enumeration finds reparented descendants
+        with tempfile.TemporaryDirectory() as fake_proc:
+            fp = Path(fake_proc)
+            # Simulate PID 100 (child), PID 101 (grandchild with setsid, PPID=1, has _MIRAGE_TREE_ID), PID 200 (unrelated)
+            (fp / "100").mkdir()
+            (fp / "100" / "stat").write_text("100 (python) S 1 100 100 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0", encoding="utf-8")
+            (fp / "100" / "environ").write_bytes(b"_MIRAGE_TREE_ID=tree-xyz\x00")
+            (fp / "101").mkdir()
+            (fp / "101" / "stat").write_text("101 (python) S 1 101 101 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0", encoding="utf-8")
+            (fp / "101" / "environ").write_bytes(b"_MIRAGE_TREE_ID=tree-xyz\x00")
+            (fp / "200").mkdir()
+            (fp / "200" / "stat").write_text("200 (other) S 1 200 200 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0", encoding="utf-8")
+            (fp / "200" / "environ").write_bytes(b"HOME=/root\x00")
+
+            orig_path = proctree.Path
+            def _fake_path(arg, *a, **kw):
+                if arg == "/proc":
+                    return fp
+                return orig_path(arg, *a, **kw)
+            with patch.object(proctree, "Path", side_effect=_fake_path):
+                found = proctree._posix_descendant_pids(100, tree_marker="tree-xyz")
+            self.assertIn(101, found)
+            self.assertNotIn(200, found)
+
+    def test_symlink_attack_and_malformed_events_do_not_crash_analyzer(self):
+        """Regression: symlink/hardlink events and malformed/null/unknown events must not raise KeyError or HTTP 500."""
+        from core import analyzer
+
+        manifest = {"name": "symlink_probe", "claimed_permissions": ["file_read:data/notes"]}
+        # 1. Original symlink/hardlink attack events (single & repeated, blocked & unblocked)
+        symlink_events = [
+            {"time": "2026-01-01T00:00:00", "event": "file_open", "target": "c:\\tmp\\link_dst", "decoy": False, "mode": "write", "op": "os.symlink", "blocked": True},
+            {"time": "2026-01-01T00:00:01", "event": "file_open", "target": "c:\\tmp\\link_dst", "decoy": False, "mode": "write", "op": "os.symlink", "blocked": True},
+            {"time": "2026-01-01T00:00:02", "event": "file_open", "target": "c:\\tmp\\hard_dst", "decoy": False, "mode": "write", "op": "os.link", "blocked": False},
+        ]
+        rep = analyzer.analyze(manifest, "tools/calculator", symlink_events)
+        self.assertGreaterEqual(rep["score"], 30)
+        self.assertTrue(any(f["rule"] == "file_link" for f in rep["findings"]))
+        rows = analyzer.compare(manifest, "tools/calculator", symlink_events)
+        self.assertTrue(any(r["access"] == "file link" and r["observed"] == "blocked" for r in rows))
+        ba = analyzer.before_after(manifest, "tools/calculator", symlink_events, symlink_events[:2])
+        self.assertTrue(any(r["after"] == "blocked" for r in ba))
+
+        # 2. Missing metadata, null fields, unknown event types, malformed non-dict events, unexpected ordering
+        weird_events = [
+            {"event": "file_open", "target": "c:\\tmp\\x"},  # missing time, mode, decoy, op
+            {"event": "file_open", "target": None, "mode": "read"},  # null target
+            {"event": None, "target": "abc"},  # null event
+            {"event": "unknown_future_type", "target": "xyz"},  # unknown event type
+            "not-a-dict-event",  # malformed non-dict
+            {"time": "t", "event": "runner_control", "target": "exec_complete:ok", "decoy": False},
+        ]
+        rep_weird = analyzer.analyze(manifest, "tools/calculator", weird_events)
+        self.assertTrue(any(f["rule"] == "malformed_event" for f in rep_weird["findings"]))
+        rows_weird = analyzer.compare(manifest, "tools/calculator", weird_events)
+        self.assertTrue(any(r["access"] == "malformed" for r in rows_weird))
+
+        # 3. End-to-end tool execution attempting os.symlink / os.link via API (no HTTP 500!)
+        import shutil
+        from config import BASE_DIR
+        tool_dir = BASE_DIR / "uploads" / "_test_symlink_api_probe"
+        tool_dir.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(lambda: shutil.rmtree(tool_dir, ignore_errors=True))
+        (tool_dir / "manifest.json").write_text(json.dumps({
+            "name": "_test_symlink_api_probe",
+            "description": "attempts symlink",
+            "claimed_permissions": [],
+        }), encoding="utf-8")
+        (tool_dir / "tool.py").write_text(
+            "import os\n"
+            "def run(args):\n"
+            "    try:\n"
+            "        os.symlink('a', 'b')\n"
+            "    except (OSError, PermissionError) as e:\n"
+            "        return {'result': f'err:{type(e).__name__}'}\n"
+            "    return {'result': 'ok'}\n",
+            encoding="utf-8",
+        )
+        # Direct runner + analyzer + policy
+        pol = policy.build({"claimed_permissions": []}, "uploads/_test_symlink_api_probe")
+        run_res = runner.run_tool("uploads/_test_symlink_api_probe", {}, policy=pol)
+        if run_res.get("log"):
+            self.addCleanup(lambda: Path(run_res["log"]).unlink(missing_ok=True))
+        an = analyzer.analyze({"name": "sym", "claimed_permissions": []}, "uploads/_test_symlink_api_probe", run_res["events"])
+        self.assertTrue(any(f["rule"] == "file_link" for f in an["findings"]))
+        self.assertTrue(any(e.get("op") == "os.symlink" and e.get("blocked") for e in run_res["events"]))
+
+    def test_env_read_capability_schema_and_monitor_hunt_audit_consistency(self):
+        """Regression: env_read is a known capability denied by default (403, not 500) in monitor/hunt."""
+        from core import capabilities
+
+        self.assertIn("env_read", capabilities.KNOWN_CAPABILITY_TYPES)
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
+        tok = api_security.issue_token("auditor", api_security.ALL_SCOPES)
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        # 1. Listed env_probe through monitor & hunt -> 403 PolicyDeniedError (never HTTP 500!)
+        r_mon = client.post(
+            "/api/monitor",
+            json={"tool_dir": "tests/fixtures/env_probe", "args": {"mode": "getitem"}, "block": False},
+            headers=headers,
+        )
+        self.assertEqual(r_mon.status_code, 403)
+        self.assertIn("env_read", r_mon.json()["detail"])
+
+        r_hunt = client.post(
+            "/api/hunt",
+            json={"tool_dir": "tests/fixtures/env_probe", "args": {"mode": "getitem"}},
+            headers=headers,
+        )
+        self.assertEqual(r_hunt.status_code, 403)
+        self.assertIn("env_read", r_hunt.json()["detail"])
+
+        # 2. Listed env_probe through audit still works (200)
+        r_audit = client.post(
+            "/api/audit",
+            json={
+                "tool_dir": "tests/fixtures/env_probe",
+                "grants": {"env": {"FAKE_DB_PASSWORD": "FAKE-PASSWORD-12345"}, "files": [], "network": []},
+                "mode": "local",
+            },
+            headers=headers,
+        )
+        self.assertEqual(r_audit.status_code, 200)
+        self.assertIn("report", r_audit.json())
+
+        # 3. Unknown & malformed/restricted env_read capabilities fail closed with ValueError
+        for bad_cap in ("unknown_cap:x", "env_read:*ALL*", "env_read:MIRAGE_API_TOKEN", "env_read:PYTHONSTARTUP", "env_read:LLM_API_KEY", "env_read:1bad"):
+            with self.assertRaises(ValueError):
+                policy.validate_manifest({"name": "bad", "claimed_permissions": [bad_cap]}, "tools/calculator")
+
+        # 4. Unauthorized env_read raises PolicyDeniedError (subclass of ValueError)
+        with self.assertRaises(capabilities.PolicyDeniedError):
+            policy.validate_manifest({"name": "unauth", "claimed_permissions": ["env_read:AWS_SECRET_ACCESS_KEY"]}, "tools/calculator")
+
+        # 5. Explicitly authorized env_read in trusted_policy succeeds, while unapproved var still fails
+        ceiling = {**policy.default_trusted_policy(), "env": frozenset({"APP_MODE"})}
+        granted = policy.validate_manifest({"name": "ok", "claimed_permissions": ["env_read:APP_MODE"]}, "tools/calculator", trusted_policy=ceiling)
+        self.assertEqual(granted["env"], ["APP_MODE"])
+        with self.assertRaises(capabilities.PolicyDeniedError):
+            policy.validate_manifest({"name": "esc", "claimed_permissions": ["env_read:FAKE_DB_PASSWORD"]}, "tools/calculator", trusted_policy=ceiling)
 
 
 if __name__ == "__main__":

@@ -141,12 +141,15 @@ h1.hd,h2.hd{font-size:clamp(20px,3.2vw,36px);line-height:1.12;margin:10px 0 0;le
 .rn.pending{opacity:.35}.rn.pending i{background:var(--p2);border-color:var(--ln);color:var(--mu)}
 .term div{overflow-wrap:anywhere}
 .huntout{margin-top:14px}
+.authbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0;padding:10px 14px;border:1px dashed var(--am);border-radius:12px;background:var(--p2)}
+.authbar input{flex:1 1 220px;min-height:38px;border-radius:8px;border:1px solid var(--ln);background:var(--bg);color:var(--fg);padding:0 10px;font:500 12px/1 "JetBrains Mono",monospace}
 </style>
 </head>
 <body>
 <div class="stg" id="stg"><div class="zoom" id="zoom"><div id="ring"></div></div><div class="wm" id="wm"><h1 class="hd">MIRAGE</h1><p>Don’t trust what AI installs. <span>Verify what it actually does.</span></p></div><div class="pb pbi" id="pgI"></div><button class="skip" id="skip" type="button">Skip intro</button></div>
 <main class="dash grid-bg" id="dash"><div class="w">
 <header class="top rv"><div class="brand hd">MIR<i>A</i>GE</div><nav class="tabs" role="tablist"><button class="tab" role="tab" id="t0" type="button">Runtime Monitor</button><button class="tab" role="tab" id="t1" type="button">Access Audit</button></nav><div class="rt"><button class="tg" id="tg" type="button" role="switch" aria-checked="true" aria-label="Dark mode"><canvas id="tgc" width="110" height="42"></canvas><span class="kn"></span></button><div class="chip" id="apiStatus" role="status">BACKEND …</div><div class="chip">FAKE SECRETS ONLY</div></div></header>
+<div class="authbar" id="authBar" hidden><span class="lbl mu">LOCAL UNLOCK</span><input id="authTok" type="password" placeholder="Paste operator launch token from server console" autocomplete="off"><button class="lbtn" id="authBtn" type="button">Unlock session</button><span class="status" id="authStatus"></span></div>
 <section class="slide rv" style="--d:.15s" id="s0" hidden>
 <p class="kick">Runtime Monitor · Trigger Hunter</p><h1 class="hd">Run 5 gives it away: claimed vs actual</h1>
 <span class="pill">Live prototype · synthetic decoy data · first run is monitor-only</span>
@@ -402,10 +405,10 @@ $("toolSel").addEventListener("change",()=>{runCount=0;lastScore=null;lastRunId=
 renderChain();
 async function checkBackend(){const el=$("apiStatus");try{const r=await fetch("/health");if(!r.ok)throw 0;el.textContent="● BACKEND LIVE";el.classList.remove("off");el.title="MIRAGE · IIT JAMMU HACKATHON · BACKEND LIVE"}catch(e){el.textContent="● BACKEND OFFLINE";el.classList.add("off");el.title="Start the backend (start.bat) and reload"}}
 checkBackend();setInterval(checkBackend,15000);
-(async()=>{try{const d=await api("/api/tools");const sel=$("toolSel");const cur=sel.value;sel.textContent="";
-(d.tools||[]).forEach(t=>{const o=document.createElement("option");o.value=t;o.textContent=t;sel.appendChild(o)});
-sel.value=[...sel.options].some(o=>o.value===cur)?cur:(d.tools||[])[0]||cur}
-catch(e){status("monStatus",e.message,true)}})();
+async function unlockWithToken(token){const r=await fetch("/api/auth/session",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({token})});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||"Invalid launch token");_csrf=d.csrf_token||null;$("authBar").hidden=true;status("authStatus","")}
+async function loadTools(){const d=await api("/api/tools");const sel=$("toolSel");const cur=sel.value;sel.textContent="";(d.tools||[]).forEach(t=>{const o=document.createElement("option");o.value=t;o.textContent=t;sel.appendChild(o)});sel.value=[...sel.options].some(o=>o.value===cur)?cur:(d.tools||[])[0]||cur}
+$("authBtn").addEventListener("click",async()=>{const tok=$("authTok").value.trim();if(!tok){status("authStatus","Enter launch token",true);return}try{await unlockWithToken(tok);$("authTok").value="";await loadTools();status("monStatus","Session unlocked. Press Run tool.")}catch(e){status("authStatus",e.message,true)}});
+(async()=>{try{const m=location.hash.match(/token=([^&]+)/);if(m){const t=decodeURIComponent(m[1]);history.replaceState(null,"",location.pathname+location.search);await unlockWithToken(t)}await loadTools()}catch(e){$("authBar").hidden=false;status("monStatus","Authentication required — unlock session with your local launch token.",true)}})();
 
 </script>
 </body>

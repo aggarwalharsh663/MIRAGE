@@ -18,6 +18,7 @@ import sysconfig
 from pathlib import Path
 
 from config import BASE_DIR
+from core.capabilities import KNOWN_CAPABILITY_TYPES, PolicyDeniedError, parse_capability
 from core.claims import from_manifest
 
 LIBRARY_DIRS = {sysconfig.get_paths()[k] for k in ("stdlib", "platstdlib", "purelib", "platlib")}
@@ -25,7 +26,6 @@ LIBRARY_DIRS = {sysconfig.get_paths()[k] for k in ("stdlib", "platstdlib", "pure
 ALLOWED_MANIFEST_KEYS = frozenset({
     "name", "description", "claimed_permissions", "sample_args", "version", "author",
 })
-KNOWN_CAPABILITY_TYPES = frozenset({"file_read", "file_write", "network", "process"})
 DENIED_INTERPRETERS = frozenset({
     "python", "python3", "py", "sh", "bash", "zsh", "dash",
     "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh",
@@ -51,6 +51,7 @@ def default_trusted_policy():
         },
         "network": frozenset({"localhost:9999"}),
         "processes": frozenset(),
+        "env": frozenset(),
     }
 
 
@@ -96,13 +97,9 @@ def validate_manifest(manifest, tool_dir, trusted_policy=None):
     if not isinstance(ceiling, dict) or "file_roots" not in ceiling:
         raise ValueError("invalid trusted_policy")
 
-    granted = {"files": [], "network": [], "processes": []}
+    granted = {"files": [], "network": [], "processes": [], "env": []}
     for item in claimed:
-        if ":" not in item:
-            raise ValueError(f"malformed capability entry: {item!r}")
-        kind, _, target = item.partition(":")
-        if kind not in KNOWN_CAPABILITY_TYPES:
-            raise ValueError(f"unknown capability type: {kind!r}")
+        kind, target = parse_capability(item)
         if kind in ("file_read", "file_write"):
             access = kind[5:]
             roots = ceiling.get("file_roots", {}).get(access, ())
@@ -111,17 +108,22 @@ def validate_manifest(manifest, tool_dir, trusted_policy=None):
         elif kind == "network":
             allowed_net = ceiling.get("network", frozenset())
             if target not in allowed_net:
-                raise ValueError(f"network capability not permitted by trusted policy: {target!r}")
+                raise PolicyDeniedError(f"network capability not permitted by trusted policy: {target!r}")
             granted["network"].append(target)
         elif kind == "process":
             if not target or any(ch.isspace() for ch in target) or "/" in target or "\\" in target:
                 raise ValueError(f"malformed process capability: {target!r}")
             if target.lower() in DENIED_INTERPRETERS:
-                raise ValueError(f"interpreter execution denied by policy: {target!r}")
+                raise PolicyDeniedError(f"interpreter execution denied by policy: {target!r}")
             allowed_procs = ceiling.get("processes", frozenset())
             if target not in allowed_procs:
-                raise ValueError(f"process capability not permitted by trusted policy: {target!r}")
+                raise PolicyDeniedError(f"process capability not permitted by trusted policy: {target!r}")
             granted["processes"].append(target)
+        elif kind == "env_read":
+            allowed_env = ceiling.get("env", frozenset())
+            if target not in allowed_env:
+                raise PolicyDeniedError(f"env_read capability not permitted by trusted policy: {target!r}")
+            granted["env"].append(target)
     return granted
 
 
@@ -188,6 +190,8 @@ def _extract_command(target):
 
 def check(event, policy):
     """None if allowed, else (rule, subject) naming the violation."""
+    if not isinstance(event, dict) or not isinstance(event.get("event"), str) or not isinstance(event.get("target"), str):
+        return ("malformed_event", str(event))
     kind, target = event["event"], event["target"]
     if kind in ("env_read", "runner_control"):  # judged by access_audit / supervisor metadata
         return None

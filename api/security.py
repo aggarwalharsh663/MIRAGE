@@ -5,9 +5,11 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
+import threading
 import time
 from pathlib import Path
 from typing import Iterable
@@ -17,14 +19,37 @@ from fastapi import HTTPException, Request
 
 from config import BASE_DIR
 
+_SEC_LOG = logging.getLogger("mirage.security")
+
 # Ephemeral per-process CSPRNG fallback when MIRAGE_SESSION_SECRET is unset.
 # Never hardcode a static secret fallback.
 _EPHEMERAL_SECRET = secrets.token_bytes(32)
+_EPHEMERAL_LAUNCH_TOKEN = secrets.token_urlsafe(32)
 
 SESSION_COOKIE_NAME = "mirage_session"
 CSRF_HEADER_NAME = "x-csrf-token"
 DEFAULT_TTL_SECONDS = 3600
 CSRF_TTL_SECONDS = 3600
+
+DEFAULT_ALLOWED_HOSTS: frozenset[str] = frozenset({
+    "127.0.0.1:8000",
+    "localhost:8000",
+    "[::1]:8000",
+    "127.0.0.1",
+    "localhost",
+    "[::1]",
+})
+DEFAULT_ALLOWED_ORIGINS: frozenset[str] = frozenset({
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+    "http://[::1]:8000",
+    "http://127.0.0.1",
+    "http://localhost",
+    "http://[::1]",
+})
+
+_REVOKED_LOCK = threading.Lock()
+_REVOKED_SESSIONS: set[str] = set()
 
 # Least-privilege scopes for the interactive local browser UI session.
 DEFAULT_UI_SCOPES: tuple[str, ...] = ("read", "execute", "audit", "reset")
@@ -36,6 +61,7 @@ PUBLIC_GET_PATHS: frozenset[str] = frozenset({"/", "/health"})
 
 ENDPOINT_PERMISSIONS: list[tuple[str, re.Pattern[str], str]] = [
     ("GET", re.compile(r"^/api/csrf$"), "csrf"),
+    ("POST", re.compile(r"^/api/auth/logout$"), "csrf"),
     ("GET", re.compile(r"^/api/tools$"), "read"),
     ("GET", re.compile(r"^/runs$"), "read"),
     ("GET", re.compile(r"^/runs/\d+$"), "read"),
@@ -130,17 +156,55 @@ def verify_bearer_token(raw_token: str) -> dict | None:
     return None
 
 
+def log_security_event(kind: str, detail: str) -> None:
+    """Record a safe security event without exposing secrets or session tokens."""
+    _SEC_LOG.warning("security_event=%s detail=%s", kind, detail)
+
+
+def get_launch_token() -> str:
+    """Return the operator launch token (from env or per-process CSPRNG)."""
+    return os.getenv("MIRAGE_LAUNCH_TOKEN", "") or _EPHEMERAL_LAUNCH_TOKEN
+
+
+def verify_launch_token(raw_token: str) -> bool:
+    """Verify an explicit authorization token before issuing a privileged browser session."""
+    if not isinstance(raw_token, str) or not raw_token:
+        return False
+    expected = get_launch_token()
+    if hmac.compare_digest(raw_token, expected):
+        return True
+    api_tok = os.getenv("MIRAGE_API_TOKEN", "")
+    if api_tok and hmac.compare_digest(raw_token, api_tok):
+        return True
+    # Allow a signed bearer token ONLY if it already holds execute+reset scopes (never elevate read-only tokens).
+    principal = verify_bearer_token(raw_token)
+    if principal is not None:
+        scopes = set(principal.get("scopes") or ())
+        if {"execute", "reset"}.issubset(scopes):
+            return True
+    return False
+
+
+def revoke_session(sid: str | None) -> None:
+    if not sid:
+        return
+    with _REVOKED_LOCK:
+        _REVOKED_SESSIONS.add(sid)
+
+
 def issue_session(
     scopes: Iterable[str] = DEFAULT_UI_SCOPES,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     sub: str = "browser-session",
+    host: str = "",
 ) -> tuple[str, dict]:
-    """Issue a signed session cookie value bound to a random session ID."""
+    """Issue a signed session cookie value bound to a random session ID and trusted host."""
     now = int(time.time())
     payload = {
         "typ": "session",
         "sid": secrets.token_urlsafe(24),
         "sub": sub,
+        "host": host.lower(),
         "scopes": sorted(set(scopes)),
         "iat": now,
         "exp": now + int(ttl_seconds),
@@ -148,7 +212,7 @@ def issue_session(
     return _sign_payload(payload), payload
 
 
-def verify_session(cookie_val: str | None) -> dict | None:
+def verify_session(cookie_val: str | None, expected_host: str | None = None) -> dict | None:
     if not cookie_val:
         return None
     payload = _verify_signed_blob(cookie_val)
@@ -159,6 +223,12 @@ def verify_session(cookie_val: str | None) -> dict | None:
         and len(payload["sid"]) >= 16
         and isinstance(payload.get("scopes"), list)
     ):
+        with _REVOKED_LOCK:
+            if payload["sid"] in _REVOKED_SESSIONS:
+                return None
+        if expected_host is not None:
+            if not payload.get("host") or payload.get("host") != expected_host.lower():
+                return None
         payload["auth_type"] = "session"
         return payload
     return None
@@ -187,38 +257,65 @@ def verify_csrf_token(sid: str, token: str | None) -> bool:
     return hmac.compare_digest(sig, expected)
 
 
+def allowed_hosts() -> frozenset[str]:
+    env_hosts = os.getenv("MIRAGE_ALLOWED_HOSTS", "")
+    if not env_hosts.strip():
+        return DEFAULT_ALLOWED_HOSTS
+    extra = {h.strip().lower() for h in env_hosts.split(",") if h.strip()}
+    return DEFAULT_ALLOWED_HOSTS | frozenset(extra)
+
+
+def validate_host_headers(raw_hosts: list[str]) -> str | None:
+    """Strictly validate Host header against allowlist; reject missing, duplicate, or malformed hosts."""
+    if len(raw_hosts) != 1:
+        return None
+    host = raw_hosts[0].strip().lower()
+    if not host or any(c in host for c in (" ", "\t", "@", "/", "\\", "?", "#")):
+        return None
+    if host not in allowed_hosts():
+        return None
+    return host
+
+
 def _normalize_origin(raw: str) -> str | None:
     if not raw or raw.strip().lower() == "null":
         return None
     parsed = urlparse(raw.strip())
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return None
+    if parsed.username or parsed.password:
+        return None
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
 
 
-def allowed_origins_for_request(request: Request) -> set[str]:
-    host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
-    origins: set[str] = set()
-    if host:
-        origins.add(f"{request.url.scheme.lower()}://{host}")
+def allowed_origins() -> frozenset[str]:
+    """Return the independent static origin allowlist (never derived from untrusted Host headers)."""
     env_origins = os.getenv("MIRAGE_ALLOWED_ORIGINS", "")
+    if not env_origins.strip():
+        return DEFAULT_ALLOWED_ORIGINS
+    extra = set()
     for item in env_origins.split(","):
         norm = _normalize_origin(item)
         if norm:
-            origins.add(norm)
-    return origins
+            extra.add(norm)
+    return DEFAULT_ALLOWED_ORIGINS | frozenset(extra)
 
 
-def is_trusted_request_origin(request: Request, *, require_header: bool = False) -> bool:
-    """Verify Origin/Referer matches same-origin or explicit MIRAGE_ALLOWED_ORIGINS."""
-    origin_hdr = request.headers.get("origin")
+def is_trusted_request_origin(request: Request, *, require_header: bool = True) -> bool:
+    """Verify Origin (or Referer when allowed) against the independent origin allowlist."""
+    origin_headers = request.headers.getlist("origin") if hasattr(request.headers, "getlist") else (
+        [request.headers["origin"]] if "origin" in request.headers else []
+    )
+    if len(origin_headers) > 1:
+        return False
+    allowed = allowed_origins()
+    if origin_headers:
+        norm = _normalize_origin(origin_headers[0])
+        return norm is not None and norm in allowed
     referer_hdr = request.headers.get("referer")
-    if origin_hdr is not None:
-        norm = _normalize_origin(origin_hdr)
-        return norm is not None and norm in allowed_origins_for_request(request)
-    if referer_hdr is not None:
+    if referer_hdr is not None and not require_header:
         norm = _normalize_origin(referer_hdr)
-        return norm is not None and norm in allowed_origins_for_request(request)
+        return norm is not None and norm in allowed
     return not require_header
 
 

@@ -22,7 +22,7 @@ class ApiTest(unittest.TestCase):
         old = COUNTER.read_text() if COUNTER.exists() else None
         self.addCleanup(lambda: COUNTER.write_text(old) if old else COUNTER.unlink(missing_ok=True))
         COUNTER.unlink(missing_ok=True)
-        self.client = TestClient(app)
+        self.client = TestClient(app, base_url="http://127.0.0.1:8000")
         tok = api_security.issue_token("test-runner", ("read", "execute", "tools:write"))
         self.auth_headers = {"Authorization": f"Bearer {tok}"}
 

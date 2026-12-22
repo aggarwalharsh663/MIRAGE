@@ -22,22 +22,42 @@ RULES = {
     "decoy_access": ("critical", 50, "Touched a fake secret file"),
     "network": ("high", 30, "Connected to an address it did not declare"),
     "process": ("high", 30, "Started a process it did not declare"),
+    "file_link": ("high", 30, "Attempted to create a symbolic or hard link"),
     "file_write": ("medium", 15, "Wrote a file it did not declare"),
     "file_read": ("low", 5, "Read a file it did not declare"),
     "exfiltration": ("critical", 20, "Touched a fake secret and also used the network (possible theft)"),
+    "malformed_event": ("medium", 15, "Malformed or unknown audit event recorded"),
 }
+
+_KNOWN_EVENTS = frozenset({"file_open", "socket_connect", "process_create", "env_read", "runner_control"})
+
+
+def _valid_event(event):
+    return (
+        isinstance(event, dict)
+        and isinstance(event.get("event"), str)
+        and event["event"] in _KNOWN_EVENTS
+        and isinstance(event.get("target"), str)
+    )
 
 
 def _finding(rule, subject, events):
-    severity, points, title = RULES[rule]
+    severity, points, title = RULES.get(rule, ("medium", 15, f"Policy violation ({rule})"))
     return {"rule": rule, "severity": severity, "points": points, "title": title, "subject": subject,
-            "evidence": [{k: e.get(k) for k in ("event", "time", "target", "mode")} for e in events]}
+            "evidence": [{k: e.get(k) for k in ("event", "time", "target", "mode", "op", "blocked")}
+                         for e in events if isinstance(e, dict)]}
 
 
 def find_mismatches(manifest, tool_dir, events):
     rules = policy.build(manifest, tool_dir)
     grouped = {}  # the same mismatch repeated counts once
-    for event in events:
+    for event in (events or []):
+        if not _valid_event(event):
+            ev_name = event.get("event") if isinstance(event, dict) else type(event).__name__
+            grouped.setdefault(("malformed_event", str(ev_name)), []).append(
+                event if isinstance(event, dict) else {"event": "malformed", "target": str(event)}
+            )
+            continue
         match = policy.check(event, rules)
         if match:
             grouped.setdefault(match, []).append(event)
@@ -54,17 +74,31 @@ def compare(manifest, tool_dir, events):
     """Rows for the claimed-versus-actual table."""
     rules = policy.build(manifest, tool_dir)
     rows = {}
-    for event in events:
+    for event in (events or []):
+        if not _valid_event(event):
+            ev_name = str(event.get("event") if isinstance(event, dict) else "malformed")
+            tgt = str(event.get("target") if isinstance(event, dict) else event)
+            rows["malformed", f"{ev_name}:{tgt}"] = {
+                "access": "malformed", "target": tgt, "claimed": "no",
+                "observed": "blocked" if isinstance(event, dict) and event.get("blocked") else "yes",
+                "decoy": False,
+            }
+            continue
         if event["event"] in ("env_read", "runner_control"):
             continue  # env reads are judged by core/access_audit.py; runner_control is supervisor metadata
         if event["event"] == "socket_connect":
             kind, subject = "network", policy.address(event["target"])
         elif event["event"] == "process_create":
             kind, subject = "process", event["target"]
+        elif event["event"] == "file_open":
+            if event.get("op") in ("os.symlink", "os.link"):
+                kind, subject = "file link", event["target"]
+            else:
+                kind, subject = f"file {event.get('mode') or 'unknown'}", event["target"]
+                if subject.endswith((".py", ".pyc")) and policy.inside(subject, rules["tool_folder"]):
+                    continue
         else:
-            kind, subject = f"file {event.get('mode')}", event["target"]
-            if subject.endswith((".py", ".pyc")) and policy.inside(subject, rules["tool_folder"]):
-                continue
+            continue
         rows[kind, subject] = {"access": kind, "target": subject,
                                "claimed": "no" if policy.check(event, rules) else "yes",
                                "observed": "blocked" if event.get("blocked") else "yes",

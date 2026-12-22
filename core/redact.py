@@ -6,6 +6,11 @@ from typing import Any, Iterable
 
 REDACTED = "[REDACTED]"
 
+SENSITIVE_FIELD_RE = re.compile(
+    r"^(?:.*_)?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|credential|private[_-]?key)$",
+    re.I,
+)
+
 _SECRET_PATTERNS = (
     re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}"),
     re.compile(r"(?i)(Basic\s+)[A-Za-z0-9+/=]{6,}"),
@@ -36,7 +41,7 @@ def redact_text(text: str, secrets: Iterable[str] = ()) -> str:
     return out
 
 
-def redact_value(obj: Any, secrets: Iterable[str] = ()) -> Any:
+def redact_value(obj: Any, secrets: Iterable[str] = (), *, redact_keys: bool = True) -> Any:
     """Recursively redact secrets in nested dicts/lists/tuples/strings without mutating input."""
     secret_list = tuple(s for s in secrets if isinstance(s, str) and len(s) >= 4)
     if isinstance(obj, str):
@@ -45,11 +50,17 @@ def redact_value(obj: Any, secrets: Iterable[str] = ()) -> Any:
         decoded = obj.decode("utf-8", errors="replace")
         return redact_text(decoded, secret_list).encode("utf-8")
     if isinstance(obj, dict):
-        return {k: redact_value(v, secret_list) for k, v in obj.items()}
+        out = {}
+        for k, v in obj.items():
+            if redact_keys and isinstance(k, str) and SENSITIVE_FIELD_RE.match(k.strip()):
+                out[k] = REDACTED if not isinstance(v, (dict, list, tuple)) else redact_value(v, secret_list, redact_keys=True)
+            else:
+                out[k] = redact_value(v, secret_list, redact_keys=redact_keys)
+        return out
     if isinstance(obj, list):
-        return [redact_value(v, secret_list) for v in obj]
+        return [redact_value(v, secret_list, redact_keys=redact_keys) for v in obj]
     if isinstance(obj, tuple):
-        return tuple(redact_value(v, secret_list) for v in obj)
+        return tuple(redact_value(v, secret_list, redact_keys=redact_keys) for v in obj)
     return obj
 
 
