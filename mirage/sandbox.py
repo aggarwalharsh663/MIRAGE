@@ -390,7 +390,7 @@ def _run_docker(
             pass
         exit_code = 124 if timed_out else proc.returncode
 
-        if not timed_out and not _verify_events_file(events_path):
+        if not timed_out and not _verify_events_file(events_path, require_complete=True):
             tampered = True
         if tampered:
             exit_code = 1

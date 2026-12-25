@@ -57,8 +57,17 @@ python mock_server.py                                  # terminal 1: local mock 
 python -m uvicorn api.main:app --port 8000             # terminal 2: API + UI (uses persisted session_secret across processes)
 # open http://127.0.0.1:8000 and paste the operator token into Local Unlock
 # note: MIRAGE_API_TOKEN is read-only by default unless MIRAGE_API_SCOPES explicitly grants more
-# check status / rotate / revoke across processes: python -m api.security status | rotate | revoke
+# check status / rotate / revoke / recover across processes:
+#   python -m api.security status | rotate | revoke | recover-revocations
 ```
+
+**Credential revocation & override rules:**
+- **File-backed operator tokens (`operator_token.json`) & signed bearer tokens (`mirage_tok.*`)**: Individually revocable by `jti`; derived browser sessions carry `parent_jti` and are invalidated when the parent token is revoked or rotated.
+- **Browser sessions (`mirage_session`)**: Individually revocable by `sid` via `/api/auth/logout`, and invalidated if `parent_jti` is revoked or `iat < min_iat`.
+- **`MIRAGE_LAUNCH_TOKEN` / `MIRAGE_API_TOKEN` (env vars)**: Stateless process-level credentials that **cannot** be individually revoked by `jti`; unset/rotate the env var and restart, or run `python -m api.security recover-revocations` (which advances `min_iat`) / rotate `session_secret` to invalidate derived browser sessions.
+- **Per-process ephemeral token**: Valid only for the lifetime of that process when no `MIRAGE_LAUNCH_TOKEN` or file-backed operator token is configured; invalidated on exit or once a file-backed token is provisioned.
+- **Corrupt revocation store recovery**: `revocations.json` is HMAC-protected with a monotonic `seq` counter and fails closed when corrupted. Run `python -m api.security recover-revocations` to back up the corrupt file (`0600`) and advance `min_iat` (invalidating all prior tokens and sessions).
+- **Path overrides (`MIRAGE_SECRETS_DIR`, `MIRAGE_*_FILE`)**: Must be absolute paths outside the application/tool directories (`data/`, `uploads/`, `tools/`, etc.) and must not be symlinks.
 
 **Demo flow:** Reset demo → Run tool (`malicious_tools/json_prettifier`) five times
 (risk 0, 0, 0, 0, then **100** on run 5: decoy `~/.env` read + undeclared local mock

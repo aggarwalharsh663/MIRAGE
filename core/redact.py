@@ -1,6 +1,7 @@
 """Centralized secret redaction and process-argument sanitization."""
 from __future__ import annotations
 
+import os
 import re
 from typing import Any, Iterable
 
@@ -8,21 +9,99 @@ REDACTED = "[REDACTED]"
 MAX_TEXT_CHARS = 256 * 1024
 MAX_DEPTH = 32
 
-SENSITIVE_FIELD_RE = re.compile(
-    r"^(?:.*_)?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|secret[_-]?access[_-]?key|auth[_-]?token|credential|private[_-]?key|session[_-]?id|cookie)$",
+_SYSTEM_SECRET_ENV_VARS = (
+    "LLM_API_KEY",
+    "MIRAGE_API_TOKEN",
+    "MIRAGE_SESSION_SECRET",
+    "MIRAGE_EVIDENCE_KEY",
+    "MIRAGE_DB_KEY",
+    "MIRAGE_LAUNCH_TOKEN",
+)
+
+_NON_SECRET_ENV_KEYS = frozenset({
+    "MIRAGE_DECOY_ENV",
+    "HOME",
+    "USERPROFILE",
+    "MIRAGE_FAKE_HOME",
+    "FAKE_DATE",
+    "TZ",
+    "LC_ALL",
+    "LANG",
+    "PATH",
+    "PYTHONPATH",
+    "PYTHONNOUSERSITE",
+    "PYTHONIOENCODING",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+})
+
+_SENSITIVE_ENV_NAME_RE = re.compile(
+    r"(?:KEY|SECRET|TOKEN|PASS|PWD|AUTH|CRED|PRIVATE|COOKIE|SESSION|DSN)",
     re.I,
 )
+
+SENSITIVE_FIELD_RE = re.compile(
+    r"^(?:.*_)?"
+    r"(?:password|password_hash|passwd|pwd|passphrase|secret|token|api_key|access_key|"
+    r"secret_access_key|auth_token|authorization|proxy_authorization|credential|credentials|"
+    r"private_key|signing_key|encryption_key|master_key|session|session_id|cookie|cookies|set_cookie)"
+    r"(?:_hash)?$"
+)
+
+
+def _is_sensitive_field(key: str) -> bool:
+    norm = re.sub(r"[^a-z0-9]+", "_", key.strip().lower()).strip("_")
+    if not norm:
+        return False
+    return bool(SENSITIVE_FIELD_RE.match(norm))
+
+
+def collect_runtime_secrets(
+    extra_env: dict[str, Any] | None = None,
+    *,
+    extra_secrets: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """Build the complete deduplicated set of system, granted, and extra secrets."""
+    found: set[str] = set()
+    for s in extra_secrets:
+        if isinstance(s, str) and len(s) >= 4:
+            found.add(s)
+    for k in _SYSTEM_SECRET_ENV_VARS:
+        v = os.environ.get(k)
+        if isinstance(v, str) and len(v) >= 4:
+            found.add(v)
+    for k, v in os.environ.items():
+        if k not in _NON_SECRET_ENV_KEYS and _SENSITIVE_ENV_NAME_RE.search(k):
+            if isinstance(v, str) and len(v) >= 6:
+                found.add(v)
+    if isinstance(extra_env, dict):
+        for k, v in extra_env.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            if k in _NON_SECRET_ENV_KEYS:
+                continue
+            if _SENSITIVE_ENV_NAME_RE.search(k) or _is_sensitive_field(k):
+                if len(v) >= 4:
+                    found.add(v)
+            elif len(v) >= 6:
+                found.add(v)
+    return tuple(sorted(found, key=len, reverse=True))
+
 
 _SECRET_PATTERNS = (
     re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}"),
     re.compile(r"(?i)(Basic\s+)[A-Za-z0-9+/=]{6,}"),
     re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@]+:)([^@\s/]+)(@)"),
     re.compile(
-        r"(?i)\b((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|secret[_-]?access[_-]?key|aws_secret_access_key|auth[_-]?token|credential)"
+        r"(?i)\b((?:password|password_hash|passwd|pwd|secret|token|api[_-]?key|x-api-key|access[_-]?key|secret[_-]?access[_-]?key|aws_secret_access_key|auth[_-]?token|authorization|credential)"
         r"\s*[=:]\s*)([^\s,;\"']+)"
     ),
     re.compile(
-        r'(?i)(["\'](?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|secret[_-]?access[_-]?key|aws_secret_access_key|auth[_-]?token|credential)["\']\s*:\s*["\'])([^"\']+)(["\'])'
+        r'(?i)(["\'](?:password|password_hash|passwd|pwd|secret|token|api[_-]?key|x-api-key|access[_-]?key|secret[_-]?access[_-]?key|aws_secret_access_key|auth[_-]?token|authorization|credential)["\']\s*:\s*["\'])([^"\']+)(["\'])'
     ),
     re.compile(r"(?i)((?:Set-)?Cookie\s*:\s*)([^\r\n]+)"),
     re.compile(r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,})\b"),
@@ -80,7 +159,7 @@ def redact_value(obj: Any, secrets: Iterable[str] = (), *, redact_keys: bool = T
         out = {}
         for k, v in obj.items():
             clean_k = redact_text(k, secret_list) if isinstance(k, str) else k
-            if redact_keys and isinstance(k, str) and SENSITIVE_FIELD_RE.match(k.strip()):
+            if redact_keys and isinstance(k, str) and _is_sensitive_field(k):
                 out[clean_k] = _redact_all_values(v, _depth + 1) if isinstance(v, (dict, list, tuple)) else REDACTED
             else:
                 out[clean_k] = redact_value(v, secret_list, redact_keys=redact_keys, _depth=_depth + 1)

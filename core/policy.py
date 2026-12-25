@@ -29,6 +29,7 @@ _SENSITIVE_ENV_RE = re.compile(r"KEY|SECRET|TOKEN|PASSWORD|PASS|CRED|AUTH|COOKIE
 _SENSITIVE_DATA_NAMES = frozenset({
     ".operator_token", ".db_key", ".evidence_key",
     "operator_token.json", "db_key", "evidence_key",
+    "session_secret", "revocations.json", "evidence_keyring.json",
     "mirage.db", "mirage.db-wal", "mirage.db-shm", "mirage.db-journal",
     "mock_server.log",
 })
@@ -54,12 +55,15 @@ def inside(path, folder):
     return path == folder or path.startswith(folder + os.sep)
 
 
-def _is_secret_key_path(resolved_norm: str, sec_root: str | None = None) -> bool:
+def _is_secret_key_path(resolved_norm: str, sec_root: str | None = None, protected_paths: tuple[str, ...] | set[str] = ()) -> bool:
     """Return True if resolved_norm points to credential, key, or database files."""
     if sec_root is None:
         sec_root = norm(secrets_store.secrets_dir())
     if inside(resolved_norm, sec_root):
         return True
+    for p in protected_paths:
+        if p and inside(resolved_norm, p):
+            return True
     data_dir = norm(BASE_DIR / "data")
     name = os.path.basename(resolved_norm)
     if name in _SENSITIVE_DATA_NAMES:
@@ -74,9 +78,9 @@ def _is_secret_key_path(resolved_norm: str, sec_root: str | None = None) -> bool
     return False
 
 
-def _is_sensitive_path(resolved_norm: str, sec_root: str | None = None) -> bool:
+def _is_sensitive_path(resolved_norm: str, sec_root: str | None = None, protected_paths: tuple[str, ...] | set[str] = ()) -> bool:
     """Return True if resolved_norm points to any secret, key, DB, or evidence-log path."""
-    if _is_secret_key_path(resolved_norm, sec_root=sec_root):
+    if _is_secret_key_path(resolved_norm, sec_root=sec_root, protected_paths=protected_paths):
         return True
     data_dir = norm(BASE_DIR / "data")
     logs_dir = norm(BASE_DIR / "data" / "logs")
@@ -218,6 +222,16 @@ def build(manifest, tool_dir, trusted_policy=None):
         **granted,
         "tool_folder": norm(tool_folder),
         "secrets_root": norm(secrets_store.secrets_dir()),
+        "protected_paths": tuple(
+            norm(p) for p in (
+                os.getenv("MIRAGE_OPERATOR_TOKEN_FILE", ""),
+                os.getenv("MIRAGE_DB_KEY_FILE", ""),
+                os.getenv("MIRAGE_EVIDENCE_KEY_FILE", ""),
+                os.getenv("MIRAGE_EVIDENCE_KEYRING_FILE", ""),
+                os.getenv("MIRAGE_SESSION_SECRET_FILE", ""),
+                os.getenv("MIRAGE_REVOCATIONS_FILE", ""),
+            ) if p and p.strip()
+        ),
         "manifest_sha256": manifest_digest(tool_folder),
     }
 
@@ -303,7 +317,11 @@ def check(event, policy):
     if event.get("op") in ("os.symlink", "os.link"):
         return "file_link", target
     target_norm = target if target.startswith("fd:") else norm(target)
-    if not target.startswith("fd:") and _is_sensitive_path(target_norm, sec_root=policy.get("secrets_root")):
+    if not target.startswith("fd:") and _is_sensitive_path(
+        target_norm,
+        sec_root=policy.get("secrets_root"),
+        protected_paths=policy.get("protected_paths", ()),
+    ):
         return "secret_access", target
     mode = event.get("mode")
     if mode == "read":  # Python needs its libraries and the tool's own code

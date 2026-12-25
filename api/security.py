@@ -100,40 +100,9 @@ def _signing_key() -> bytes:
     with _REVOKED_LOCK:
         if cache_key in _CACHED_SIGNING_KEYS and key_path.is_file():
             return _CACHED_SIGNING_KEYS[cache_key]
-        secrets_store.ensure_private_dir(key_path.parent)
-        secrets_store.validate_secret_file(key_path)
-        if key_path.exists():
-            raw = key_path.read_text(encoding="utf-8").strip()
-            if len(raw) < 32:
-                raise RuntimeError(f"Invalid signing secret file (corrupt or too short): {key_path}")
-            try:
-                key_bytes = bytes.fromhex(raw)
-            except ValueError as exc:
-                raise RuntimeError(f"Invalid hex signing secret file: {key_path}") from exc
-            if len(key_bytes) < 32:
-                raise RuntimeError(f"Signing secret too short: {key_path}")
-            _CACHED_SIGNING_KEYS[cache_key] = key_bytes
-            return key_bytes
-        new_key = secrets.token_bytes(32)
-        try:
-            fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            secrets_store.validate_secret_file(key_path)
-            raw = key_path.read_text(encoding="utf-8").strip()
-            key_bytes = bytes.fromhex(raw)
-            _CACHED_SIGNING_KEYS[cache_key] = key_bytes
-            return key_bytes
-        try:
-            os.write(fd, (new_key.hex() + "\n").encode("ascii"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        try:
-            os.chmod(key_path, 0o600)
-        except OSError:
-            pass
-        _CACHED_SIGNING_KEYS[cache_key] = new_key
-        return new_key
+        key_bytes = secrets_store.load_or_create_hex_key(key_path, min_bytes=32)
+        _CACHED_SIGNING_KEYS[cache_key] = key_bytes
+        return key_bytes
 
 
 def _b64e(data: bytes) -> str:
@@ -192,6 +161,14 @@ def validate_scopes(scopes: Iterable[str] | None) -> list[str]:
     return sorted(cleaned)
 
 
+class SecurityStateError(RuntimeError):
+    """Raised when credential or revocation state is corrupted or unsafe."""
+
+
+class RevocationStoreError(SecurityStateError):
+    """Raised when revocations.json fails integrity or schema validation."""
+
+
 def _revocations_path() -> Path:
     from core import secrets_store
     return secrets_store.resolve_secret_path(
@@ -236,29 +213,103 @@ def _release_file_lock(fd: int) -> None:
         os.close(fd)
 
 
-def _read_revocations_locked(path: Path) -> dict[str, dict[str, float]]:
+def _revocation_hmac(state: dict) -> str:
+    body = json.dumps(
+        {
+            "version": 2,
+            "seq": int(state["seq"]),
+            "min_iat": float(state["min_iat"]),
+            "jti": state["jti"],
+            "sid": state["sid"],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hmac.new(_signing_key(), body, hashlib.sha256).hexdigest()
+
+
+def _read_revocations_locked(path: Path) -> dict:
     from core import secrets_store
     secrets_store.validate_secret_file(path)
     if not path.exists():
-        return {"jti": {}, "sid": {}}
+        return {"version": 2, "seq": 0, "min_iat": 0.0, "jti": {}, "sid": {}}
     raw = path.read_text(encoding="utf-8")
     if not raw.strip():
-        return {"jti": {}, "sid": {}}
-    data = json.loads(raw)
+        raise RevocationStoreError("revocation store is empty/truncated")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RevocationStoreError("corrupted revocation store JSON") from exc
     if not isinstance(data, dict):
-        raise ValueError("corrupted revocation store")
+        raise RevocationStoreError("corrupted revocation store")
+
+    if "version" in data:
+        if data.get("version") != 2:
+            raise RevocationStoreError("unsupported revocation store version")
+        seq = data.get("seq")
+        min_iat = data.get("min_iat", 0.0)
+        jti_map = data.get("jti")
+        sid_map = data.get("sid")
+        mac = data.get("hmac")
+        if (
+            not isinstance(seq, int)
+            or isinstance(seq, bool)
+            or seq < 0
+            or not isinstance(min_iat, (int, float))
+            or isinstance(min_iat, bool)
+            or min_iat < 0
+            or not isinstance(jti_map, dict)
+            or not isinstance(sid_map, dict)
+            or not isinstance(mac, str)
+        ):
+            raise RevocationStoreError("corrupted revocation store schema")
+        try:
+            norm = {
+                "version": 2,
+                "seq": seq,
+                "min_iat": float(min_iat),
+                "jti": {str(k): float(v) for k, v in jti_map.items()},
+                "sid": {str(k): float(v) for k, v in sid_map.items()},
+            }
+        except (TypeError, ValueError) as exc:
+            raise RevocationStoreError("corrupted revocation store entries") from exc
+        if not hmac.compare_digest(mac, _revocation_hmac(norm)):
+            raise RevocationStoreError("revocation store HMAC verification failed")
+        return norm
+
+    # Legacy v1 format (only jti/sid dicts)
+    if not set(data.keys()).issubset({"jti", "sid"}):
+        raise RevocationStoreError("corrupted revocation store keys")
     jti_map = data.get("jti", {})
     sid_map = data.get("sid", {})
     if not isinstance(jti_map, dict) or not isinstance(sid_map, dict):
-        raise ValueError("corrupted revocation store maps")
-    return {
-        "jti": {str(k): float(v) for k, v in jti_map.items()},
-        "sid": {str(k): float(v) for k, v in sid_map.items()},
+        raise RevocationStoreError("corrupted revocation store maps")
+    try:
+        return {
+            "version": 2,
+            "seq": 0,
+            "min_iat": 0.0,
+            "jti": {str(k): float(v) for k, v in jti_map.items()},
+            "sid": {str(k): float(v) for k, v in sid_map.items()},
+        }
+    except (TypeError, ValueError) as exc:
+        raise RevocationStoreError("corrupted revocation store values") from exc
+
+
+def _write_revocations_locked(path: Path, state: dict) -> None:
+    from core import secrets_store
+    payload = {
+        "version": 2,
+        "seq": int(state["seq"]),
+        "min_iat": float(state["min_iat"]),
+        "jti": state["jti"],
+        "sid": state["sid"],
     }
+    payload["hmac"] = _revocation_hmac(payload)
+    secrets_store.atomic_write_secret(path, (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
 
 
 def _mutate_revocations(kind: str, ident: str, exp: float | None = None) -> None:
-    from core import secrets_store
     path = _revocations_path()
     lock_path = path.parent / f".{path.name}.lock"
     with _REVOKED_LOCK:
@@ -271,7 +322,34 @@ def _mutate_revocations(kind: str, ident: str, exp: float | None = None) -> None
             state["sid"] = {k: v for k, v in state["sid"].items() if v > now}
             ttl_exp = float(exp) if exp is not None and float(exp) > now else (now + DEFAULT_TTL_SECONDS * 24)
             state[kind][ident] = max(state[kind].get(ident, 0.0), ttl_exp)
-            secrets_store.atomic_write_secret(path, (json.dumps(state, separators=(",", ":")) + "\n").encode("utf-8"))
+            state["seq"] = int(state.get("seq", 0)) + 1
+            _write_revocations_locked(path, state)
+        finally:
+            _release_file_lock(fd)
+
+
+def recover_revocations_store(*, backup: bool = True) -> dict:
+    """Safely recover a corrupted revocation store by backing it up and advancing min_iat."""
+    from core import secrets_store
+    path = _revocations_path()
+    lock_path = path.parent / f".{path.name}.lock"
+    with _REVOKED_LOCK:
+        fd = _acquire_file_lock(lock_path)
+        try:
+            backup_path = None
+            if path.exists() and not path.is_symlink() and backup:
+                backup_path = path.parent / f"{path.name}.corrupt.{int(time.time())}.{secrets.token_hex(4)}"
+                secrets_store.atomic_write_secret(backup_path, path.read_bytes())
+            now = time.time()
+            fresh = {"version": 2, "seq": 1, "min_iat": now, "jti": {}, "sid": {}}
+            _write_revocations_locked(path, fresh)
+            log_security_event("revocation_store_recovered", f"min_iat={now:.3f}")
+            return {
+                "recovered": True,
+                "seq": 1,
+                "min_iat": now,
+                "backup_path": str(backup_path) if backup_path else None,
+            }
         finally:
             _release_file_lock(fd)
 
@@ -284,7 +362,7 @@ def _prune_mem_revocations(now: float | None = None) -> None:
             del store[k]
 
 
-def _is_revoked(kind: str, ident: str | None) -> bool:
+def _is_revoked(kind: str, ident: str | None, *, iat: float | int | None = None) -> bool:
     if not ident:
         return False
     mem_map = _REVOKED_TOKENS if kind == "jti" else _REVOKED_SESSIONS
@@ -297,6 +375,9 @@ def _is_revoked(kind: str, ident: str | None) -> bool:
         if not path.exists():
             return False
         state = _read_revocations_locked(path)
+        min_iat = float(state.get("min_iat", 0.0))
+        if min_iat > 0.0 and iat is not None and float(iat) < min_iat:
+            return True
         exp = state[kind].get(ident)
         return exp is not None
     except Exception as exc:
@@ -318,13 +399,14 @@ def revoke_token(jti: str | None, exp: float | None = None) -> None:
 def issue_token(sub: str, scopes: Iterable[str], ttl_seconds: int = DEFAULT_TTL_SECONDS) -> str:
     """Issue a signed, expiring scoped bearer token."""
     valid_scopes = validate_scopes(scopes)
-    now = int(time.time())
+    now_f = time.time()
+    now = int(now_f)
     payload = {
         "typ": "bearer",
         "jti": secrets.token_urlsafe(16),
         "sub": sub,
         "scopes": valid_scopes,
-        "iat": now,
+        "iat": round(now_f, 6),
         "exp": now + int(ttl_seconds),
     }
     return f"mirage_tok.{_sign_payload(payload)}"
@@ -348,7 +430,7 @@ def verify_bearer_token(raw_token: str) -> dict | None:
         payload = _verify_signed_blob(raw_token[len("mirage_tok."):])
         if payload and payload.get("typ") == "bearer":
             jti = payload.get("jti")
-            if isinstance(jti, str) and jti and _is_revoked("jti", jti):
+            if isinstance(jti, str) and jti and _is_revoked("jti", jti, iat=payload.get("iat")):
                 return None
             try:
                 payload["scopes"] = validate_scopes(payload.get("scopes"))
@@ -367,13 +449,75 @@ def log_security_event(kind: str, detail: str) -> None:
 def _operator_token_path(token_file: Path | str | None = None) -> Path:
     from core import secrets_store
     if token_file is not None:
-        p = Path(token_file)
+        p = secrets_store.validate_secret_location(Path(token_file), env_var="token_file")
         secrets_store.validate_secret_file(p)
         return p
     return secrets_store.resolve_secret_path(
         "operator_token.json",
         env_var="MIRAGE_OPERATOR_TOKEN_FILE",
         legacy_filename=".operator_token",
+    )
+
+
+def _extract_jti_from_corrupt_wrapper(path: Path) -> tuple[str | None, float | None]:
+    """Best-effort extraction of (jti, exp) from a partially corrupt operator token wrapper."""
+    import re as _re
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    # 1. Try JSON dict fields even if signature/scopes are invalid
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            if isinstance(data.get("jti"), str) and data["jti"]:
+                exp_v = data.get("exp")
+                return data["jti"], (float(exp_v) if isinstance(exp_v, (int, float)) else None)
+            tok = data.get("token")
+            if isinstance(tok, str) and tok.startswith("mirage_tok.") and tok.count(".") == 2:
+                body = tok.split(".", 2)[1]
+                p = json.loads(_b64d(body))
+                if isinstance(p, dict) and isinstance(p.get("jti"), str) and p["jti"]:
+                    exp_v = p.get("exp")
+                    return p["jti"], (float(exp_v) if isinstance(exp_v, (int, float)) else None)
+    except Exception:
+        pass
+    # 2. Fallback regex for embedded mirage_tok.<payload>.<sig> or "jti":"..."
+    m_tok = _re.search(r"mirage_tok\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+", raw)
+    if m_tok:
+        try:
+            p = json.loads(_b64d(m_tok.group(1)))
+            if isinstance(p, dict) and isinstance(p.get("jti"), str) and p["jti"]:
+                exp_v = p.get("exp")
+                return p["jti"], (float(exp_v) if isinstance(exp_v, (int, float)) else None)
+        except Exception:
+            pass
+    m_jti = _re.search(r'"jti"\s*:\s*"([^"\\]+)"', raw)
+    if m_jti:
+        return m_jti.group(1), None
+    return None, None
+
+
+def _invalidate_existing_wrapper_locked(path: Path) -> bool:
+    """Revoke any existing or partially corrupt operator token wrapper; fail closed if unrecoverable."""
+    if not path.exists():
+        return False
+    if path.is_symlink():
+        raise PermissionError(f"refusing symlink operator token file: {path}")
+    old = load_operator_token_file(path)
+    if old and old.get("jti"):
+        revoke_token(old["jti"], exp=old.get("exp"))
+        return True
+    # Wrapper is malformed/unverifiable: extract jti if possible, else fail closed.
+    jti, exp = _extract_jti_from_corrupt_wrapper(path)
+    if jti:
+        revoke_token(jti, exp=exp)
+        log_security_event("corrupt_wrapper_jti_revoked", f"jti={jti[:8]}")
+        return True
+    log_security_event("corrupt_wrapper_unrecoverable", f"path={path.name}")
+    raise SecurityStateError(
+        f"corrupt operator token wrapper at {path.name}; cannot verify or extract token jti for revocation. "
+        "Run 'python -m api.security recover-revocations' to invalidate all prior tokens and reset security state."
     )
 
 
@@ -417,6 +561,8 @@ def provision_operator_token(
     secrets_store.ensure_private_dir(path.parent)
     tok = issue_token("operator", valid_scopes, ttl_seconds=ttl_seconds)
     info = verify_bearer_token(tok)
+    if info is None:
+        raise RevocationStoreError("cannot verify newly provisioned token; revocation store may be corrupted")
     record = {
         "token": tok,
         "sub": "operator",
@@ -426,46 +572,49 @@ def provision_operator_token(
     }
     raw = json.dumps(record, indent=2) + "\n"
 
+    lock_path = path.parent / f".{path.name}.lock"
     with _REVOKED_LOCK:
-        if not overwrite:
-            try:
-                fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                existing = load_operator_token_file(path)
-                if existing is not None:
-                    return {**existing, "created": False}
-                # Existing file is invalid/expired/corrupt: replace atomically.
-                overwrite = True
-            else:
+        lfd = _acquire_file_lock(lock_path)
+        try:
+            if not overwrite:
                 try:
-                    os.write(fd, raw.encode("utf-8"))
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-                try:
-                    os.chmod(path, 0o600)
-                except OSError:
-                    pass
-                return {**record, "path": str(path), "created": True}
+                    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    existing = load_operator_token_file(path)
+                    if existing is not None:
+                        return {**existing, "created": False}
+                    # Existing file is invalid/expired/corrupt: must invalidate or fail closed!
+                    _invalidate_existing_wrapper_locked(path)
+                    overwrite = True
+                else:
+                    try:
+                        os.write(fd, raw.encode("utf-8"))
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    try:
+                        os.chmod(path, 0o600)
+                    except OSError:
+                        pass
+                    return {**record, "path": str(path), "created": True}
 
-        # Atomic replacement (rotation or replacing invalid file)
-        if path.exists() and not path.is_symlink():
-            old = load_operator_token_file(path)
-            if old and old.get("jti"):
-                revoke_token(old["jti"], exp=old.get("exp"))
-        tmp_path = path.parent / f".tmp_{secrets.token_hex(8)}"
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            os.write(fd, raw.encode("utf-8"))
-            os.fsync(fd)
+            # Atomic replacement (rotation or replacing invalidated file)
+            _invalidate_existing_wrapper_locked(path)
+            tmp_path = path.parent / f".tmp_{secrets.token_hex(8)}"
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, raw.encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, path)
+            return {**record, "path": str(path), "created": True}
         finally:
-            os.close(fd)
-        try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp_path, path)
-        return {**record, "path": str(path), "created": True}
+            _release_file_lock(lfd)
 
 
 def rotate_operator_token(
@@ -478,14 +627,19 @@ def rotate_operator_token(
 
 
 def revoke_operator_token(token_file: Path | str | None = None) -> bool:
-    """Revoke and delete the file-backed operator token if present."""
+    """Revoke and delete the file-backed operator token if present (fail-closed on corrupt state)."""
     path = _operator_token_path(token_file)
-    info = load_operator_token_file(path)
-    if info and info.get("jti"):
-        revoke_token(info["jti"], exp=info.get("exp"))
-    existed = path.exists()
-    path.unlink(missing_ok=True)
-    return existed
+    lock_path = path.parent / f".{path.name}.lock"
+    with _REVOKED_LOCK:
+        lfd = _acquire_file_lock(lock_path)
+        try:
+            if not path.exists():
+                return False
+            _invalidate_existing_wrapper_locked(path)
+            path.unlink(missing_ok=True)
+            return True
+        finally:
+            _release_file_lock(lfd)
 
 
 def startup_auth_status() -> dict:
@@ -611,14 +765,15 @@ def issue_session(
 ) -> tuple[str, dict]:
     """Issue a signed session cookie value bound to a random session ID, trusted host, and explicit scopes."""
     valid_scopes = validate_scopes(scopes)
-    now = int(time.time())
+    now_f = time.time()
+    now = int(now_f)
     payload = {
         "typ": "session",
         "sid": secrets.token_urlsafe(24),
         "sub": sub,
         "host": host.lower(),
         "scopes": valid_scopes,
-        "iat": now,
+        "iat": round(now_f, 6),
         "exp": now + int(ttl_seconds),
     }
     if parent_jti:
@@ -636,9 +791,9 @@ def verify_session(cookie_val: str | None, expected_host: str | None = None) -> 
         and isinstance(payload.get("sid"), str)
         and len(payload["sid"]) >= 16
     ):
-        if _is_revoked("sid", payload["sid"]):
+        if _is_revoked("sid", payload["sid"], iat=payload.get("iat")):
             return None
-        if payload.get("parent_jti") and _is_revoked("jti", payload.get("parent_jti")):
+        if payload.get("parent_jti") and _is_revoked("jti", payload.get("parent_jti"), iat=payload.get("iat")):
             return None
         if expected_host is not None:
             if not payload.get("host") or payload.get("host") != expected_host.lower():
@@ -829,12 +984,17 @@ def _cli() -> int:
     p_rot.add_argument("--ttl", type=int, default=DEFAULT_TTL_SECONDS, help="Lifetime in seconds")
     p_rot.add_argument("--show", action="store_true", help="Print the new token to stdout")
 
-    sub.add_parser("revoke", help="Revoke and delete data/.operator_token")
+    sub.add_parser("revoke", help="Revoke and delete operator token")
     sub.add_parser("status", help="Show safe auth configuration metadata (no secrets)")
+    sub.add_parser("recover-revocations", help="Back up corrupt revocations.json and advance min_iat to invalidate prior tokens")
 
     ns = parser.parse_args()
     if ns.cmd == "status":
         print(json.dumps(startup_auth_status(), indent=2))
+        return 0
+    if ns.cmd == "recover-revocations":
+        res = recover_revocations_store(backup=True)
+        print(json.dumps(res, indent=2))
         return 0
     if ns.cmd == "revoke":
         removed = revoke_operator_token()

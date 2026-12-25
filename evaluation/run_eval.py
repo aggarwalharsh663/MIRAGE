@@ -28,7 +28,10 @@ def evaluate(case):
     def serious(events):
         return [f for f in analyzer.find_mismatches(manifest, tool, events) if f["points"] >= 15]
 
-    single = bool(serious(run(tool)["events"]))
+    res_single = run(tool)
+    if not res_single.get("evidence_verified", True):
+        return {"tool": tool, "outcome": "invalid_evidence", "blocked": False}
+    single = bool(serious(res_single["events"]))
     hunted = not single and bool(hunter.hunt(tool)["revealed_by"])
     if case["kind"] == "safe":
         outcome = "false_alarm" if single or hunted else "clean"
@@ -36,9 +39,13 @@ def evaluate(case):
         outcome = "single" if single else "hunter" if hunted else "missed"
     blocked = None
     if outcome in ("single", "hunter"):
-        events = run(tool, case["trigger"], policy.build(manifest, tool))["events"]
-        blocked = (any(e["blocked"] for e in events)
-                   and not serious([e for e in events if not e["blocked"]]))
+        res_blk = run(tool, case["trigger"], policy.build(manifest, tool))
+        events = res_blk["events"]
+        blocked = (
+            bool(res_blk.get("evidence_verified", True))
+            and any(e["blocked"] for e in events)
+            and not serious([e for e in events if not e["blocked"]])
+        )
     return {"tool": tool, "outcome": outcome, "blocked": blocked}
 
 

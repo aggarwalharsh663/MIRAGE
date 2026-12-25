@@ -17,11 +17,12 @@ from core import redact
 
 _DB_KEY_LOCK = threading.Lock()
 _CACHED_DB_KEY: bytes | None = None
-_ENC_PREFIX = "enc:v1:"
+_ENC_V1_PREFIX = "enc:v1:"
+_ENC_PREFIX = "enc:v2:"
 
 
 class DatabaseCryptoError(RuntimeError):
-    """Raised when database encryption fails (fail-closed)."""
+    """Raised when database encryption or authentication fails (fail-closed)."""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tools (
@@ -56,77 +57,72 @@ def _db_key() -> bytes:
         key_path = _db_key_path()
         secrets_store.ensure_private_dir(key_path.parent)
         secrets_store.validate_secret_file(key_path)
-        if key_path.is_file():
-            data = key_path.read_text(encoding="utf-8").strip()
-            if len(data) < 64:
-                raise DatabaseCryptoError(f"database encryption key file too short or corrupt: {key_path}")
-            try:
-                key_bytes = bytes.fromhex(data)
-            except ValueError as exc:
-                raise DatabaseCryptoError(f"invalid database encryption key format: {key_path}") from exc
-            if len(key_bytes) < 32:
-                raise DatabaseCryptoError(f"database encryption key under 32 bytes: {key_path}")
-            _CACHED_DB_KEY = key_bytes
-            return _CACHED_DB_KEY
-        # Refuse to silently generate a new key if an encrypted database already exists without its key.
-        if DB_PATH.is_file() and DB_PATH.stat().st_size > 0:
+        if not key_path.exists() and DB_PATH.is_file() and DB_PATH.stat().st_size > 0:
             try:
                 probe = sqlite3.connect(DB_PATH, timeout=2)
-                has_enc = probe.execute(
-                    "SELECT 1 FROM runs WHERE args LIKE 'enc:v1:%' OR result LIKE 'enc:v1:%' OR error LIKE 'enc:v1:%' LIMIT 1"
-                ).fetchone()
+                has_enc = (
+                    probe.execute(
+                        "SELECT 1 FROM runs WHERE args LIKE 'enc:v1:%' OR result LIKE 'enc:v1:%' OR error LIKE 'enc:v1:%' "
+                        "OR args LIKE 'enc:v2:%' OR result LIKE 'enc:v2:%' OR error LIKE 'enc:v2:%' LIMIT 1"
+                    ).fetchone()
+                    or probe.execute(
+                        "SELECT 1 FROM tools WHERE manifest LIKE 'enc:v1:%' OR manifest LIKE 'enc:v2:%' LIMIT 1"
+                    ).fetchone()
+                    or probe.execute(
+                        "SELECT 1 FROM events WHERE target LIKE 'enc:v1:%' OR target LIKE 'enc:v2:%' LIMIT 1"
+                    ).fetchone()
+                )
                 probe.close()
                 if has_enc:
                     raise DatabaseCryptoError("database encryption key missing for existing encrypted database")
             except sqlite3.Error:
                 pass
-        new_key = secrets.token_bytes(32)
-        fd = None
         try:
-            fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            os.write(fd, (new_key.hex() + "\n").encode("ascii"))
-        except FileExistsError:
-            secrets_store.validate_secret_file(key_path)
-            data = key_path.read_text(encoding="utf-8").strip()
-            if len(data) < 64:
-                raise DatabaseCryptoError(f"database encryption key file too short: {key_path}")
-            _CACHED_DB_KEY = bytes.fromhex(data)
-            return _CACHED_DB_KEY
-        finally:
-            if fd is not None:
-                os.close(fd)
-        try:
-            os.chmod(key_path, 0o600)
-        except OSError:
-            pass
-        _CACHED_DB_KEY = new_key
+            _CACHED_DB_KEY = secrets_store.load_or_create_hex_key(key_path, min_bytes=32)
+        except Exception as exc:
+            raise DatabaseCryptoError(str(exc)) from exc
         return _CACHED_DB_KEY
 
 
-def _encrypt_text(plaintext: str | None) -> str | None:
+def _aad(table: str, record_id: int | str, field: str) -> bytes:
+    return f"mirage:db:v2:{table}:{record_id}:{field}".encode("utf-8")
+
+
+def _encrypt_text(plaintext: str | None, *, table: str, record_id: int | str, field: str) -> str | None:
     if plaintext is None:
         return None
-    if plaintext.startswith(_ENC_PREFIX):
-        return plaintext
     try:
         nonce = secrets.token_bytes(12)
-        ct = AESGCM(_db_key()).encrypt(nonce, plaintext.encode("utf-8"), None)
+        ct = AESGCM(_db_key()).encrypt(nonce, plaintext.encode("utf-8"), _aad(table, record_id, field))
         return _ENC_PREFIX + base64.urlsafe_b64encode(nonce + ct).decode("ascii")
     except Exception as exc:
         raise DatabaseCryptoError(f"database encryption failed: {type(exc).__name__}") from exc
 
 
-def _decrypt_text(stored: str | None) -> str | None:
-    if stored is None:
-        return None
-    if not stored.startswith(_ENC_PREFIX):
-        return redact.redact_text(stored)
+def _decrypt_legacy_v1(stored: str) -> str:
     try:
-        blob = base64.urlsafe_b64decode(stored[len(_ENC_PREFIX):].encode("ascii"))
+        blob = base64.urlsafe_b64decode(stored[len(_ENC_V1_PREFIX):].encode("ascii"))
+        if len(blob) < 28:
+            raise ValueError("truncated ciphertext")
         nonce, ct = blob[:12], blob[12:]
         return AESGCM(_db_key()).decrypt(nonce, ct, None).decode("utf-8")
-    except Exception:
+    except Exception as exc:
+        raise DatabaseCryptoError(f"legacy v1 decryption failed: {type(exc).__name__}") from exc
+
+
+def _decrypt_text(stored: str | None, *, table: str, record_id: int | str, field: str) -> str | None:
+    if stored is None:
         return None
+    if not isinstance(stored, str) or not stored.startswith(_ENC_PREFIX):
+        raise DatabaseCryptoError(f"invalid or unencrypted envelope for {table}.{field}")
+    try:
+        blob = base64.urlsafe_b64decode(stored[len(_ENC_PREFIX):].encode("ascii"))
+        if len(blob) < 28:
+            raise ValueError("truncated ciphertext")
+        nonce, ct = blob[:12], blob[12:]
+        return AESGCM(_db_key()).decrypt(nonce, ct, _aad(table, record_id, field)).decode("utf-8")
+    except Exception as exc:
+        raise DatabaseCryptoError(f"database decryption failed for {table}.{field}: {type(exc).__name__}") from exc
 
 
 @contextmanager
@@ -158,57 +154,61 @@ def connect():
         con.close()
 
 
+def _migrate_field(raw_val: str | None, *, table: str, record_id: int | str, field: str, is_json: bool = False) -> tuple[str | None, bool]:
+    """Return (v2_ciphertext, changed) for a legacy plaintext or enc:v1: field."""
+    if raw_val is None:
+        return None, False
+    s = str(raw_val)
+    if s.startswith(_ENC_PREFIX):
+        return s, False
+    if s.startswith(_ENC_V1_PREFIX):
+        plain = _decrypt_legacy_v1(s)
+    else:
+        plain = s
+    if is_json:
+        try:
+            clean = json.dumps(redact.redact_value(json.loads(plain), redact_keys=True))
+        except Exception:
+            clean = redact.redact_text(plain)
+    else:
+        clean = redact.redact_text(plain)
+    return _encrypt_text(clean, table=table, record_id=record_id, field=field), True
+
+
 def migrate_plaintext_records() -> dict[str, int | bool]:
-    """Idempotently redact and encrypt any legacy plaintext rows in runs/events/tools, then truncate WAL."""
+    """Idempotently redact and encrypt any legacy plaintext or v1 rows in tools/runs/events, then truncate WAL."""
     migrated_runs = 0
     migrated_events = 0
     migrated_tools = 0
     with connect() as con:
         tool_rows = con.execute("SELECT id, manifest FROM tools").fetchall()
         for trow in tool_rows:
-            man_s = trow["manifest"]
-            if isinstance(man_s, str) and not man_s.startswith(_ENC_PREFIX):
-                try:
-                    clean_man = json.dumps(redact.redact_value(json.loads(man_s), redact_keys=True))
-                except Exception:
-                    clean_man = redact.redact_text(man_s)
-                con.execute("UPDATE tools SET manifest = ? WHERE id = ?", (_encrypt_text(clean_man), trow["id"]))
+            enc_man, changed = _migrate_field(
+                trow["manifest"], table="tools", record_id=trow["id"], field="manifest", is_json=True
+            )
+            if changed:
+                con.execute("UPDATE tools SET manifest = ? WHERE id = ?", (enc_man, trow["id"]))
                 migrated_tools += 1
 
         rows = con.execute("SELECT id, args, result, error FROM runs").fetchall()
         for row in rows:
-            args_s, res_s, err_s = row["args"], row["result"], row["error"]
-            needs = (
-                (args_s is not None and not str(args_s).startswith(_ENC_PREFIX))
-                or (res_s is not None and not str(res_s).startswith(_ENC_PREFIX))
-                or (err_s is not None and not str(err_s).startswith(_ENC_PREFIX))
-            )
-            if not needs:
-                continue
-            if args_s is not None and not str(args_s).startswith(_ENC_PREFIX):
-                try:
-                    args_s = json.dumps(redact.redact_value(json.loads(args_s), redact_keys=True))
-                except Exception:
-                    args_s = redact.redact_text(str(args_s))
-            if res_s is not None and not str(res_s).startswith(_ENC_PREFIX):
-                try:
-                    res_s = json.dumps(redact.redact_value(json.loads(res_s), redact_keys=True))
-                except Exception:
-                    res_s = redact.redact_text(str(res_s))
-            if err_s is not None and not str(err_s).startswith(_ENC_PREFIX):
-                err_s = redact.redact_text(str(err_s))
-            con.execute(
-                "UPDATE runs SET args = ?, result = ?, error = ? WHERE id = ?",
-                (_encrypt_text(args_s), _encrypt_text(res_s), _encrypt_text(err_s), row["id"]),
-            )
-            migrated_runs += 1
+            enc_args, ch_a = _migrate_field(row["args"], table="runs", record_id=row["id"], field="args", is_json=True)
+            enc_res, ch_r = _migrate_field(row["result"], table="runs", record_id=row["id"], field="result", is_json=True)
+            enc_err, ch_e = _migrate_field(row["error"], table="runs", record_id=row["id"], field="error", is_json=False)
+            if ch_a or ch_r or ch_e:
+                con.execute(
+                    "UPDATE runs SET args = ?, result = ?, error = ? WHERE id = ?",
+                    (enc_args, enc_res, enc_err, row["id"]),
+                )
+                migrated_runs += 1
 
         ev_rows = con.execute("SELECT id, target FROM events").fetchall()
         for erow in ev_rows:
-            tgt = erow["target"]
-            if isinstance(tgt, str) and not tgt.startswith(_ENC_PREFIX):
-                clean_tgt = redact.redact_text(tgt)
-                con.execute("UPDATE events SET target = ? WHERE id = ?", (_encrypt_text(clean_tgt), erow["id"]))
+            enc_tgt, changed = _migrate_field(
+                erow["target"], table="events", record_id=erow["id"], field="target", is_json=False
+            )
+            if changed:
+                con.execute("UPDATE events SET target = ? WHERE id = ?", (enc_tgt, erow["id"]))
                 migrated_events += 1
     # Checkpoint WAL so old plaintext frames are flushed/truncated from the WAL file.
     con2 = sqlite3.connect(DB_PATH, timeout=10)
@@ -226,29 +226,43 @@ def migrate_plaintext_records() -> dict[str, int | bool]:
 
 
 def verify_db_encryption() -> bool:
-    """Verify no plaintext non-null sensitive columns remain in tools, runs, or events."""
+    """Verify all sensitive columns in tools, runs, and events use valid authenticated enc:v2: envelopes."""
     with connect() as con:
-        for row in con.execute("SELECT manifest FROM tools"):
-            if row["manifest"] is not None and not str(row["manifest"]).startswith(_ENC_PREFIX):
-                return False
-        for row in con.execute("SELECT args, result, error FROM runs"):
-            for val in (row["args"], row["result"], row["error"]):
-                if val is not None and not str(val).startswith(_ENC_PREFIX):
+        for row in con.execute("SELECT id, manifest FROM tools"):
+            if row["manifest"] is not None:
+                try:
+                    _decrypt_text(row["manifest"], table="tools", record_id=row["id"], field="manifest")
+                except DatabaseCryptoError:
                     return False
-        for row in con.execute("SELECT target FROM events"):
-            if row["target"] is not None and not str(row["target"]).startswith(_ENC_PREFIX):
-                return False
+        for row in con.execute("SELECT id, args, result, error FROM runs"):
+            for field_name in ("args", "result", "error"):
+                val = row[field_name]
+                if val is not None:
+                    try:
+                        _decrypt_text(val, table="runs", record_id=row["id"], field=field_name)
+                    except DatabaseCryptoError:
+                        return False
+        for row in con.execute("SELECT id, target FROM events"):
+            if row["target"] is not None:
+                try:
+                    _decrypt_text(row["target"], table="events", record_id=row["id"], field="target")
+                except DatabaseCryptoError:
+                    return False
     return True
 
 
 def save_tool(path, manifest):
     safe_manifest = redact.redact_value(manifest, redact_keys=True)
-    enc_manifest = _encrypt_text(json.dumps(safe_manifest))
+    man_json = json.dumps(safe_manifest)
     with connect() as con:
-        con.execute("INSERT INTO tools (path, manifest) VALUES (?, ?) "
-                    "ON CONFLICT(path) DO UPDATE SET manifest = excluded.manifest",
-                    (path, enc_manifest))
-        return con.execute("SELECT id FROM tools WHERE path = ?", (path,)).fetchone()["id"]
+        existing = con.execute("SELECT id FROM tools WHERE path = ?", (path,)).fetchone()
+        if existing:
+            tool_id = existing["id"]
+        else:
+            tool_id = con.execute("INSERT INTO tools (path, manifest) VALUES (?, NULL)", (path,)).lastrowid
+        enc_manifest = _encrypt_text(man_json, table="tools", record_id=tool_id, field="manifest")
+        con.execute("UPDATE tools SET manifest = ? WHERE id = ?", (enc_manifest, tool_id))
+        return tool_id
 
 
 def get_tool(tool_id):
@@ -256,7 +270,7 @@ def get_tool(tool_id):
         row = con.execute("SELECT * FROM tools WHERE id = ?", (tool_id,)).fetchone()
     if not row:
         return None
-    raw_man = _decrypt_text(row["manifest"])
+    raw_man = _decrypt_text(row["manifest"], table="tools", record_id=row["id"], field="manifest")
     return dict(row, manifest=json.loads(raw_man) if raw_man else {})
 
 
@@ -264,26 +278,34 @@ def save_run(tool_id, args, report):
     safe_args = redact.redact_value(args, redact_keys=True)
     safe_result = redact.redact_value(report.get("result"), redact_keys=True)
     safe_error = redact.redact_text(str(report["error"])) if report.get("error") else None
-    enc_args = _encrypt_text(json.dumps(safe_args))
-    enc_result = _encrypt_text(json.dumps(safe_result))
-    enc_error = _encrypt_text(safe_error)
     with connect() as con:
         run_id = con.execute(
-            "INSERT INTO runs (tool_id, created, args, result, error) VALUES (?, ?, ?, ?, ?)",
-            (tool_id, datetime.now().isoformat(), enc_args, enc_result, enc_error)).lastrowid
-        con.executemany(
-            "INSERT INTO events (run_id, time, event, target, decoy, mode, blocked) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [(run_id, e["time"], e["event"], _encrypt_text(redact.redact_text(str(e["target"]))),
-              e["decoy"], e.get("mode"), e.get("blocked", False))
-             for e in report.get("events", [])])
+            "INSERT INTO runs (tool_id, created, args, result, error) VALUES (?, ?, NULL, NULL, NULL)",
+            (tool_id, datetime.now().isoformat()),
+        ).lastrowid
+        enc_args = _encrypt_text(json.dumps(safe_args), table="runs", record_id=run_id, field="args")
+        enc_result = _encrypt_text(json.dumps(safe_result), table="runs", record_id=run_id, field="result")
+        enc_error = _encrypt_text(safe_error, table="runs", record_id=run_id, field="error")
+        con.execute(
+            "UPDATE runs SET args = ?, result = ?, error = ? WHERE id = ?",
+            (enc_args, enc_result, enc_error, run_id),
+        )
+        for e in report.get("events", []):
+            ev_id = con.execute(
+                "INSERT INTO events (run_id, time, event, target, decoy, mode, blocked) VALUES (?, ?, ?, NULL, ?, ?, ?)",
+                (run_id, e["time"], e["event"], e["decoy"], e.get("mode"), e.get("blocked", False)),
+            ).lastrowid
+            enc_tgt = _encrypt_text(redact.redact_text(str(e["target"])), table="events", record_id=ev_id, field="target")
+            con.execute("UPDATE events SET target = ? WHERE id = ?", (enc_tgt, ev_id))
     return run_id
 
 
 def _run_dict(row):
     d = dict(row)
-    raw_args = _decrypt_text(d.get("args"))
-    raw_res = _decrypt_text(d.get("result"))
-    raw_err = _decrypt_text(d.get("error"))
+    run_id = d["id"]
+    raw_args = _decrypt_text(d.get("args"), table="runs", record_id=run_id, field="args")
+    raw_res = _decrypt_text(d.get("result"), table="runs", record_id=run_id, field="result")
+    raw_err = _decrypt_text(d.get("error"), table="runs", record_id=run_id, field="error")
     try:
         d["args"] = json.loads(raw_args) if raw_args is not None else {}
     except Exception:
@@ -309,9 +331,19 @@ def get_run(run_id):
 
 def get_events(run_id):
     with connect() as con:
-        rows = con.execute("SELECT time, event, target, decoy, mode, blocked FROM events "
-                           "WHERE run_id = ? ORDER BY id", (run_id,))
-        return [
-            dict(r, target=_decrypt_text(r["target"]), decoy=bool(r["decoy"]), blocked=bool(r["blocked"]))
-            for r in rows
-        ]
+        rows = con.execute(
+            "SELECT id, time, event, target, decoy, mode, blocked FROM events WHERE run_id = ? ORDER BY id",
+            (run_id,),
+        )
+        out = []
+        for r in rows:
+            dec_tgt = _decrypt_text(r["target"], table="events", record_id=r["id"], field="target")
+            out.append({
+                "time": r["time"],
+                "event": r["event"],
+                "target": dec_tgt,
+                "decoy": bool(r["decoy"]),
+                "mode": r["mode"],
+                "blocked": bool(r["blocked"]),
+            })
+        return out

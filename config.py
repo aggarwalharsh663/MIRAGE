@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "data" / "mirage.db"
+DB_PATH = Path(os.getenv("MIRAGE_DB_PATH", BASE_DIR / "data" / "mirage.db"))
 # The fake home tools run in. The runner (later) sets MIRAGE_FAKE_HOME.
 FAKE_HOME = Path(os.getenv("MIRAGE_FAKE_HOME", BASE_DIR / "data" / "fake_home"))
 

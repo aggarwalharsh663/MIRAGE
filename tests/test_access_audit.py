@@ -22,7 +22,7 @@ def ev(type_, target, decoy=False, decoy_id=None):
 class SetsTest(unittest.TestCase):
     def test_three_sets(self):
         result = run_tool(PROBE, 0, GRANTS, mode="local")
-        self.assertEqual((result["exit_code"], result["stdout"]), (0, "FAKE-PASSWORD-12345"))
+        self.assertEqual((result["exit_code"], result["stdout"]), (0, "[REDACTED]"))
         events = events_of(result)
         self.assertEqual(set(events[0]), {"ts", "run", "type", "target", "decoy", "decoy_id"})
         sets = access_audit.collect_sets(PROBE, GRANTS, events)

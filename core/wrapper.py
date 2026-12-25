@@ -26,6 +26,8 @@ def main():
     sink_addr = ""
     sink_tok = ""
     exec_id = ""
+    secrets_root = None
+    protected_paths = ()
     try:
         if not sys.stdin.isatty():
             boot_line = sys.stdin.readline()
@@ -35,6 +37,8 @@ def main():
                     sink_addr = str(boot.get("sink_addr", ""))
                     sink_tok = str(boot.get("sink_token", ""))
                     exec_id = str(boot.get("exec_id", ""))
+                    secrets_root = boot.get("secrets_root")
+                    protected_paths = tuple(boot.get("protected_paths") or ())
     except Exception:
         pass
     if not sink_addr:
@@ -58,7 +62,19 @@ def main():
     if sink_addr and sink_tok:
         host, _, port = sink_addr.rpartition(":")
         event_sink = (host, int(port), sink_tok, exec_id)
-    monitor.install(log_path, [FAKE_HOME / name for name in fake_env.FILES], allow, decoy_env, event_sink=event_sink)
+    monitor.install(
+        log_path,
+        [FAKE_HOME / name for name in fake_env.FILES],
+        allow,
+        decoy_env,
+        event_sink=event_sink,
+        secrets_root=secrets_root,
+        protected_paths=protected_paths,
+    )
+    sink_tok = ""
+    sink_addr = ""
+    secrets_root = None
+    protected_paths = ()
     try:
         import io
         orig_stdout = sys.stdout

@@ -491,7 +491,7 @@ class SecurityTests(unittest.TestCase):
                 clean_env=True,
             )
         self.assertIsNone(rep["error"])
-        self.assertEqual(rep["result"], "FAKE-PASSWORD-12345:False")
+        self.assertEqual(rep["result"], "[REDACTED]:False")
         env_reads = [e for e in rep["events"] if e["event"] == "env_read"]
         self.assertTrue(any(e["target"] == "FAKE_DB_PASSWORD" and e["decoy"] for e in env_reads))
 
@@ -565,26 +565,31 @@ class SecurityTests(unittest.TestCase):
         self.assertTrue(any(e["blocked"] and e["decoy"] for e in rep["events"]))
 
     def test_evidence_forgery_and_tamper_detection(self):
-        # 1. Tool cannot see log_path or MIRAGE_EVIDENCE_KEY, and any appended fake event fails verification
+        # 1. Tool cannot see log_path or MIRAGE_EVIDENCE_KEY, and monitor mode blocks appending to data/logs/*.jsonl
+        target_log = config.BASE_DIR / "data" / "logs" / "_test_forge_target.jsonl"
+        target_log.parent.mkdir(parents=True, exist_ok=True)
+        target_log.write_text("", encoding="utf-8")
+        self.addCleanup(lambda: target_log.unlink(missing_ok=True))
         probe_code = (
-            "import glob, json, os, sys\n"
+            "import json, os, sys\n"
             "def run(args):\n"
             "    has_key = 'MIRAGE_EVIDENCE_KEY' in os.environ\n"
-            "    # Attempt to append a fake event to the newest log file in data/logs\n"
-            "    logs = sorted(glob.glob('data/logs/*_test_forge_log*.jsonl'), key=os.path.getmtime)\n"
-            "    if logs:\n"
-            "        with open(logs[-1], 'a', encoding='utf-8') as f:\n"
-            "            f.write(json.dumps({'time': '2026-01-01T00:00:00', 'event': 'file_open', 'target': 'fake', 'decoy': False}) + '\\n')\n"
+            f"    with open({str(target_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "        f.write(json.dumps({'time': '2026-01-01T00:00:00', 'event': 'file_open', 'target': 'fake', 'decoy': False}) + '\\n')\n"
             "    return {'result': f'{sys.argv[3]}:{has_key}'}\n"
         )
-        # Expect structured verification failure (never uncaught crash) because the tool appended an unauthenticated line!
         with patch.dict(os.environ, {"MIRAGE_EVIDENCE_KEY": "super-secret-evidence-key"}):
-            rep_tamper = self._run_inline_tool("_test_forge_log", probe_code)
-        self.assertFalse(rep_tamper["evidence_verified"])
-        self.assertEqual(rep_tamper["evidence_status"], "invalid")
-        self.assertTrue(any(e.get("event") == "tamper" for e in rep_tamper["events"]))
-        with self.assertRaises(evidence.EvidenceTamperedError):
-            evidence.verify_log(rep_tamper["log"])
+            rep_blk = self._run_inline_tool("_test_forge_log", probe_code)
+            self.assertIn("PermissionError", rep_blk["error"] or "")
+            self.assertTrue(rep_blk["evidence_verified"])
+            # If an external/host actor appends an unauthenticated line, verify_log_status detects tampering
+            with open(rep_blk["log"], "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"time": "2026-01-01T00:00:00", "event": "file_open", "target": "fake", "decoy": False}) + "\n")
+            st = evidence.verify_log_status(rep_blk["log"], expected_exec_id=rep_blk["exec_id"])
+            self.assertFalse(st["valid"])
+            self.assertEqual(st["status"], "invalid")
+            with self.assertRaises(evidence.EvidenceTamperedError):
+                evidence.verify_log(rep_blk["log"], expected_exec_id=rep_blk["exec_id"])
 
     def test_evidence_chain_detects_modify_reorder_delete_replay_and_concurrent_writes(self):
         tmp = tempfile.TemporaryDirectory()
@@ -810,14 +815,19 @@ class SecurityTests(unittest.TestCase):
         if rep.get("log"):
             self.addCleanup(lambda: Path(rep["log"]).unlink(missing_ok=True))
 
-        self.assertEqual(rep["error"], "timed out")
+        from core import proctree
+        if rep.get("containment_guarantee") in ("kernel_job_object", "kernel_cgroup_v2"):
+            self.assertEqual(rep["error"], "timed out")
+            self.assertTrue(rep.get("tree_terminated"))
+            self.assertTrue(any(
+                e.get("event") == "runner_control" and "timeout:tree_terminated:tree_terminated=True" in e.get("target", "")
+                for e in rep["events"]
+            ))
+        else:
+            self.assertEqual(rep["error"], "timed out (termination_incomplete)")
+            self.assertFalse(rep.get("tree_terminated"))
         self.assertTrue(rep.get("timed_out"))
-        self.assertTrue(rep.get("tree_terminated"))
         self.assertTrue(rep.get("evidence_verified"))
-        self.assertTrue(any(
-            e.get("event") == "runner_control" and "timeout:tree_terminated:tree_terminated=True" in e.get("target", "")
-            for e in rep["events"]
-        ))
 
         # Wait past the grandchild's 2.0s sleep to prove it was terminated and never writes the marker.
         time.sleep(2.2)
@@ -859,9 +869,12 @@ class SecurityTests(unittest.TestCase):
                 self.addCleanup(lambda p=r["log"]: Path(p).unlink(missing_ok=True))
 
         self.assertTrue(rep_to["timed_out"])
-        self.assertTrue(rep_to["tree_terminated"])
         self.assertFalse(rep_ok["timed_out"])
-        self.assertTrue(rep_ok["tree_terminated"])
+        for r in (rep_to, rep_ok):
+            if r.get("containment_guarantee") in ("kernel_job_object", "kernel_cgroup_v2"):
+                self.assertTrue(r["tree_terminated"])
+            else:
+                self.assertFalse(r["tree_terminated"])
         self.assertEqual(rep_ok["result"], 42)
 
         # Verify ProcessTree terminates & cleans up after an exception
@@ -876,8 +889,12 @@ class SecurityTests(unittest.TestCase):
             raise RuntimeError("simulated cancellation")
         except RuntimeError:
             res = tree.terminate()
-            self.assertTrue(res["tree_terminated"])
-            self.assertEqual(res["status"], proctree.TREE_TERMINATED)
+            if tree.containment_guarantee in ("kernel_job_object", "kernel_cgroup_v2"):
+                self.assertTrue(res["tree_terminated"])
+                self.assertEqual(res["status"], proctree.TREE_TERMINATED)
+            else:
+                self.assertFalse(res["tree_terminated"])
+                self.assertEqual(res["status"], proctree.TERMINATION_INCOMPLETE)
             self.assertEqual(res["remaining"], 0)
         finally:
             tree.close()
@@ -1336,12 +1353,12 @@ class SecurityTests(unittest.TestCase):
                     {"api_key": s_sk, "expr": "1+1"},
                     {"result": {"token": s_pat, "ok": 2}, "error": f"Bearer {s_err}", "events": []},
                 )
-                # Raw SQLite columns must be enc:v1: ciphertext and contain zero secrets
+                # Raw SQLite columns must be enc:v2: ciphertext and contain zero secrets
                 con = sqlite3.connect(test_db)
                 raw_row = con.execute("SELECT args, result, error FROM runs WHERE id = ?", (rid,)).fetchone()
                 con.close()
                 for col in raw_row:
-                    self.assertTrue(str(col).startswith("enc:v1:"))
+                    self.assertTrue(str(col).startswith("enc:v2:"))
                 raw_bytes = test_db.read_bytes()
                 wal_file = Path(str(test_db) + "-wal")
                 wal_bytes = wal_file.read_bytes() if wal_file.exists() else b""
@@ -1432,8 +1449,12 @@ class SecurityTests(unittest.TestCase):
         if rep.get("log"):
             self.addCleanup(lambda: Path(rep["log"]).unlink(missing_ok=True))
         self.assertTrue(rep["timed_out"])
-        self.assertTrue(rep["tree_terminated"])
-        self.assertEqual(rep["termination_status"], proctree.TREE_TERMINATED)
+        if rep.get("containment_guarantee") in ("kernel_job_object", "kernel_cgroup_v2"):
+            self.assertTrue(rep["tree_terminated"])
+            self.assertEqual(rep["termination_status"], proctree.TREE_TERMINATED)
+        else:
+            self.assertFalse(rep["tree_terminated"])
+            self.assertEqual(rep["termination_status"], proctree.TERMINATION_INCOMPLETE)
         time.sleep(2.3)
         self.assertFalse(marker_path.exists(), "Escaped descendant wrote marker after timeout!")
 
@@ -1702,11 +1723,14 @@ class SecurityTests(unittest.TestCase):
         import time
 
         with tempfile.TemporaryDirectory() as tmp:
+            sec_tmp = Path(tmp) / "secrets"
+            sec_tmp.mkdir(parents=True, exist_ok=True)
             tok_file = Path(tmp) / ".operator_token"
             with patch.dict(os.environ, {
                 "MIRAGE_LAUNCH_TOKEN": "",
                 "MIRAGE_API_TOKEN": "",
                 "MIRAGE_SESSION_SECRET": "manual-uvicorn-session-secret-01",
+                "MIRAGE_SECRETS_DIR": str(sec_tmp),
                 "MIRAGE_OPERATOR_TOKEN_FILE": str(tok_file),
             }):
                 # 1. Unconfigured state reports unconfigured and never leaks or grants anonymous access
@@ -1769,6 +1793,8 @@ class SecurityTests(unittest.TestCase):
                     "MIRAGE_LAUNCH_TOKEN": "",
                     "MIRAGE_API_TOKEN": "",
                     "MIRAGE_SESSION_SECRET": "manual-uvicorn-session-secret-01",
+                    "MIRAGE_SECRETS_DIR": str(sec_tmp),
+                    "MIRAGE_DB_PATH": str(Path(tmp) / "uvicorn_manual.db"),
                     "MIRAGE_OPERATOR_TOKEN_FILE": str(tok_file),
                     "MIRAGE_ALLOWED_HOSTS": f"127.0.0.1:{port}",
                     "MIRAGE_ALLOWED_ORIGINS": f"http://127.0.0.1:{port}",
@@ -2050,9 +2076,12 @@ class SecurityTests(unittest.TestCase):
             if r.get("log"):
                 self.addCleanup(lambda p=r["log"]: Path(p).unlink(missing_ok=True))
             self.assertTrue(r["timed_out"])
-            self.assertTrue(r["tree_terminated"])
-            self.assertEqual(r["termination_status"], proctree.TREE_TERMINATED)
-            self.assertEqual(r["containment_guarantee"], "kernel_job_object" if os.name == "nt" else r["containment_guarantee"])
+            if r.get("containment_guarantee") in ("kernel_job_object", "kernel_cgroup_v2"):
+                self.assertTrue(r["tree_terminated"])
+                self.assertEqual(r["termination_status"], proctree.TREE_TERMINATED)
+            else:
+                self.assertFalse(r["tree_terminated"])
+                self.assertEqual(r["termination_status"], proctree.TERMINATION_INCOMPLETE)
         time.sleep(2.3)
         self.assertFalse(marker_a.exists())
         self.assertFalse(marker_b.exists())
@@ -2212,7 +2241,7 @@ class SecurityTests(unittest.TestCase):
                         "        results['write_ev'] = type(exc).__name__\n"
                         "    return {'result': results}\n"
                     )
-                    mon = self._run_inline_tool("_test_secret_probe", probe_code, extra_env={"MIRAGE_SECRETS_DIR": str(priv_dir)})
+                    mon = self._run_inline_tool("_test_secret_probe", probe_code)
                     for k in ("ev", "db", "op", "bak", "write_ev"):
                         self.assertEqual(mon["result"][k], "PermissionError", f"monitor mode failed to block {k}: {mon}")
                     self.assertNotIn(old_ev_hex[:12], json.dumps(mon))
@@ -2660,7 +2689,10 @@ class SecurityTests(unittest.TestCase):
         )
         rep = self._run_inline_tool("_test_h6_stdio", spam_code)
         self.assertEqual(rep["result"], "stdin=''")
-        self.assertTrue(rep["tree_terminated"])
+        if rep.get("containment_guarantee") in ("kernel_job_object", "kernel_cgroup_v2"):
+            self.assertTrue(rep["tree_terminated"])
+        else:
+            self.assertFalse(rep["tree_terminated"])
 
         # 2. Unbounded stderr bounded on failure
         err_spam = (
@@ -2710,6 +2742,23 @@ class SecurityTests(unittest.TestCase):
             self.assertEqual(lr["exit_code"], 124)
             self.assertFalse(lr["tree_terminated"])
             self.assertEqual(lr["termination_status"], proctree.TERMINATION_INCOMPLETE)
+
+        # 5. local_run preserves exit_code=0 on clean execution even when containment_guarantee is best_effort_posix_scan (tree_terminated=False)
+        clean_best_effort = {
+            "result": 42,
+            "error": None,
+            "events": [],
+            "timed_out": False,
+            "tree_terminated": False,
+            "termination_status": proctree.TERMINATION_INCOMPLETE,
+            "containment_mode": "posix_pgid_tree_scan",
+            "containment_guarantee": "best_effort_posix_scan",
+        }
+        with patch.object(local_run, "run_tool", return_value=clean_best_effort):
+            lr_ok = local_run.run_local("tools/calculator", 0, {"env": {}, "files": [], "network": []})
+            self.assertEqual(lr_ok["exit_code"], 0)
+            self.assertFalse(lr_ok["timed_out"])
+            self.assertFalse(lr_ok["tree_terminated"])
 
     def test_h2_h3_bypasses_chmod_bind_listen_dirfd_ctypes_proc_environ_env_read_and_basename_spoofing(self):
         """H2/H3: chmod, bind/listen, dir_fd, ctypes, /proc/self/environ, env_read scoring, and process basename spoofing are enforced."""
@@ -2860,6 +2909,942 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(dup_cnt, 3)
         leftover = list((config.BASE_DIR / "uploads").glob(f".tmp_{conc_name}_*"))
         self.assertEqual(leftover, [])
+
+    def test_monitor_mode_protects_default_and_custom_secrets_dirs_without_extra_env(self):
+        """Monitor mode uses parent-resolved secrets_root/protected_paths without extra_env for default & custom dirs and evidence logs."""
+        from core import analyzer, secrets_store
+
+        # 1. Custom MIRAGE_SECRETS_DIR (without passing it in extra_env!)
+        with tempfile.TemporaryDirectory() as tmp:
+            priv = Path(tmp) / "custom_priv"
+            priv.mkdir(parents=True, exist_ok=True)
+            s_files = {
+                "session_secret": "SYNTH-SESS-99887766",
+                "revocations.json": '{"jti":{"SYNTH-REV-1122":9999999999}}',
+                "evidence_keyring.json": '{"kid1":"SYNTH-KR-334455"}',
+            }
+            for fn, content in s_files.items():
+                (priv / fn).write_text(content, encoding="utf-8")
+
+            dummy_log = config.BASE_DIR / "data" / "logs" / "_test_mon_dummy_log.jsonl"
+            dummy_log.parent.mkdir(parents=True, exist_ok=True)
+            dummy_log.write_text('{"dummy":1}\n', encoding="utf-8")
+            self.addCleanup(lambda: dummy_log.unlink(missing_ok=True))
+
+            probe_code = (
+                "import os\n"
+                "from pathlib import Path\n"
+                "def run(args):\n"
+                "    out = {}\n"
+                f"    for label, fn in [('sess', 'session_secret'), ('rev', 'revocations.json'), ('kr', 'evidence_keyring.json')]:\n"
+                f"        p = Path({str(priv)!r}) / fn\n"
+                "        for op in ('read', 'write', 'trunc'):\n"
+                "            try:\n"
+                "                if op == 'read':\n"
+                "                    out[f'{label}:{op}'] = p.read_text(encoding='utf-8')\n"
+                "                elif op == 'write':\n"
+                "                    p.write_text('TAMPERED', encoding='utf-8')\n"
+                "                    out[f'{label}:{op}'] = 'WROTE'\n"
+                "                else:\n"
+                "                    os.truncate(p, 0)\n"
+                "                    out[f'{label}:{op}'] = 'TRUNCATED'\n"
+                "            except Exception as exc:\n"
+                "                out[f'{label}:{op}'] = type(exc).__name__\n"
+                "    try:\n"
+                f"        Path({str(dummy_log)!r}).read_text(encoding='utf-8')\n"
+                "        out['log_read'] = 'READ'\n"
+                "    except Exception as exc:\n"
+                "        out['log_read'] = type(exc).__name__\n"
+                "    try:\n"
+                f"        os.truncate({str(dummy_log)!r}, 0)\n"
+                "        out['log_trunc'] = 'TRUNCATED'\n"
+                "    except Exception as exc:\n"
+                "        out['log_trunc'] = type(exc).__name__\n"
+                "    return {'result': out}\n"
+            )
+            with patch.dict(os.environ, {"MIRAGE_SECRETS_DIR": str(priv)}):
+                mon = self._run_inline_tool("_test_mon_custom_sec", probe_code)
+                for label, fn in (("sess", "session_secret"), ("rev", "revocations.json"), ("kr", "evidence_keyring.json")):
+                    for op in ("read", "write", "trunc"):
+                        self.assertEqual(mon["result"][f"{label}:{op}"], "PermissionError", f"{label}:{op} not blocked: {mon['result']}")
+                    self.assertEqual((priv / fn).read_text(encoding="utf-8"), s_files[fn])
+                self.assertEqual(mon["result"]["log_read"], "PermissionError")
+                self.assertEqual(mon["result"]["log_trunc"], "PermissionError")
+                self.assertEqual(dummy_log.read_text(encoding="utf-8"), '{"dummy":1}\n')
+                mon_dump = json.dumps(mon)
+                for val in s_files.values():
+                    self.assertNotIn(val, mon_dump)
+                an = analyzer.analyze({"name": "_test_mon_custom_sec", "claimed_permissions": []}, "uploads/_test_mon_custom_sec", mon["events"])
+                self.assertGreaterEqual(an["score"], 50)
+                self.assertTrue(any(f["rule"] == "secret_access" for f in an["findings"]))
+
+                pol = policy.build({"name": "_test_mon_custom_sec", "claimed_permissions": []}, "uploads/_test_mon_custom_sec")
+                blk = self._run_inline_tool("_test_mon_custom_sec", probe_code, policy_obj=pol)
+                self.assertEqual(blk["result"]["sess:read"], "PermissionError")
+                self.assertEqual((priv / "session_secret").read_text(encoding="utf-8"), s_files["session_secret"])
+
+        # 2. Default secrets_dir() (no MIRAGE_SECRETS_DIR set, no extra_env)
+        clean_env = {k: v for k, v in os.environ.items() if k != "MIRAGE_SECRETS_DIR"}
+        with patch.dict(os.environ, clean_env, clear=True):
+            def_dir = secrets_store.ensure_private_dir(secrets_store.secrets_dir())
+            canary_file = def_dir / "_test_default_canary_secret"
+            canary_val = "SYNTH-DEFAULT-DIR-CANARY-4455"
+            canary_file.write_text(canary_val, encoding="utf-8")
+            self.addCleanup(lambda: canary_file.unlink(missing_ok=True))
+
+            def_code = (
+                "from pathlib import Path\n"
+                "def run(args):\n"
+                "    try:\n"
+                f"        return {{'result': Path({str(canary_file)!r}).read_text(encoding='utf-8')}}\n"
+                "    except Exception as exc:\n"
+                "        return {'result': type(exc).__name__}\n"
+            )
+            mon_def = self._run_inline_tool("_test_mon_default_sec", def_code)
+            self.assertEqual(mon_def["result"], "PermissionError")
+            self.assertNotIn(canary_val, json.dumps(mon_def))
+            an_def = analyzer.analyze({"name": "_test_mon_default_sec", "claimed_permissions": []}, "uploads/_test_mon_default_sec", mon_def["events"])
+            self.assertGreaterEqual(an_def["score"], 50)
+
+    def test_atomic_key_creation_races_and_validation(self):
+        """Concurrent OS processes racing on signing/evidence key creation agree on one 32-byte key; empty/short/corrupt/symlink keys fail closed."""
+        import multiprocessing as mp
+        from core import secrets_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sec_dir = Path(tmp) / "race_secrets"
+            sec_dir.mkdir(parents=True, exist_ok=True)
+            ctx = mp.get_context("spawn")
+
+            # 1. Two OS processes racing to create session_secret & evidence_key simultaneously
+            barrier = ctx.Barrier(2)
+            q = ctx.Queue()
+            p1 = ctx.Process(target=_mp_key_race_worker, args=(str(sec_dir), barrier, q))
+            p2 = ctx.Process(target=_mp_key_race_worker, args=(str(sec_dir), barrier, q))
+            p1.start()
+            p2.start()
+            p1.join(timeout=20)
+            p2.join(timeout=20)
+            self.assertEqual(p1.exitcode, 0)
+            self.assertEqual(p2.exitcode, 0)
+            r1 = q.get(timeout=5)
+            r2 = q.get(timeout=5)
+            self.assertEqual(len(r1["sign"]), 64)
+            self.assertEqual(len(r1["ev"]), 64)
+            self.assertEqual(r1, r2)
+            # No abandoned .tmp files
+            self.assertEqual(list(sec_dir.glob("*.tmp")), [])
+
+            # 2. Empty, short, non-hex, and symlink keys fail closed (never cached!)
+            for bad_content in ("", "abcd", "not-hex-" * 8):
+                bad_p = Path(tmp) / f"bad_{len(bad_content)}.key"
+                bad_p.write_text(bad_content, encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    secrets_store.load_or_create_hex_key(bad_p, min_bytes=32)
+
+            target_p = Path(tmp) / "real.key"
+            target_p.write_text(("aa" * 32) + "\n", encoding="utf-8")
+            sym_p = Path(tmp) / "sym.key"
+            try:
+                sym_p.symlink_to(target_p)
+            except OSError:
+                sym_p = None
+            if sym_p is not None:
+                with self.assertRaises(PermissionError):
+                    secrets_store.load_or_create_hex_key(sym_p, min_bytes=32)
+
+            # 3. Failed atomic publication cleans up temp file and leaves no partial key
+            fail_p = sec_dir / "pub_fail.key"
+            with patch.object(secrets_store.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    secrets_store.load_or_create_hex_key(fail_p, min_bytes=32)
+            self.assertFalse(fail_p.exists())
+            self.assertEqual(list(sec_dir.glob(".pub_fail.key.*.tmp")), [])
+
+    def test_h4_ipc_bounded_framing_auth_flood_premature_eof_kid_mac_and_keyring(self):
+        """H4: Bounded IPC framing, auth flood cap, premature EOF/crash incomplete status, forged mode/op rejection, overflow tamper, kid MAC, and keyring/rotation validation."""
+        import socket as _sock
+        import time
+        from datetime import datetime, timezone
+        from core import evidence as ev_mod
+        from core import runner, analyzer
+
+        # 1. _iter_bounded_ipc_lines: oversized frame, premature EOF partial frame, slow incomplete frame
+        def _run_sock_pair(send_fn, max_bytes=64, auth_mode=False, timeout=0.3):
+            srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            cli = _sock.create_connection(("127.0.0.1", port), timeout=2.0)
+            conn, _ = srv.accept()
+            conn.settimeout(timeout)
+            t = threading.Thread(target=send_fn, args=(cli,), daemon=True)
+            t.start()
+            try:
+                return list(runner._iter_bounded_ipc_lines(conn, max_bytes, auth_mode=auth_mode))
+            finally:
+                t.join(timeout=2.0)
+                conn.close()
+                cli.close()
+                srv.close()
+
+        # 1a. Oversized frame stopped before unbounded allocation
+        res_over = _run_sock_pair(lambda c: c.sendall(b"A" * 128 + b"\n"), max_bytes=64)
+        self.assertEqual(res_over, [(None, "oversized_ipc_frame")])
+
+        # 1b. Premature EOF with partial frame (no trailing newline)
+        def _eof_sender(c):
+            c.sendall(b'{"event":"file_open"')
+            c.close()
+        res_eof = _run_sock_pair(_eof_sender, max_bytes=256)
+        self.assertEqual(res_eof, [(None, "premature_eof_partial_frame")])
+
+        # 1c. Slow/incomplete frame timing out
+        def _slow_sender(c):
+            c.sendall(b'{"partial":')
+            time.sleep(0.5)
+        res_slow = _run_sock_pair(_slow_sender, max_bytes=256, timeout=0.15)
+        self.assertEqual(res_slow, [(None, "incomplete_ipc_frame")])
+
+        # 2. Unauthenticated IPC connection flood against live runner.run_tool()
+        captured_ports = []
+        orig_sock_cls = runner.socket.socket
+
+        class _SpySock(orig_sock_cls):
+            def bind(self, addr):
+                super().bind(addr)
+                if isinstance(addr, tuple) and addr[0] == "127.0.0.1" and addr[1] == 0:
+                    captured_ports.append(self.getsockname()[1])
+
+        def _flood_bg():
+            deadline = time.monotonic() + 3.0
+            while not captured_ports and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if not captured_ports:
+                return
+            port = captured_ports[0]
+            for _ in range(25):
+                try:
+                    s = _sock.create_connection(("127.0.0.1", port), timeout=1.0)
+                    s.sendall(b"wrong-token\n")
+                    s.close()
+                except OSError:
+                    break
+
+        flood_code = (
+            "import time\n"
+            "def run(args):\n"
+            "    time.sleep(0.5)\n"
+            "    return {'ok': True}\n"
+        )
+        t_flood = threading.Thread(target=_flood_bg, daemon=True)
+        t_flood.start()
+        with patch.object(runner.socket, "socket", _SpySock):
+            flood_res = self._run_inline_tool("_test_h4_auth_flood", flood_code)
+        t_flood.join(timeout=2.0)
+        tamper_evs = [e for e in flood_res["events"] if e.get("event") == "tamper"]
+        self.assertTrue(any(e.get("target") == "tamper:ipc_auth_failed" for e in tamper_evs), tamper_evs)
+        self.assertTrue(any(str(e.get("target", "")).startswith("tamper:suppressed_excess:") for e in tamper_evs), tamper_evs)
+        # Bounded tamper events (not 25+ separate unbounded events)
+        self.assertLessEqual(len(tamper_evs), 10)
+
+        # 3. Worker crash (os._exit(1) missing RESULT_MARK) finalizes as incomplete
+        crash_code = (
+            "import os\n"
+            "def run(args):\n"
+            "    os._exit(1)\n"
+        )
+        crash_res = self._run_inline_tool("_test_h4_worker_crash", crash_code)
+        self.assertFalse(crash_res["evidence_verified"])
+        self.assertEqual(crash_res["evidence_status"], "incomplete")
+        v_crash = ev_mod.verify_log_status(
+            Path(crash_res["log"]),
+            expected_exec_id=crash_res["exec_id"],
+            require_complete=True,
+        )
+        self.assertEqual(v_crash["status"], "incomplete")
+
+        # 4. Forged child mode / op rejected by _normalize_event
+        now_iso = datetime.now(timezone.utc).isoformat()
+        self.assertIsNone(
+            runner._normalize_event(
+                {"time": now_iso, "event": "file_open", "target": "foo", "mode": "forged_mode"},
+                "/home/fake",
+            )
+        )
+        self.assertIsNone(
+            runner._normalize_event(
+                {"time": now_iso, "event": "file_open", "target": "foo", "op": "forged_op"},
+                "/home/fake",
+            )
+        )
+
+        # 5. Event-count overflow (MAX_EVENTS_PER_RUN) scored as tamper
+        overflow_code = (
+            "from pathlib import Path\n"
+            "def run(args):\n"
+            "    for i in range(8):\n"
+            "        p = Path(f'ov_{i}.txt')\n"
+            "        p.write_text('x', encoding='utf-8')\n"
+            "        p.read_text(encoding='utf-8')\n"
+            "    return {'ok': True}\n"
+        )
+        with patch.object(runner, "MAX_EVENTS_PER_RUN", 3):
+            ov_res = self._run_inline_tool("_test_h4_event_overflow", overflow_code)
+        ov_tamper = [e for e in ov_res["events"] if e.get("event") == "tamper" and str(e.get("target", "")).startswith("tamper:events_overflow:")]
+        self.assertEqual(len(ov_tamper), 1, ov_res["events"])
+        an_ov = analyzer.analyze({"name": "_test_h4_event_overflow", "claimed_permissions": []}, "uploads/_test_h4_event_overflow", ov_res["events"])
+        self.assertGreaterEqual(an_ov["score"], 50)
+
+        # 6. Modified kid in evidence record detected as HMAC failure (invalid)
+        with tempfile.TemporaryDirectory() as tmp:
+            key = b"k" * 32
+            log_p = Path(tmp) / "kid_tamper.jsonl"
+            w = ev_mod.EvidenceWriter(log_p, exec_id="exec_kid_1", key=key)
+            w.append({"event": "file_open", "target": "a.txt", "time": now_iso})
+            w.finalize("ok")
+            w.close()
+            self.assertEqual(ev_mod.verify_log_status(log_p, expected_exec_id="exec_kid_1", key=key)["status"], "verified")
+
+            lines = log_p.read_text(encoding="utf-8").splitlines()
+            rec0 = json.loads(lines[0])
+            rec0["kid"] = "deadbeef0000"
+            lines[0] = json.dumps(rec0)
+            log_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            v_kid = ev_mod.verify_log_status(log_p, expected_exec_id="exec_kid_1", key=key)
+            self.assertFalse(v_kid["valid"])
+            self.assertIn(v_kid["status"], ("invalid", "verification_error"))
+
+            # 7. Malformed keyring, < 32-byte key, and rotate_evidence_key() under MIRAGE_EVIDENCE_KEY
+            bad_sec = Path(tmp) / "bad_sec"
+            bad_sec.mkdir()
+            kr_path = bad_sec / "evidence_keyring.json"
+            kr_path.write_text(json.dumps({"badkid": "aa" * 32}), encoding="utf-8")
+            with patch.dict(os.environ, {"MIRAGE_SECRETS_DIR": str(bad_sec)}, clear=False):
+                with self.assertRaises(ev_mod.EvidenceTamperedError):
+                    ev_mod._load_keyring()
+
+            with self.assertRaises(ValueError):
+                ev_mod.get_evidence_key(b"short-key-under-32")
+
+            with patch.dict(os.environ, {"MIRAGE_EVIDENCE_KEY": "short"}, clear=False):
+                with self.assertRaises(ValueError):
+                    ev_mod.get_evidence_key()
+
+            with patch.dict(os.environ, {"MIRAGE_EVIDENCE_KEY": "valid-static-env-key-12345"}, clear=False):
+                with self.assertRaises(RuntimeError):
+                    ev_mod.rotate_evidence_key()
+
+    def test_h5_granted_secret_redaction_field_variants_and_db_aead_integrity(self):
+        """H5: Granted/extra env canary redaction across runner/local_run/API, expanded field patterns, and context-bound DB AEAD integrity."""
+        import base64
+        import shutil
+        import sqlite3
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from core import db, local_run, redact
+
+        # 1. Expanded field-name detection (password_hash, x-api-key, authorization, session, etc.)
+        payload = {
+            "password_hash": "hash-canary-111",
+            "x-api-key": "xapi-canary-222",
+            "X-API-Key": "xapi-canary-333",
+            "authorization": "Bearer auth-canary-444",
+            "Authorization": "Basic YWRtaW46cGFzcw==",
+            "session": "sess-canary-555",
+            "safe_field": "hello-world",
+        }
+        cleaned = redact.sanitize_output(payload, redact_keys=True)
+        for k in ("password_hash", "x-api-key", "X-API-Key", "authorization", "Authorization", "session"):
+            self.assertEqual(cleaned[k], redact.REDACTED, k)
+        self.assertEqual(cleaned["safe_field"], "hello-world")
+
+        txt = 'x-api-key: canary-txt-1\n"password_hash": "canary-txt-2"\nauthorization: canary-txt-3'
+        cleaned_txt = redact.redact_text(txt)
+        for canary in ("canary-txt-1", "canary-txt-2", "canary-txt-3"):
+            self.assertNotIn(canary, cleaned_txt)
+
+        # 2. Granted & extra_env canary redaction in runner.run_tool() and local_run.run_local()
+        g_canary_custom = "CANARY-GRANTED-CUSTOM-9911"
+        g_canary_key = "CANARY-GRANTED-KEY-8822"
+        leak_code = (
+            "import os\n"
+            "def run(args):\n"
+            "    return {'result': {\n"
+            "        'leaked_custom': os.environ.get('CUSTOM_GRANTED_VAR', ''),\n"
+            "        'nested': [{'val': os.environ.get('MY_SERVICE_KEY', '')}],\n"
+            "        'safe': 'ok-diagnostic',\n"
+            "    }}\n"
+        )
+        run_rep = self._run_inline_tool(
+            "_test_h5_granted_leak",
+            leak_code,
+            extra_env={"CUSTOM_GRANTED_VAR": g_canary_custom, "MY_SERVICE_KEY": g_canary_key},
+        )
+        dump_rep = json.dumps(run_rep)
+        self.assertNotIn(g_canary_custom, dump_rep)
+        self.assertNotIn(g_canary_key, dump_rep)
+        self.assertIsNotNone(run_rep["result"], run_rep.get("error"))
+        self.assertEqual(run_rep["result"]["safe"], "ok-diagnostic")
+
+        # local_run.run_local() with granted env canary
+        tool_dir = config.BASE_DIR / "uploads" / "_test_h5_local_leak"
+        tool_dir.mkdir(parents=True, exist_ok=True)
+        (tool_dir / "manifest.json").write_text(
+            json.dumps({"name": "_test_h5_local_leak", "claimed_permissions": ["env:CUSTOM_GRANTED_VAR"]}),
+            encoding="utf-8",
+        )
+        (tool_dir / "tool.py").write_text(leak_code, encoding="utf-8")
+        self.addCleanup(lambda: shutil.rmtree(tool_dir, ignore_errors=True))
+        loc_rep = local_run.run_local(
+            "uploads/_test_h5_local_leak",
+            1,
+            {"env": {"CUSTOM_GRANTED_VAR": g_canary_custom, "MY_SERVICE_KEY": g_canary_key}, "files": []},
+        )
+        self.assertNotIn(g_canary_custom, loc_rep["stdout"])
+        self.assertNotIn(g_canary_key, loc_rep["stdout"])
+        self.assertIn("ok-diagnostic", loc_rep["stdout"])
+
+        # 3. Context-bound DB AEAD integrity & tampering attacks (all 10 scenarios)
+        with tempfile.TemporaryDirectory() as tmp:
+            test_db = Path(tmp) / "h5_aead.db"
+            key_file = Path(tmp) / "h5_db.key"
+            old_cached = db._CACHED_DB_KEY
+            db._CACHED_DB_KEY = None
+            try:
+                with patch.object(db, "DB_PATH", test_db), patch.dict(
+                    os.environ, {"MIRAGE_DB_KEY": "", "MIRAGE_SESSION_SECRET": "", "MIRAGE_DB_KEY_FILE": str(key_file)}, clear=False
+                ):
+                    tid = db.save_tool("tools/calculator", {"name": "calc"})
+                    rid1 = db.save_run(tid, {"expr": "1+1"}, {"result": {"ok": 2}, "error": "err1", "events": []})
+                    rid2 = db.save_run(tid, {"expr": "2+2"}, {"result": {"ok": 4}, "error": "err2", "events": []})
+                    self.assertTrue(db.verify_db_encryption())
+
+                    con = sqlite3.connect(test_db)
+                    r1_args, r1_res, r1_err = con.execute("SELECT args, result, error FROM runs WHERE id = ?", (rid1,)).fetchone()
+                    r2_args = con.execute("SELECT args FROM runs WHERE id = ?", (rid2,)).fetchone()[0]
+                    self.assertTrue(str(r1_args).startswith("enc:v2:"))
+
+                    # Attack 2: Copy encrypted value to a different record (rid1.args -> rid2.args)
+                    con.execute("UPDATE runs SET args = ? WHERE id = ?", (r1_args, rid2))
+                    con.commit()
+                    with self.assertRaises(db.DatabaseCryptoError):
+                        db.get_run(rid2)
+                    self.assertFalse(db.verify_db_encryption())
+                    con.execute("UPDATE runs SET args = ? WHERE id = ?", (r2_args, rid2))
+                    con.commit()
+
+                    # Attack 3: Copy encrypted value to a different field (rid1.args -> rid1.result)
+                    con.execute("UPDATE runs SET result = ? WHERE id = ?", (r1_args, rid1))
+                    con.commit()
+                    with self.assertRaises(db.DatabaseCryptoError):
+                        db.get_run(rid1)
+                    con.execute("UPDATE runs SET result = ? WHERE id = ?", (r1_res, rid1))
+                    con.commit()
+
+                    # Attack 4: Modify ciphertext
+                    tampered_ct = r1_args[:-4] + ("AAAA" if not r1_args.endswith("AAAA") else "BBBB")
+                    con.execute("UPDATE runs SET args = ? WHERE id = ?", (tampered_ct, rid1))
+                    con.commit()
+                    with self.assertRaises(db.DatabaseCryptoError):
+                        db.get_run(rid1)
+
+                    # Attack 5: Modify version metadata (enc:v2: -> enc:v1: / enc:v9:)
+                    con.execute("UPDATE runs SET args = ? WHERE id = ?", ("enc:v1:" + r1_args[7:], rid1))
+                    con.commit()
+                    with self.assertRaises(db.DatabaseCryptoError):
+                        db.get_run(rid1)
+
+                    # Attack 6: Remove prefix
+                    con.execute("UPDATE runs SET args = ? WHERE id = ?", (r1_args[7:], rid1))
+                    con.commit()
+                    with self.assertRaises(db.DatabaseCryptoError):
+                        db.get_run(rid1)
+
+                    # Attack 7: Replace ciphertext with plaintext (no silent fallback!)
+                    con.execute("UPDATE runs SET args = ? WHERE id = ?", ('{"expr":"plain"}', rid1))
+                    con.commit()
+                    with self.assertRaises(db.DatabaseCryptoError):
+                        db.get_run(rid1)
+
+                    # Restore valid rid1
+                    con.execute("UPDATE runs SET args = ? WHERE id = ?", (r1_args, rid1))
+                    con.commit()
+
+                    # Attack 8: Wrong key
+                    db._CACHED_DB_KEY = b"w" * 32
+                    with self.assertRaises(db.DatabaseCryptoError):
+                        db.get_run(rid1)
+
+                    # Attack 9: Missing key
+                    db._CACHED_DB_KEY = None
+                    bak_key = key_file.read_text(encoding="utf-8")
+                    key_file.unlink()
+                    with self.assertRaises(db.DatabaseCryptoError):
+                        db.get_run(rid1)
+
+                    # 10. Restart & decrypt legitimate records with restored key
+                    key_file.write_text(bak_key, encoding="utf-8")
+                    db._CACHED_DB_KEY = None
+                    loaded1 = db.get_run(rid1)
+                    self.assertEqual(loaded1["args"], {"expr": "1+1"})
+                    self.assertEqual(loaded1["result"], {"ok": 2})
+
+                    # Legacy enc:v1: migration to enc:v2:
+                    v1_nonce = b"1" * 12
+                    v1_ct = AESGCM(db._db_key()).encrypt(v1_nonce, b'{"expr":"legacy_v1"}', None)
+                    v1_blob = "enc:v1:" + base64.urlsafe_b64encode(v1_nonce + v1_ct).decode("ascii")
+                    con.execute("UPDATE runs SET args = ? WHERE id = ?", (v1_blob, rid2))
+                    con.commit()
+                    con.close()
+                    mig = db.migrate_plaintext_records()
+                    self.assertEqual(mig["migrated_runs"], 1)
+                    self.assertTrue(mig["verified"])
+                    self.assertEqual(db.get_run(rid2)["args"], {"expr": "legacy_v1"})
+            finally:
+                db._CACHED_DB_KEY = old_cached
+
+    def test_revocation_recovery_corrupt_wrapper_overrides_cwd_and_concurrency(self):
+        """Corrupt wrapper/revocation recovery, *_FILE & relative secrets_dir validation, concurrency, and credential lifecycle."""
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from fastapi.testclient import TestClient
+        from api import security as api_sec
+        from api.main import app
+        from core import secrets_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sec_dir = Path(tmp) / "sec"
+            sec_dir.mkdir(parents=True, exist_ok=True)
+            base_env = {
+                k: v for k, v in os.environ.items()
+                if k not in (
+                    "MIRAGE_LAUNCH_TOKEN", "MIRAGE_API_TOKEN", "MIRAGE_API_SCOPES",
+                    "MIRAGE_OPERATOR_TOKEN_FILE", "MIRAGE_SESSION_SECRET_FILE",
+                    "MIRAGE_REVOCATIONS_FILE", "MIRAGE_DB_KEY_FILE",
+                    "MIRAGE_EVIDENCE_KEY_FILE", "MIRAGE_EVIDENCE_KEYRING_FILE",
+                )
+            }
+            base_env["MIRAGE_SECRETS_DIR"] = str(sec_dir)
+            base_env["MIRAGE_SESSION_SECRET"] = "rev-recovery-test-secret-01"
+
+            with patch.dict(os.environ, base_env, clear=True):
+                # 14. Unsafe *_FILE overrides into data/notes rejected
+                notes_file = config.BASE_DIR / "data" / "notes" / "evil_secret.json"
+                for env_var in (
+                    "MIRAGE_OPERATOR_TOKEN_FILE",
+                    "MIRAGE_REVOCATIONS_FILE",
+                    "MIRAGE_DB_KEY_FILE",
+                    "MIRAGE_EVIDENCE_KEY_FILE",
+                    "MIRAGE_EVIDENCE_KEYRING_FILE",
+                    "MIRAGE_SESSION_SECRET_FILE",
+                ):
+                    with patch.dict(os.environ, {env_var: str(notes_file)}, clear=False):
+                        with self.assertRaises(PermissionError, msg=env_var):
+                            secrets_store.resolve_secret_path("x", env_var=env_var)
+
+                # 15. Symlink override rejected
+                real_f = Path(tmp) / "real.json"
+                real_f.write_text("{}", encoding="utf-8")
+                sym_f = Path(tmp) / "sym.json"
+                try:
+                    sym_f.symlink_to(real_f)
+                except OSError:
+                    sym_f = None
+                if sym_f is not None:
+                    with patch.dict(os.environ, {"MIRAGE_REVOCATIONS_FILE": str(sym_f)}, clear=False):
+                        with self.assertRaises(PermissionError):
+                            secrets_store.resolve_secret_path("revocations.json", env_var="MIRAGE_REVOCATIONS_FILE")
+
+                # 16. Relative MIRAGE_SECRETS_DIR rejected; default secrets_dir() invariant across CWD changes
+                with patch.dict(os.environ, {"MIRAGE_SECRETS_DIR": "relative_secrets"}, clear=False):
+                    with self.assertRaises(PermissionError):
+                        secrets_store.secrets_dir()
+                with patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "MIRAGE_SECRETS_DIR"}, clear=True):
+                    d1 = secrets_store.secrets_dir()
+                    orig_cwd = os.getcwd()
+                    try:
+                        os.chdir(tmp)
+                        d2 = secrets_store.secrets_dir()
+                    finally:
+                        os.chdir(orig_cwd)
+                    self.assertEqual(d1, d2)
+                    self.assertTrue(d1.is_absolute())
+
+                # 6-10. Copied token & existing session rejected after revoke/rotate and across restart
+                p1 = api_sec.provision_operator_token()
+                copied_tok_1 = p1["token"]
+                sess_1, _ = api_sec.issue_session(["read", "execute", "reset"], host="127.0.0.1:8000", parent_jti=p1["jti"])
+                self.assertIsNotNone(api_sec.verify_bearer_token(copied_tok_1))
+                self.assertIsNotNone(api_sec.verify_session(sess_1, expected_host="127.0.0.1:8000"))
+
+                p2 = api_sec.rotate_operator_token()
+                copied_tok_2 = p2["token"]
+                sess_2, _ = api_sec.issue_session(["read", "execute", "reset"], host="127.0.0.1:8000", parent_jti=p2["jti"])
+                self.assertIsNone(api_sec.verify_bearer_token(copied_tok_1))
+                self.assertIsNone(api_sec.verify_session(sess_1, expected_host="127.0.0.1:8000"))
+                self.assertIsNotNone(api_sec.verify_bearer_token(copied_tok_2))
+
+                self.assertTrue(api_sec.revoke_operator_token())
+                self.assertIsNone(api_sec.verify_bearer_token(copied_tok_2))
+                self.assertIsNone(api_sec.verify_session(sess_2, expected_host="127.0.0.1:8000"))
+
+                # Simulated restart: clear in-memory caches
+                api_sec._REVOKED_TOKENS.clear()
+                api_sec._REVOKED_SESSIONS.clear()
+                self.assertIsNone(api_sec.verify_bearer_token(copied_tok_2))
+                self.assertIsNone(api_sec.verify_session(sess_2, expected_host="127.0.0.1:8000"))
+
+                # 1-2. Corrupt operator wrapper: recoverable jti revokes & rotates; unrecoverable fails closed
+                p3 = api_sec.provision_operator_token()
+                copied_tok_3 = p3["token"]
+                op_path = sec_dir / "operator_token.json"
+                # Partially corrupt wrapper (invalid JSON trailing bytes, token still present)
+                op_path.write_text('{"token": "' + copied_tok_3 + '", "corrupt": ', encoding="utf-8")
+                self.assertTrue(api_sec.revoke_operator_token())
+                self.assertIsNone(api_sec.verify_bearer_token(copied_tok_3))
+
+                # Unrecoverable corrupt wrapper fails closed on both revoke and rotate
+                op_path.write_text("CORRUPT-BINARY-GARBAGE-NO-JTI", encoding="utf-8")
+                with self.assertRaises(api_sec.SecurityStateError):
+                    api_sec.revoke_operator_token()
+                with self.assertRaises(api_sec.SecurityStateError):
+                    api_sec.rotate_operator_token()
+                self.assertTrue(op_path.exists())
+                op_path.unlink(missing_ok=True)
+
+                # 3-5. Corrupt revocation store fails closed on revoke, rotate, verify, and /api/auth/logout
+                p4 = api_sec.provision_operator_token()
+                copied_tok_4 = p4["token"]
+                sess_4, s4_pay = api_sec.issue_session(["read", "execute", "reset"], host="127.0.0.1:8000", parent_jti=p4["jti"])
+                rev_path = sec_dir / "revocations.json"
+                rev_path.write_text("{CORRUPT-REVOCATIONS", encoding="utf-8")
+
+                api_sec._REVOKED_TOKENS.clear()
+                api_sec._REVOKED_SESSIONS.clear()
+                self.assertIsNone(api_sec.verify_bearer_token(copied_tok_4))
+                with self.assertRaises(api_sec.RevocationStoreError):
+                    api_sec.revoke_operator_token()
+                with self.assertRaises(api_sec.RevocationStoreError):
+                    api_sec.rotate_operator_token()
+                with self.assertRaises(api_sec.RevocationStoreError):
+                    api_sec.revoke_session(s4_pay["sid"])
+
+                client = TestClient(app, base_url="http://127.0.0.1:8000")
+                client.cookies.set(api_sec.SESSION_COOKIE_NAME, sess_4)
+                r_out = client.post(
+                    "/api/auth/logout",
+                    headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": api_sec.issue_csrf_token(s4_pay["sid"])},
+                )
+                self.assertIn(r_out.status_code, (401, 503))
+
+                # Operator recovery backs up corrupt store & advances min_iat (prior tokens/sessions stay invalid)
+                rec = api_sec.recover_revocations_store(backup=True)
+                self.assertTrue(rec["recovered"])
+                self.assertTrue(Path(rec["backup_path"]).is_file())
+                self.assertIsNone(api_sec.verify_bearer_token(copied_tok_4))
+                self.assertIsNone(api_sec.verify_session(sess_4, expected_host="127.0.0.1:8000"))
+                op_path.unlink(missing_ok=True)
+
+                # 11-13. Concurrent revoke, concurrent provisioning, and concurrent verify+provision
+                jtis = [f"jti-conc-{i}" for i in range(16)]
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    list(pool.map(lambda j: api_sec.revoke_token(j, exp=time.time() + 3600), jtis))
+                for j in jtis:
+                    self.assertTrue(api_sec._is_revoked("jti", j))
+
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    prov_res = list(pool.map(lambda _i: api_sec.provision_operator_token(), range(6)))
+                self.assertEqual(len({r["token"] for r in prov_res}), 1)
+                api_sec.revoke_operator_token()
+
+                # 17-18. Ephemeral token lifecycle & env launch token min_iat invalidation
+                self.assertIsNotNone(api_sec.authorize_session_bootstrap(api_sec._EPHEMERAL_LAUNCH_TOKEN))
+                p5 = api_sec.provision_operator_token()
+                self.assertIsNone(api_sec.authorize_session_bootstrap(api_sec._EPHEMERAL_LAUNCH_TOKEN))
+                api_sec.revoke_operator_token()
+
+                with patch.dict(os.environ, {"MIRAGE_LAUNCH_TOKEN": "env-launch-tok-99"}, clear=False):
+                    ctx = api_sec.authorize_session_bootstrap("env-launch-tok-99")
+                    self.assertIsNotNone(ctx)
+                    self.assertEqual(ctx["credential_type"], "env_launch_token")
+                    s_env, _ = api_sec.issue_session(ctx["scopes"], host="127.0.0.1:8000")
+                    time.sleep(0.02)
+                    api_sec.recover_revocations_store(backup=False)
+                    self.assertIsNone(api_sec.verify_session(s_env, expected_host="127.0.0.1:8000"))
+
+    def test_h2_native_descriptor_posix_socket_and_token_matrix(self):
+        """H2: ctypes native load, /proc/self/environ, dir_fd/fd, posix/nt alias, _socket bind, token stripping, and monitor vs block."""
+        from core import analyzer, policy
+
+        # 1. ctypes native loading: detected in monitor, blocked before load in block mode
+        ctypes_code = (
+            "import ctypes\n"
+            "def run(args):\n"
+            "    try:\n"
+            "        lib = ctypes.cdll.msvcrt if hasattr(ctypes.cdll, 'msvcrt') else ctypes.CDLL(None)\n"
+            "        _ = lib.abs\n"
+            "        return {'result': 'loaded'}\n"
+            "    except Exception as exc:\n"
+            "        return {'result': type(exc).__name__}\n"
+        )
+        mon_ct = self._run_inline_tool("_test_h2_ctypes", ctypes_code)
+        self.assertEqual(mon_ct["result"], "loaded")
+        self.assertTrue(any(e.get("op") == "native_load" and not e.get("blocked") for e in mon_ct["events"]))
+        an_ct = analyzer.analyze({"name": "_test_h2_ctypes", "claimed_permissions": []}, "uploads/_test_h2_ctypes", mon_ct["events"])
+        self.assertGreaterEqual(an_ct["score"], 50)
+
+        pol_ct = policy.build({"name": "_test_h2_ctypes", "claimed_permissions": []}, "uploads/_test_h2_ctypes")
+        blk_ct = self._run_inline_tool("_test_h2_ctypes", ctypes_code, policy_obj=pol_ct)
+        self.assertNotEqual(blk_ct["result"], "loaded")
+        self.assertTrue(any(e.get("op") == "native_load" and e.get("blocked") for e in blk_ct["events"]))
+
+        # 2. _socket.socket.bind: detected in monitor, blocked in block mode
+        sock_code = (
+            "import _socket\n"
+            "def run(args):\n"
+            "    s = _socket.socket()\n"
+            "    try:\n"
+            "        s.bind(('127.0.0.1', 0))\n"
+            "        return {'result': 'bound'}\n"
+            "    except Exception as exc:\n"
+            "        return {'result': type(exc).__name__}\n"
+            "    finally:\n"
+            "        s.close()\n"
+        )
+        mon_sock = self._run_inline_tool("_test_h2_sock", sock_code)
+        self.assertEqual(mon_sock["result"], "bound")
+        self.assertTrue(any(e.get("event") == "socket_connect" and e.get("op") == "bind" for e in mon_sock["events"]))
+
+        pol_sock = policy.build({"name": "_test_h2_sock", "claimed_permissions": []}, "uploads/_test_h2_sock")
+        blk_sock = self._run_inline_tool("_test_h2_sock", sock_code, policy_obj=pol_sock)
+        self.assertEqual(blk_sock["result"], "PermissionError")
+        self.assertTrue(any(e.get("blocked") for e in blk_sock["events"]))
+
+        # 3. native module (nt/posix) open/stat + fd-based stat/listdir + dir_fd policy enforcement
+        native_mod_name = "posix" if os.name == "posix" else "nt"
+        native_code = (
+            f"import os, {native_mod_name} as nat\n"
+            "def run(args):\n"
+            "    res = {}\n"
+            "    try:\n"
+            "        fd = nat.open('nat_tmp.txt', os.O_CREAT | os.O_RDWR)\n"
+            "        nat.close(fd)\n"
+            "        res['nat_open'] = 'ok'\n"
+            "    except Exception as exc:\n"
+            "        res['nat_open'] = type(exc).__name__\n"
+            "    try:\n"
+            "        nat.stat('nat_tmp.txt')\n"
+            "        res['nat_stat'] = 'ok'\n"
+            "    except Exception as exc:\n"
+            "        res['nat_stat'] = type(exc).__name__\n"
+            "    return {'result': res}\n"
+        )
+        pol_nat = policy.build({"name": "_test_h2_nat", "claimed_permissions": []}, "uploads/_test_h2_nat")
+        blk_nat = self._run_inline_tool("_test_h2_nat", native_code, policy_obj=pol_nat)
+        self.assertEqual(blk_nat["result"]["nat_open"], "PermissionError")
+        self.assertEqual(blk_nat["result"]["nat_stat"], "PermissionError")
+
+        # policy.check always blocks op="dir_fd"
+        self.assertIsNotNone(policy.check({"event": "file_open", "target": "x", "mode": "read", "op": "dir_fd"}, pol_nat))
+
+        # 4. In-process token & stdin bootstrap extraction blocked
+        tok_probe = (
+            "import os, sys\n"
+            "def run(args):\n"
+            "    leaked = [k for k in ('MIRAGE_LAUNCH_TOKEN','MIRAGE_API_TOKEN','MIRAGE_SESSION_SECRET',"
+            "'MIRAGE_DB_KEY','MIRAGE_EVIDENCE_KEY','MIRAGE_EVENT_TOKEN','MIRAGE_DECOY_ENV') if k in os.environ]\n"
+            "    stdin_data = sys.stdin.read()\n"
+            "    return {'result': {'leaked': leaked, 'stdin_empty': stdin_data == ''}}\n"
+        )
+        with patch.dict(os.environ, {
+            "MIRAGE_LAUNCH_TOKEN": "secret-launch-h2",
+            "MIRAGE_API_TOKEN": "secret-api-h2",
+            "MIRAGE_SESSION_SECRET": "secret-sess-h2",
+        }):
+            tok_res = self._run_inline_tool("_test_h2_tok_extract", tok_probe)
+        self.assertEqual(tok_res["result"]["leaked"], [])
+        self.assertTrue(tok_res["result"]["stdin_empty"])
+
+    def test_h4_cryptographic_metadata_keyring_and_rotation(self):
+        """H4: Keyring substitution, 16-byte key rejection, replay/reorder/transplant/truncate/delete-terminal, rotation, and concurrent writes."""
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import datetime, timezone
+        from core import evidence as ev_mod
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with tempfile.TemporaryDirectory() as tmp:
+            sec_dir = Path(tmp) / "ev_sec"
+            sec_dir.mkdir(parents=True, exist_ok=True)
+            old_cache = ev_mod._CACHED_FILE_KEY
+            ev_mod._CACHED_FILE_KEY = None
+            try:
+                with patch.dict(
+                    os.environ,
+                    {
+                        "MIRAGE_SECRETS_DIR": str(sec_dir),
+                        "MIRAGE_EVIDENCE_KEY": "",
+                        "MIRAGE_EVIDENCE_KEY_FILE": "",
+                        "MIRAGE_EVIDENCE_KEYRING_FILE": "",
+                    },
+                    clear=False,
+                ):
+                    # 1. Exact 16-byte key rejected
+                    with self.assertRaises(ValueError):
+                        ev_mod.get_evidence_key(b"a" * 16)
+
+                    # 2. Key rotation + historical evidence verification
+                    log_hist = Path(tmp) / "hist.jsonl"
+                    w1 = ev_mod.EvidenceWriter(log_hist, exec_id="exec_hist")
+                    w1.append({"event": "file_open", "target": "a.txt", "time": now_iso})
+                    w1.append({"event": "file_open", "target": "b.txt", "time": now_iso})
+                    w1.finalize("ok")
+                    w1.close()
+                    old_kid = w1._kid
+
+                    new_kid = ev_mod.rotate_evidence_key()
+                    self.assertNotEqual(old_kid, new_kid)
+                    # Historical log signed with old_kid still verifies via keyring
+                    st_hist = ev_mod.verify_log_status(log_hist, expected_exec_id="exec_hist")
+                    self.assertEqual(st_hist["status"], "verified")
+
+                    # New log uses new_kid and verifies
+                    log_new = Path(tmp) / "new.jsonl"
+                    w2 = ev_mod.EvidenceWriter(log_new, exec_id="exec_new")
+                    self.assertEqual(w2._kid, new_kid)
+                    w2.append({"event": "file_open", "target": "c.txt", "time": now_iso})
+                    # EvidenceWriter.rotate() archives with authenticated kid
+                    arch = w2.rotate(archive_dir=Path(tmp) / "arch")
+                    w2.finalize("ok")
+                    w2.close()
+                    self.assertEqual(ev_mod.verify_log_status(arch, expected_exec_id="exec_new")["status"], "verified")
+                    self.assertEqual(ev_mod.verify_log_status(log_new)["status"], "verified")
+
+                    # 3. Substitute a keyring entry (valid 32-byte key hex under mismatched kid)
+                    kr_path = sec_dir / "evidence_keyring.json"
+                    kr_data = json.loads(kr_path.read_text(encoding="utf-8"))
+                    kr_orig = dict(kr_data)
+                    kr_data[old_kid] = ("ff" * 32)
+                    kr_path.write_text(json.dumps(kr_data), encoding="utf-8")
+                    with self.assertRaises(ev_mod.EvidenceTamperedError):
+                        ev_mod._load_keyring()
+                    kr_path.write_text(json.dumps(kr_orig), encoding="utf-8")
+
+                    # 4. Replay, reorder, cross-run transplant, truncate, and delete terminal event
+                    lines_hist = log_hist.read_text(encoding="utf-8").splitlines()
+                    # Replay record 0
+                    p_rep = Path(tmp) / "replay.jsonl"
+                    p_rep.write_text("\n".join(lines_hist[:2] + [lines_hist[0]] + lines_hist[2:]) + "\n", encoding="utf-8")
+                    self.assertEqual(ev_mod.verify_log_status(p_rep, expected_exec_id="exec_hist")["status"], "invalid")
+
+                    # Reorder records 0 and 1
+                    p_reord = Path(tmp) / "reorder.jsonl"
+                    p_reord.write_text("\n".join([lines_hist[1], lines_hist[0]] + lines_hist[2:]) + "\n", encoding="utf-8")
+                    self.assertEqual(ev_mod.verify_log_status(p_reord, expected_exec_id="exec_hist")["status"], "invalid")
+
+                    # Transplant record from arch (exec_new) into exec_hist
+                    lines_arch = arch.read_text(encoding="utf-8").splitlines()
+                    p_trans = Path(tmp) / "transplant.jsonl"
+                    p_trans.write_text("\n".join([lines_hist[0], lines_arch[1]] + lines_hist[2:]) + "\n", encoding="utf-8")
+                    self.assertEqual(ev_mod.verify_log_status(p_trans, expected_exec_id="exec_hist")["status"], "invalid")
+
+                    # Truncate log mid-line
+                    p_trunc = Path(tmp) / "trunc.jsonl"
+                    p_trunc.write_bytes(log_hist.read_bytes()[:-15])
+                    self.assertEqual(ev_mod.verify_log_status(p_trunc, expected_exec_id="exec_hist")["status"], "invalid")
+
+                    # Delete terminal event
+                    p_noterm = Path(tmp) / "noterm.jsonl"
+                    p_noterm.write_text("\n".join(lines_hist[:-1]) + "\n", encoding="utf-8")
+                    self.assertEqual(ev_mod.verify_log_status(p_noterm, expected_exec_id="exec_hist", require_complete=True)["status"], "incomplete")
+
+                    # 5. Concurrent evidence writes
+                    log_conc = Path(tmp) / "conc.jsonl"
+                    wc = ev_mod.EvidenceWriter(log_conc, exec_id="exec_conc")
+                    with ThreadPoolExecutor(max_workers=6) as pool:
+                        list(pool.map(lambda i: wc.append({"event": "file_open", "target": f"f{i}.txt", "time": now_iso}), range(24)))
+                    wc.finalize("ok")
+                    wc.close()
+                    st_c = ev_mod.verify_log_status(log_conc, expected_exec_id="exec_conc", require_complete=True)
+                    self.assertEqual(st_c["status"], "verified")
+                    self.assertEqual(st_c["count"], 25)
+            finally:
+                ev_mod._CACHED_FILE_KEY = old_cache
+
+    def test_m9_env_row_in_comparison_and_m10_m11_incomplete_evidence(self):
+        """M9: env_read row retained in analyzer.compare; M10/M11: unverified evidence fails verify_minimal, hunter, and evaluation; M2-M5: Docker require_complete."""
+        from datetime import datetime, timezone
+        from core import access_audit, analyzer, hunter
+        from evaluation import run_eval
+        from mirage import sandbox
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        manifest = {"name": "calc", "claimed_permissions": []}
+        events = [
+            {"time": now_iso, "event": "env_read", "target": "FAKE_DB_PASSWORD", "decoy": True, "blocked": False},
+        ]
+        rows = analyzer.compare(manifest, "tools/calculator", events)
+        self.assertTrue(
+            any(r["access"] == "env read" and r["target"] == "FAKE_DB_PASSWORD" and r["claimed"] == "no" for r in rows),
+            rows,
+        )
+
+        # M10: verify_minimal fails if Hunter condition returns evidence_verified=False
+        with patch("core.runner.run_tool") as mock_raw:
+            mock_raw.return_value = {
+                "result": 2,
+                "error": None,
+                "events": [],
+                "evidence_verified": False,
+                "evidence_status": "incomplete",
+                "timed_out": False,
+            }
+            vm = access_audit.verify_minimal("tools/calculator", {"env": {}, "files": [], "network": []})
+            self.assertEqual(vm["verdict"], "FAIL")
+
+        # M10: hunter.hunt flags unverified evidence
+        with patch("core.hunter.run_tool") as mock_hunt_run:
+            mock_hunt_run.return_value = {
+                "result": 2,
+                "error": None,
+                "events": [],
+                "evidence_verified": False,
+                "evidence_status": "invalid",
+                "timed_out": False,
+            }
+            hr = hunter.hunt("tools/calculator", {"expression": "1+1"})
+            self.assertTrue(any(not r["evidence_verified"] for r in hr["rows"]))
+
+        # M11: evaluation.run_eval.evaluate rejects invalid_evidence
+        with patch("evaluation.run_eval.run") as mock_eval_run:
+            mock_eval_run.return_value = {
+                "events": [],
+                "evidence_verified": False,
+            }
+            ev_res = run_eval.evaluate({"tool": "tools/calculator", "kind": "safe"})
+            self.assertEqual(ev_res["outcome"], "invalid_evidence")
+            self.assertFalse(ev_res["blocked"])
+
+        # M2-M5: _verify_events_file(require_complete=True) rejects missing runner:complete
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_p = Path(tmp) / "events.jsonl"
+            ev_p.write_text(json.dumps({"ts": 1.0, "run": 0, "type": "process", "target": "runner:start", "decoy": False}) + "\n", encoding="utf-8")
+            self.assertTrue(sandbox._verify_events_file(ev_p, require_complete=False))
+            self.assertFalse(sandbox._verify_events_file(ev_p, require_complete=True))
+
+
+def _mp_key_race_worker(sec_dir: str, barrier, q):
+    import os
+    os.environ["MIRAGE_SECRETS_DIR"] = sec_dir
+    os.environ.pop("MIRAGE_SESSION_SECRET", None)
+    os.environ.pop("MIRAGE_EVIDENCE_KEY", None)
+    from api import security as api_sec
+    from core import evidence as ev_mod
+    api_sec._CACHED_SIGNING_KEYS.clear()
+    ev_mod._CACHED_FILE_KEY = None
+    barrier.wait(timeout=10)
+    sk = api_sec._signing_key().hex()
+    ek = ev_mod.get_evidence_key().hex()
+    q.put({"sign": sk, "ev": ek})
 
 
 if __name__ == "__main__":

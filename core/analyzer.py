@@ -102,7 +102,7 @@ def compare(manifest, tool_dir, events):
             if policy.check(event, rules) is None:
                 continue
             kind, subject = "env read", event["target"]
-        if event["event"] == "socket_connect":
+        elif event["event"] == "socket_connect":
             kind, subject = "network", policy.address(event["target"])
         elif event["event"] == "process_create":
             kind, subject = "process", event["target"]

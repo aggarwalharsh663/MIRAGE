@@ -12,6 +12,7 @@ import os
 import secrets
 import stat
 import threading
+import time
 from pathlib import Path
 
 from config import BASE_DIR
@@ -20,18 +21,33 @@ _log = logging.getLogger("mirage.secrets")
 _WRITE_LOCK = threading.Lock()
 
 
+def validate_secret_location(path: Path, *, env_var: str = "") -> Path:
+    """Reject relative paths, symlinks, and any path inside the application/tool directory."""
+    label = env_var or "secret path"
+    if not path.is_absolute():
+        raise PermissionError(f"{label} must be an absolute path: {path}")
+    if path.is_symlink():
+        raise PermissionError(f"refusing symlink {label}: {path}")
+    base_resolved = BASE_DIR.resolve()
+    cand_abs = Path(os.path.abspath(str(path)))
+    cand_res = path.resolve(strict=False)
+    if cand_abs.is_relative_to(base_resolved) or cand_res.is_relative_to(base_resolved):
+        raise PermissionError(f"refusing {label} inside application directory: {path}")
+    return cand_abs
+
+
 def secrets_dir() -> Path:
-    """Return the application-private directory for credentials and keys."""
+    """Return the CWD-independent, application-private directory for credentials and keys."""
     override = os.getenv("MIRAGE_SECRETS_DIR", "").strip()
     if override:
-        return Path(override)
+        return validate_secret_location(Path(override), env_var="MIRAGE_SECRETS_DIR")
     if os.name == "nt":
         root = os.getenv("LOCALAPPDATA", "").strip()
         base = Path(root) if root else (Path.home() / "AppData" / "Local")
     else:
         root = os.getenv("XDG_CONFIG_HOME", "").strip()
         base = Path(root) if root else (Path.home() / ".config")
-    return base / "mirage" / "secrets"
+    return (base.resolve() / "mirage" / "secrets")
 
 
 def ensure_private_dir(path: Path) -> Path:
@@ -99,7 +115,7 @@ def resolve_secret_path(
     """Resolve a secret file path outside `data/`, migrating any legacy file safely."""
     override = os.getenv(env_var, "").strip()
     if override:
-        target = Path(override)
+        target = validate_secret_location(Path(override), env_var=env_var)
         validate_secret_file(target)
         return target
 
@@ -121,3 +137,108 @@ def resolve_secret_path(
             except OSError as exc:
                 _log.warning("security_event=secret_migration_failed detail=file=%s err=%s", new_filename, type(exc).__name__)
     return target
+
+
+def acquire_file_lock(lock_path: Path, timeout: float = 5.0) -> int:
+    """Acquire an inter-process exclusive advisory lock on lock_path."""
+    ensure_private_dir(lock_path.parent)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise TimeoutError(f"timed out locking secret file: {lock_path}")
+            time.sleep(0.01)
+
+
+def release_file_lock(fd: int) -> None:
+    """Release an inter-process advisory lock acquired with acquire_file_lock."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def validate_hex_key(raw: str, *, min_bytes: int = 32, path: Path | str = "") -> bytes:
+    """Strictly validate hex-encoded cryptographic key material; never hash weak/short keys."""
+    text = raw.strip()
+    if len(text) < min_bytes * 2:
+        raise RuntimeError(f"Invalid or short key material ({len(text)} hex chars) at {path}")
+    try:
+        key_bytes = bytes.fromhex(text)
+    except ValueError as exc:
+        raise RuntimeError(f"Corrupted non-hex key material at {path}") from exc
+    if len(key_bytes) < min_bytes:
+        raise RuntimeError(f"Key shorter than {min_bytes} bytes at {path}")
+    return key_bytes
+
+
+def load_or_create_hex_key(key_path: Path, *, min_bytes: int = 32) -> bytes:
+    """Atomically load or create a hex-encoded key file under an inter-process lock.
+
+    Uses temp-file write + fsync + validation + atomic publication so concurrent
+    startups can never observe or cache a partially written or empty key.
+    """
+    lock_path = key_path.parent / f".{key_path.name}.lock"
+    with _WRITE_LOCK:
+        lfd = acquire_file_lock(lock_path)
+        try:
+            ensure_private_dir(key_path.parent)
+            validate_secret_file(key_path)
+            if key_path.exists():
+                return validate_hex_key(key_path.read_text(encoding="utf-8"), min_bytes=min_bytes, path=key_path)
+
+            new_key = secrets.token_bytes(min_bytes)
+            payload = (new_key.hex() + "\n").encode("ascii")
+            tmp_path = key_path.parent / f".{key_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+            tfd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(tfd, payload)
+                os.fsync(tfd)
+            finally:
+                os.close(tfd)
+            try:
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                validate_hex_key(tmp_path.read_text(encoding="utf-8"), min_bytes=min_bytes, path=tmp_path)
+                if key_path.exists():
+                    validate_secret_file(key_path)
+                    return validate_hex_key(key_path.read_text(encoding="utf-8"), min_bytes=min_bytes, path=key_path)
+                os.replace(tmp_path, key_path)
+                try:
+                    os.chmod(key_path, 0o600)
+                except OSError:
+                    pass
+                if os.name != "nt":
+                    try:
+                        dfd = os.open(str(key_path.parent), os.O_RDONLY)
+                        try:
+                            os.fsync(dfd)
+                        finally:
+                            os.close(dfd)
+                    except OSError:
+                        pass
+                return validate_hex_key(key_path.read_text(encoding="utf-8"), min_bytes=min_bytes, path=key_path)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+        finally:
+            release_file_lock(lfd)

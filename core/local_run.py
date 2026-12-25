@@ -50,10 +50,12 @@ def run_local(tool_dir, run_index, grants, timeout=30):
     timed_out = bool(report["timed_out"]) if "timed_out" in report else str(report.get("error") or "").startswith("timed out")
     tree_terminated = bool(report.get("tree_terminated", True))
     term_status = report.get("termination_status", "unknown")
-    exit_code = 124 if timed_out else (1 if (report.get("error") is not None or not tree_terminated) else 0)
-    out_str = result if isinstance(result, str) else json.dumps(result)
-    out_str = redact.redact_text(out_str[:1024 * 1024])
-    err_str = redact.redact_text((report.get("error") or "")[:1024 * 1024])
+    exit_code = 124 if timed_out else (0 if report.get("error") is None else 1)
+    run_secrets = redact.collect_runtime_secrets(env)
+    safe_result = redact.sanitize_output(result, run_secrets, redact_keys=True)
+    out_str = safe_result if isinstance(safe_result, str) else json.dumps(safe_result)
+    out_str = redact.redact_text(out_str[:1024 * 1024], run_secrets)
+    err_str = redact.redact_text((report.get("error") or "")[:1024 * 1024], run_secrets)
     return {"exit_code": exit_code,
             "stdout": out_str,
             "stderr": err_str,

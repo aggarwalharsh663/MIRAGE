@@ -30,11 +30,67 @@ _ENV_ALLOWLIST = ("PATH", "SYSTEMROOT", "SYSTEMDRIVE", "TEMP", "TMP", "TMPDIR", 
 
 LOG_DIR = BASE_DIR / "data" / "logs"
 _ALLOWED_EVENTS = frozenset({"file_open", "socket_connect", "process_create", "env_read"})
+_ALLOWED_MODES = frozenset({"read", "write"})
+_ALLOWED_OPS = frozenset({
+    "fdopen", "tamper", "proc_environ", "dir_fd", "dns", "bind", "listen", "native_load",
+    "os.listdir", "os.scandir", "os.rename", "os.link", "os.symlink",
+    "os.remove", "os.unlink", "os.rmdir", "os.mkdir",
+    "os.chmod", "os.chown", "os.lchmod", "os.lchown", "os.truncate", "os.stat", "os.lstat",
+})
 MAX_IPC_FRAME_BYTES = 64 * 1024
+MAX_IPC_AUTH_BYTES = 256
+MAX_UNAUTH_IPC_CONNS = 16
 MAX_TAMPER_EVENTS = 5
 MAX_TAMPER_CONSECUTIVE = 3
 MAX_EVENTS_PER_RUN = 5000
 MAX_STDIO_BYTES = 512 * 1024
+
+
+def _iter_bounded_ipc_lines(conn: socket.socket, max_bytes: int, auth_mode: bool = False):
+    """Incrementally read newline-delimited frames without allocating unbounded buffers."""
+    buf = bytearray()
+    oversized = False
+    while True:
+        try:
+            chunk = conn.recv(4096)
+        except socket.timeout:
+            if buf or oversized:
+                yield None, "incomplete_ipc_frame"
+            elif auth_mode:
+                yield None, "ipc_auth_timeout"
+            return
+        except OSError:
+            if buf:
+                yield None, "premature_eof_partial_frame"
+            return
+        if not chunk:
+            if oversized:
+                yield None, "oversized_ipc_frame"
+            elif buf:
+                yield None, "premature_eof_partial_frame"
+            return
+        for byte_idx in range(len(chunk)):
+            b = chunk[byte_idx:byte_idx + 1]
+            if b == b"\n":
+                if oversized:
+                    yield None, "oversized_ipc_frame"
+                    buf.clear()
+                    oversized = False
+                else:
+                    line = bytes(buf).decode("utf-8", errors="replace")
+                    buf.clear()
+                    yield line, None
+                    if auth_mode:
+                        return
+            elif not oversized:
+                if len(buf) >= max_bytes:
+                    oversized = True
+                    buf.clear()
+                else:
+                    buf.extend(b)
+        if oversized and auth_mode:
+            yield None, "oversized_ipc_frame"
+            return
 
 
 def _drain_stream_bounded(stream, max_bytes: int, sink: list[str]) -> None:
@@ -75,6 +131,8 @@ def _normalize_event(
     decoy_paths_norm: set[str] | None = None,
     decoy_env_names: set[str] | None = None,
     policy_obj: dict | None = None,
+    secrets_root: str | None = None,
+    protected_paths: tuple[str, ...] = (),
 ) -> dict | None:
     if not isinstance(event, dict):
         return None
@@ -102,9 +160,14 @@ def _normalize_event(
     }
     for opt_key in ("mode", "op"):
         if opt_key in event and event[opt_key] is not None:
-            if not isinstance(event[opt_key], str) or len(event[opt_key]) > 128:
+            val = event[opt_key]
+            if not isinstance(val, str) or len(val) > 128:
                 return None
-            out[opt_key] = event[opt_key]
+            if opt_key == "mode" and val not in _ALLOWED_MODES:
+                return None
+            if opt_key == "op" and val not in _ALLOWED_OPS:
+                return None
+            out[opt_key] = val
     if ev_type == "file_open":
         norm_t = os.path.normcase(os.path.realpath(raw_target)) if not raw_target.startswith("fd:") else raw_target
         if out.get("op") == "tamper":
@@ -124,7 +187,16 @@ def _normalize_event(
         out["blocked"] = policy_mod.check(check_ev, policy_obj) is not None
     elif out.get("op") == "tamper":
         out["blocked"] = True
+    elif ev_type == "file_open" and not raw_target.startswith("fd:"):
+        from core import policy as policy_mod
+        norm_t = os.path.normcase(os.path.realpath(raw_target))
+        if _policy_sensitive(policy_mod, norm_t, secrets_root, protected_paths):
+            out["blocked"] = True
     return out
+
+
+def _policy_sensitive(policy_mod, norm_t: str, secrets_root: str | None, protected_paths: tuple[str, ...]) -> bool:
+    return policy_mod._is_sensitive_path(norm_t, sec_root=secrets_root, protected_paths=protected_paths)
 
 
 def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
@@ -151,6 +223,22 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
     exec_id = secrets.token_urlsafe(16)
     safe_exec = "".join(c for c in exec_id[:8] if c.isalnum() or c in "-_") or "run"
     log_path = LOG_DIR / f"{tool_file.parent.parent.name}.{tool_file.parent.name}.{stamp}.{safe_exec}.jsonl"
+    from core import secrets_store
+    secrets_root = os.path.normcase(os.path.realpath(secrets_store.secrets_dir()))
+    protected_paths = tuple(
+        os.path.normcase(os.path.realpath(p))
+        for p in (
+            os.getenv("MIRAGE_OPERATOR_TOKEN_FILE", ""),
+            os.getenv("MIRAGE_DB_KEY_FILE", ""),
+            os.getenv("MIRAGE_EVIDENCE_KEY_FILE", ""),
+            os.getenv("MIRAGE_EVIDENCE_KEYRING_FILE", ""),
+            os.getenv("MIRAGE_SESSION_SECRET_FILE", ""),
+            os.getenv("MIRAGE_REVOCATIONS_FILE", ""),
+            str(LOG_DIR),
+            str(log_path),
+        )
+        if p and p.strip()
+    )
 
     events = []
     pending_callbacks = []
@@ -178,6 +266,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
     tamper_suppressed = 0
     accepted_events = 0
     events_capped = False
+    ipc_premature_eof = False
 
     def _record_tamper(reason: str):
         nonlocal tamper_count, tamper_suppressed
@@ -197,32 +286,44 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             events.append(tamper_ev)
 
     def _receive_events():
-        nonlocal accepted_events, events_capped
+        nonlocal accepted_events, events_capped, ipc_premature_eof
+        unauth_conns = 0
         while not stop_accepting.is_set():
             try:
                 conn, _ = srv.accept()
             except OSError:
                 return
             with conn:
-                fh = conn.makefile("r", encoding="utf-8", errors="replace")
-                auth_line = fh.readline(MAX_IPC_FRAME_BYTES).rstrip("\r\n")
-                if not hmac.compare_digest(auth_line, sink_token):
-                    _record_tamper("ipc_auth_failed")
+                conn.settimeout(0.5)
+                auth_iter = _iter_bounded_ipc_lines(conn, MAX_IPC_AUTH_BYTES, auth_mode=True)
+                try:
+                    auth_line, auth_err = next(auth_iter)
+                except StopIteration:
+                    auth_line, auth_err = None, "ipc_auth_eof"
+                if auth_err or not isinstance(auth_line, str) or not hmac.compare_digest(auth_line.rstrip("\r\n"), sink_token):
+                    unauth_conns += 1
+                    _record_tamper(auth_err or "ipc_auth_failed")
+                    if unauth_conns >= MAX_UNAUTH_IPC_CONNS:
+                        _record_tamper("ipc_auth_flood")
+                        return
                     continue
+                conn.settimeout(timeout + 2)
                 expected_ipc_seq = 0
                 consecutive_bad = 0
                 ipc_key = sink_token.encode("utf-8")
                 try:
-                    for line in fh:
+                    for line, frame_err in _iter_bounded_ipc_lines(conn, MAX_IPC_FRAME_BYTES):
                         if stop_accepting.is_set():
                             break
-                        if len(line.encode("utf-8")) > MAX_IPC_FRAME_BYTES:
-                            _record_tamper("oversized_ipc_frame")
+                        if frame_err is not None:
+                            if frame_err in ("premature_eof_partial_frame", "incomplete_ipc_frame"):
+                                ipc_premature_eof = True
+                            _record_tamper(frame_err)
                             consecutive_bad += 1
                             if consecutive_bad >= MAX_TAMPER_CONSECUTIVE:
                                 break
                             continue
-                        raw = line.strip()
+                        raw = (line or "").strip()
                         if not raw:
                             continue
                         try:
@@ -262,6 +363,8 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                             decoy_paths_norm=decoy_paths_norm,
                             decoy_env_names=decoy_env_names,
                             policy_obj=policy,
+                            secrets_root=secrets_root,
+                            protected_paths=protected_paths,
                         )
                         if norm_ev is None:
                             _record_tamper("invalid_event_schema")
@@ -272,10 +375,10 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                             events_capped = True
                             cap_ev = {
                                 "time": datetime.now().isoformat(),
-                                "event": "runner_control",
-                                "target": f"events_truncated:max_events={MAX_EVENTS_PER_RUN}",
+                                "event": "tamper",
+                                "target": f"tamper:events_overflow:max_events={MAX_EVENTS_PER_RUN}",
                                 "decoy": False,
-                                "blocked": False,
+                                "blocked": True,
                             }
                             writer.append(cap_ev)
                             with ev_lock:
@@ -304,6 +407,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
 
     tree = None
     timed_out = False
+    worker_crashed = False
     tree_clean = True
     term_status = proctree.TREE_TERMINATED
     containment_mode = proctree.CONTAINMENT_UNAVAILABLE
@@ -324,14 +428,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             env.pop(secret_key, None)
         for name, value in (extra_env or {}).items():
             env.pop(name, None) if value is None else env.update({name: value})
-        system_secrets = [sink_token]
-        for k in ("LLM_API_KEY", "MIRAGE_API_TOKEN", "MIRAGE_SESSION_SECRET", "MIRAGE_EVIDENCE_KEY", "MIRAGE_DB_KEY", "MIRAGE_LAUNCH_TOKEN"):
-            if os.environ.get(k):
-                system_secrets.append(os.environ[k])
-        runtime_secrets = list(system_secrets)
-        for k, v in (extra_env or {}).items():
-            if _SENSITIVE_ENV_RE.search(k) and isinstance(v, str) and len(v) >= 6:
-                runtime_secrets.append(v)
+        runtime_secrets = redact.collect_runtime_secrets(extra_env, extra_secrets=(sink_token,))
         tree = proctree.ProcessTree(tree_id=exec_id)
         containment_mode = tree.containment_mode
         containment_guarantee = tree.containment_guarantee
@@ -344,7 +441,13 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         tree.attach(proc)
         if proc.stdin is not None:
             try:
-                boot = json.dumps({"sink_addr": f"127.0.0.1:{port}", "sink_token": sink_token, "exec_id": exec_id}) + "\n"
+                boot = json.dumps({
+                    "sink_addr": f"127.0.0.1:{port}",
+                    "sink_token": sink_token,
+                    "exec_id": exec_id,
+                    "secrets_root": secrets_root,
+                    "protected_paths": list(protected_paths),
+                }) + "\n"
                 proc.stdin.write(boot)
                 proc.stdin.flush()
                 proc.stdin.close()
@@ -400,14 +503,19 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                 except json.JSONDecodeError:
                     output = {"result": None, "error": "malformed tool output"}
             else:
-                output = {"result": None, "error": redact.redact_text(err[-500:], runtime_secrets)}
+                worker_crashed = True
+                output = {"result": None, "error": redact.redact_text(err[-500:], runtime_secrets) or "worker crashed"}
         finally:
-            if proc.poll() is None or tree.active_count() > 0:
+            if (
+                proc.poll() is None
+                or tree.active_count() > 0
+                or containment_guarantee not in ("kernel_job_object", "kernel_cgroup_v2")
+            ):
                 term_res = tree.terminate()
                 if not timed_out or not tree_clean:
                     tree_clean = term_res["tree_terminated"]
                     term_status = term_res["status"]
-                if not term_res["tree_terminated"]:
+                if not term_res["tree_terminated"] and not timed_out:
                     cleanup_ev = {
                         "time": datetime.now().isoformat(),
                         "event": "runner_control",
@@ -423,7 +531,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         if output.get("error"):
             output["error"] = redact.sanitize_output(str(output["error"]), runtime_secrets, redact_keys=True)
         if output.get("result") is not None:
-            output["result"] = redact.sanitize_output(output["result"], system_secrets, redact_keys=True)
+            output["result"] = redact.sanitize_output(output["result"], runtime_secrets, redact_keys=True)
         recv_thread.join(timeout=3)
         _flush_callbacks()
         if tamper_suppressed > 0:
@@ -434,7 +542,13 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                 "decoy": False,
                 "blocked": True,
             })
-        writer.finalize(status="timeout" if timed_out else "ok")
+        if ipc_premature_eof or worker_crashed:
+            fin_status = "incomplete"
+        elif timed_out:
+            fin_status = "timeout"
+        else:
+            fin_status = "ok"
+        writer.finalize(status=fin_status)
     finally:
         stop_accepting.set()
         if tree is not None:

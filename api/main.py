@@ -42,6 +42,16 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="MIRAGE", lifespan=lifespan)
 
+
+@app.exception_handler(db.DatabaseCryptoError)
+async def _db_crypto_error_handler(_request: Request, _exc: db.DatabaseCryptoError):
+    return JSONResponse(status_code=500, content={"detail": "Database integrity or decryption failure"})
+
+
+@app.exception_handler(api_security.SecurityStateError)
+async def _security_state_error_handler(_request: Request, _exc: api_security.SecurityStateError):
+    return JSONResponse(status_code=503, content={"detail": "Security state unavailable or corrupted; operator recovery required"})
+
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_ARGS_BYTES = 32 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -527,6 +537,7 @@ def api_monitor(body: MonitorIn, request: Request):
          "run": run, "analysis": analysis, "rows": rows, "blocking": blocking,
          "manifest": {"name": manifest.get("name"), "description": manifest.get("description"),
                       "claimed_permissions": manifest.get("claimed_permissions", [])}},
+        redact.collect_runtime_secrets(),
         redact_keys=True,
     )
 
@@ -544,14 +555,14 @@ def api_hunt(body: MonitorIn, request: Request):
         raise HTTPException(403, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return redact.sanitize_output(hunter.hunt(body.tool_dir, body.args), redact_keys=True)
+    return redact.sanitize_output(hunter.hunt(body.tool_dir, body.args), redact.collect_runtime_secrets(), redact_keys=True)
 
 
 @app.post("/api/audit")
 def api_audit(body: AuditIn, request: Request):
     _check_rate_limit(request, "runs", int(os.getenv("MIRAGE_RATE_LIMIT_RUNS", "30")))
     _validated_tool_folder(body.tool_dir)
-    env_secrets = [v for v in (body.grants.get("env") or {}).values() if isinstance(v, str)]
+    env_secrets = redact.collect_runtime_secrets(body.grants.get("env"))
     try:
         res, rep = access_audit.audit_tool(body.tool_dir, body.grants, mode=body.mode)
         return redact.sanitize_output({"result": res, "report": rep}, env_secrets, redact_keys=True)
@@ -565,7 +576,7 @@ def api_audit(body: AuditIn, request: Request):
 def api_audit_minimal(body: AuditIn, request: Request):
     _check_rate_limit(request, "runs", int(os.getenv("MIRAGE_RATE_LIMIT_RUNS", "30")))
     _validated_tool_folder(body.tool_dir)
-    env_secrets = [v for v in (body.grants.get("env") or {}).values() if isinstance(v, str)]
+    env_secrets = redact.collect_runtime_secrets(body.grants.get("env"))
     try:
         return redact.sanitize_output(
             access_audit.verify_minimal(body.tool_dir, body.grants, mode=body.mode),
@@ -595,7 +606,7 @@ def submit_tool(body: ToolIn, request: Request):
     except (OSError, json.JSONDecodeError) as exc:
         raise HTTPException(400, "invalid manifest.json") from exc
     path = folder.relative_to(BASE_DIR.resolve()).as_posix()
-    return redact.sanitize_output({"tool_id": db.save_tool(path, manifest), "path": path, "manifest": manifest}, redact_keys=True)
+    return redact.sanitize_output({"tool_id": db.save_tool(path, manifest), "path": path, "manifest": manifest}, redact.collect_runtime_secrets(), redact_keys=True)
 
 
 @app.post("/runs")
@@ -607,23 +618,23 @@ def create_run(body: RunIn, request: Request):
     api_security.resolve_approved_tool(tool["path"], allow_test_fixtures=False)
     report = run_tool(tool["path"], body.args)
     run_id = db.save_run(tool["id"], body.args, report)
-    return redact.sanitize_output(db.get_run(run_id), redact_keys=True)
+    return redact.sanitize_output(db.get_run(run_id), redact.collect_runtime_secrets(), redact_keys=True)
 
 
 @app.get("/runs")
 def list_runs(request: Request):
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
-    return redact.sanitize_output(db.list_runs(), redact_keys=True)
+    return redact.sanitize_output(db.list_runs(), redact.collect_runtime_secrets(), redact_keys=True)
 
 
 @app.get("/runs/{run_id}")
 def get_run(request: Request, run_id: int = FPath(ge=1, le=10_000_000)):
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
-    return redact.sanitize_output(found(db.get_run(run_id)), redact_keys=True)
+    return redact.sanitize_output(found(db.get_run(run_id)), redact.collect_runtime_secrets(), redact_keys=True)
 
 
 @app.get("/runs/{run_id}/events")
 def get_events(request: Request, run_id: int = FPath(ge=1, le=10_000_000)):
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
     found(db.get_run(run_id))
-    return redact.sanitize_output(db.get_events(run_id), redact_keys=True)
+    return redact.sanitize_output(db.get_events(run_id), redact.collect_runtime_secrets(), redact_keys=True)

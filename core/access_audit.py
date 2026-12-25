@@ -305,7 +305,14 @@ def verify_minimal(tool_dir, grants, mode="local"):
                               home_files=expand_files(grants.get("files", [])), clean_env=True, fake_date=fake_date)
             r2 = raw_run_tool(tool_dir, sample_args, extra_env=min_env,
                               home_files=expand_files(minimal.get("files", [])), clean_env=True, fake_date=fake_date)
-            if r1["result"] != r2["result"] or (r1["error"] is None) != (r2["error"] is None):
+            if (
+                not r1.get("evidence_verified", True)
+                or not r2.get("evidence_verified", True)
+                or r1.get("timed_out")
+                or r2.get("timed_out")
+                or r1["result"] != r2["result"]
+                or (r1["error"] is None) != (r2["error"] is None)
+            ):
                 hunter_ok = False
                 break
         if hunter_ok:

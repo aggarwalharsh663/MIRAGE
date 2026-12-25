@@ -43,42 +43,51 @@ def _keyring_path() -> Path:
 
 
 def _load_keyring() -> dict[str, bytes]:
+    from core import secrets_store
     kr_path = _keyring_path()
+    secrets_store.validate_secret_file(kr_path)
     if not kr_path.is_file():
         return {}
-    try:
-        data = json.loads(kr_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return {}
-        out: dict[str, bytes] = {}
-        for kid, hex_val in data.items():
-            if isinstance(kid, str) and isinstance(hex_val, str) and len(hex_val) >= 32:
-                out[kid] = bytes.fromhex(hex_val)
-        return out
-    except Exception:
-        return {}
+    data = json.loads(kr_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise EvidenceTamperedError("corrupted evidence keyring: expected JSON object")
+    out: dict[str, bytes] = {}
+    for kid, hex_val in data.items():
+        if not isinstance(kid, str) or len(kid) != 12 or not isinstance(hex_val, str):
+            raise EvidenceTamperedError(f"corrupted keyring entry for kid={kid!r}")
+        key_bytes = secrets_store.validate_hex_key(hex_val, min_bytes=32, path=kr_path)
+        if _key_id(key_bytes) != kid:
+            raise EvidenceTamperedError(f"keyring kid mismatch for {kid!r}")
+        out[kid] = key_bytes
+    return out
 
 
 def rotate_evidence_key() -> str:
     """Rotate the persisted evidence HMAC key while retaining prior keys for historical verification."""
     global _CACHED_FILE_KEY
     from core import secrets_store
+    if os.getenv("MIRAGE_EVIDENCE_KEY", ""):
+        raise RuntimeError("Cannot rotate static MIRAGE_EVIDENCE_KEY environment variable; unset it to use file-backed key rotation")
     with _KEY_LOCK:
-        old_key = get_evidence_key()
         kr_path = _keyring_path()
-        kr = _load_keyring()
-        kr[_key_id(old_key)] = old_key
-        new_key = secrets.token_bytes(32)
-        new_kid = _key_id(new_key)
-        kr[new_kid] = new_key
-        secrets_store.atomic_write_secret(
-            kr_path,
-            (json.dumps({k: v.hex() for k, v in kr.items()}, separators=(",", ":")) + "\n").encode("utf-8"),
-        )
-        key_path = _default_key_path()
-        secrets_store.atomic_write_secret(key_path, (new_key.hex() + "\n").encode("ascii"))
-        _CACHED_FILE_KEY = new_key
-        return new_kid
+        lfd = secrets_store.acquire_file_lock(kr_path.parent / ".evidence_key.lock")
+        try:
+            old_key = get_evidence_key()
+            kr = _load_keyring()
+            kr[_key_id(old_key)] = old_key
+            new_key = secrets.token_bytes(32)
+            new_kid = _key_id(new_key)
+            kr[new_kid] = new_key
+            secrets_store.atomic_write_secret(
+                kr_path,
+                (json.dumps({k: v.hex() for k, v in kr.items()}, separators=(",", ":")) + "\n").encode("utf-8"),
+            )
+            key_path = _default_key_path()
+            secrets_store.atomic_write_secret(key_path, (new_key.hex() + "\n").encode("ascii"))
+            _CACHED_FILE_KEY = new_key
+            return new_kid
+        finally:
+            secrets_store.release_file_lock(lfd)
 
 
 def rotate_logs_if_needed(log_dir: Path | str, max_files: int = 200) -> int:
@@ -108,60 +117,38 @@ def get_evidence_key(key: bytes | None = None) -> bytes:
     """Return the supervisor-only HMAC key (never exposed to monitored child processes)."""
     global _CACHED_FILE_KEY
     if key is not None:
-        if not isinstance(key, (bytes, bytearray)) or len(key) < 16:
-            raise ValueError("evidence key must be bytes of at least 16 bytes")
+        if not isinstance(key, (bytes, bytearray)) or len(key) < 32:
+            raise ValueError("evidence key must be bytes of at least 32 bytes")
         return bytes(key)
     env_val = os.getenv("MIRAGE_EVIDENCE_KEY", "")
     if env_val:
+        if len(env_val) < 16:
+            raise ValueError("MIRAGE_EVIDENCE_KEY must be at least 16 characters")
         return hashlib.sha256(env_val.encode("utf-8")).digest()
     with _KEY_LOCK:
         if _CACHED_FILE_KEY is not None:
             return _CACHED_FILE_KEY
         from core import secrets_store
         key_path = _default_key_path()
-        secrets_store.ensure_private_dir(key_path.parent)
-        secrets_store.validate_secret_file(key_path)
-        if key_path.is_file():
-            raw = key_path.read_text(encoding="utf-8").strip()
-            if len(raw) >= 32:
-                try:
-                    _CACHED_FILE_KEY = bytes.fromhex(raw)
-                except ValueError:
-                    _CACHED_FILE_KEY = hashlib.sha256(raw.encode("utf-8")).digest()
-                return _CACHED_FILE_KEY
-        new_key = secrets.token_bytes(32)
-        fd = None
-        try:
-            fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            os.write(fd, (new_key.hex() + "\n").encode("ascii"))
-        except FileExistsError:
-            secrets_store.validate_secret_file(key_path)
-            raw = key_path.read_text(encoding="utf-8").strip()
-            _CACHED_FILE_KEY = bytes.fromhex(raw) if len(raw) == 64 else hashlib.sha256(raw.encode("utf-8")).digest()
-            return _CACHED_FILE_KEY
-        finally:
-            if fd is not None:
-                os.close(fd)
-        try:
-            os.chmod(key_path, 0o600)
-        except OSError:
-            pass
-        _CACHED_FILE_KEY = new_key
-        return _CACHED_FILE_KEY
+        key_bytes = secrets_store.load_or_create_hex_key(key_path, min_bytes=32)
+        _CACHED_FILE_KEY = key_bytes
+        return key_bytes
 
 
-def _canonical_record_bytes(seq: int, exec_id: str, prev_mac: str, payload: dict) -> bytes:
-    body = {
+def _canonical_record_bytes(seq: int, exec_id: str, prev_mac: str, payload: dict, kid: str = "") -> bytes:
+    body: dict = {
         "seq": seq,
         "exec_id": exec_id,
         "prev_mac": prev_mac,
         "payload": payload,
     }
+    if kid:
+        body["kid"] = kid
     return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
 
 
-def _compute_mac(key: bytes, seq: int, exec_id: str, prev_mac: str, payload: dict) -> str:
-    return hmac.new(key, _canonical_record_bytes(seq, exec_id, prev_mac, payload), hashlib.sha256).hexdigest()
+def _compute_mac(key: bytes, seq: int, exec_id: str, prev_mac: str, payload: dict, kid: str = "") -> str:
+    return hmac.new(key, _canonical_record_bytes(seq, exec_id, prev_mac, payload, kid=kid), hashlib.sha256).hexdigest()
 
 
 class EvidenceWriter:
@@ -198,7 +185,7 @@ class EvidenceWriter:
         if not isinstance(payload, dict):
             raise ValueError("evidence payload must be a dict")
         with self._lock:
-            mac = _compute_mac(self._key, self._seq, self.exec_id, self._prev_mac, payload)
+            mac = _compute_mac(self._key, self._seq, self.exec_id, self._prev_mac, payload, kid=self._kid)
             envelope = {
                 "seq": self._seq,
                 "exec_id": self.exec_id,
@@ -231,14 +218,6 @@ class EvidenceWriter:
         with self._lock:
             prev_exec_id = self.exec_id
             if self._seq > 0:
-                mac = _compute_mac(self._key, self._seq, self.exec_id, self._prev_mac, {
-                    "time": datetime.now().isoformat(),
-                    "event": "runner_control",
-                    "target": "exec_complete:rotated",
-                    "decoy": False,
-                    "blocked": False,
-                })
-                # Write finalization record directly under lock
                 fin_payload = {
                     "time": datetime.now().isoformat(),
                     "event": "runner_control",
@@ -246,10 +225,11 @@ class EvidenceWriter:
                     "decoy": False,
                     "blocked": False,
                 }
-                fin_mac = _compute_mac(self._key, self._seq, self.exec_id, self._prev_mac, fin_payload)
+                fin_mac = _compute_mac(self._key, self._seq, self.exec_id, self._prev_mac, fin_payload, kid=self._kid)
                 fin_env = {
                     "seq": self._seq,
                     "exec_id": self.exec_id,
+                    "kid": self._kid,
                     "prev_mac": self._prev_mac,
                     "payload": fin_payload,
                     "mac": fin_mac,
@@ -287,10 +267,11 @@ class EvidenceWriter:
                 "decoy": False,
                 "blocked": False,
             }
-            link_mac = _compute_mac(self._key, self._seq, self.exec_id, self._prev_mac, link_payload)
+            link_mac = _compute_mac(self._key, self._seq, self.exec_id, self._prev_mac, link_payload, kid=self._kid)
             link_env = {
                 "seq": self._seq,
                 "exec_id": self.exec_id,
+                "kid": self._kid,
                 "prev_mac": self._prev_mac,
                 "payload": link_payload,
                 "mac": link_mac,
@@ -308,11 +289,10 @@ class EvidenceWriter:
 
 
 def _is_finalization_event(payload: dict) -> bool:
-    return (
-        isinstance(payload, dict)
-        and payload.get("event") == "runner_control"
-        and str(payload.get("target", "")).startswith("exec_complete:")
-    )
+    if not isinstance(payload, dict) or payload.get("event") != "runner_control":
+        return False
+    tgt = str(payload.get("target", ""))
+    return tgt.startswith(("exec_complete:ok", "exec_complete:timeout", "exec_complete:complete", "exec_complete:rotated"))
 
 
 def verify_log_status(
@@ -405,13 +385,17 @@ def verify_log_status(
             ):
                 return {"status": "invalid", "valid": False, "events": [], "reason": f"invalid payload/mac at record {idx}", "exec_id": seen_exec_id, "count": len(events), "last_mac": expected_prev}
             rec_kid = rec.get("kid")
+            if "kid" in rec and (not isinstance(rec_kid, str) or not rec_kid):
+                return {"status": "invalid", "valid": False, "events": [], "reason": f"invalid kid at record {idx}", "exec_id": seen_exec_id, "count": len(events), "last_mac": expected_prev}
             if isinstance(rec_kid, str) and rec_kid:
                 verify_key = keyring.get(rec_kid)
                 if verify_key is None:
                     return {"status": "verification_error", "valid": False, "events": [], "reason": f"unknown key id {rec_kid!r} at record {idx}", "exec_id": seen_exec_id, "count": len(events), "last_mac": expected_prev}
+                mac_kid = rec_kid
             else:
                 verify_key = active_key
-            expected_mac = _compute_mac(verify_key, seq, exec_id, prev_mac, payload)
+                mac_kid = ""
+            expected_mac = _compute_mac(verify_key, seq, exec_id, prev_mac, payload, kid=mac_kid)
             if not hmac.compare_digest(mac, expected_mac):
                 return {"status": "invalid", "valid": False, "events": [], "reason": f"HMAC verification failed at record {idx}", "exec_id": seen_exec_id, "count": len(events), "last_mac": expected_prev}
             events.append(payload)

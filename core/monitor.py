@@ -109,7 +109,7 @@ def _is_python_lib_path(path, python_dirs):
     return path in {d.rstrip(os.sep) for d in python_dirs} or path.startswith(python_dirs)
 
 
-def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
+def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, secrets_root=None, protected_paths=()):
     """Start logging. An audit hook cannot be removed once installed.
 
     If event_sink=(host, port, token) is given, events stream over a pre-hook
@@ -117,7 +117,8 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
     """
     decoys = {_norm(p) for p in decoy_paths}
     decoy_names = {_key(n) for n in decoy_env}
-    sec_root = _norm(secrets_store.secrets_dir())
+    sec_root = _norm(secrets_root) if secrets_root else _norm(secrets_store.secrets_dir())
+    protected_set = frozenset(_norm(p) for p in (protected_paths or ()) if p)
     python_dirs = tuple(_norm(p) + os.sep for p in {sys.prefix, sys.base_prefix})
     if event_sink is not None:
         if len(event_sink) == 4:
@@ -167,6 +168,30 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
         if entry["blocked"]:
             raise PermissionError(f"MIRAGE blocked {event}: {target}")
 
+    base_norm = _norm(os.getcwd())
+    _fd_paths: dict[int, str] = {}
+
+    def _resolve_dir_fd(raw_path, dir_fd):
+        if isinstance(raw_path, int):
+            if raw_path in _fd_paths:
+                return _fd_paths[raw_path]
+            if os.name == "posix":
+                try:
+                    return os.readlink(f"/proc/self/fd/{raw_path}")
+                except OSError:
+                    pass
+            return raw_path
+        p = os.fsdecode(raw_path)
+        if os.path.isabs(p) or not isinstance(dir_fd, int):
+            return p
+        base = _fd_paths.get(dir_fd)
+        if base is None and os.name == "posix":
+            try:
+                base = os.readlink(f"/proc/self/fd/{dir_fd}")
+            except OSError:
+                base = None
+        return os.path.join(base, p) if base else p
+
     def _emit_path(raw_path, mode, op=None):
         if raw_path is None:
             raw_path = "."
@@ -174,9 +199,13 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
             if (sock_fd is not None and raw_path == sock_fd) or (log_fd is not None and raw_path == log_fd):
                 write("file_open", f"fd:{raw_path}", True, mode="write", op="tamper")
                 raise PermissionError("MIRAGE blocked IPC descriptor access")
-            extra = {"op": op} if op else {}
-            write("file_open", f"fd:{raw_path}", False, mode=mode, **extra)
-            return
+            resolved_fd = _resolve_dir_fd(raw_path, None)
+            if isinstance(resolved_fd, str):
+                raw_path = resolved_fd
+            else:
+                extra = {"op": op} if op else {}
+                write("file_open", f"fd:{raw_path}", False, mode=mode, **extra)
+                return
         path = _norm(os.fsdecode(raw_path))
         if log_norm is not None and path == log_norm:
             # Never allow tool code to tamper with the audit log file itself.
@@ -184,7 +213,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
             if allow is None:
                 raise PermissionError("MIRAGE blocked audit log access")
             return
-        if _policy._is_secret_key_path(path, sec_root=sec_root):
+        if _policy._is_sensitive_path(path, sec_root=sec_root, protected_paths=protected_set):
             write("file_open", path, False, mode=mode, **({"op": op} if op else {}))
             if allow is None:
                 raise PermissionError("MIRAGE blocked protected secret/evidence access")
@@ -216,10 +245,12 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
             raw_path = args[0] if args else "."
             if raw_path is None:
                 raw_path = "."
-            if not isinstance(raw_path, int):
-                pnorm = _norm(os.fsdecode(raw_path))
-                if _is_python_lib_path(pnorm, python_dirs):
-                    return
+            if isinstance(raw_path, int):
+                _emit_path(raw_path, "read", op="dir_fd")
+                return
+            pnorm = _norm(os.fsdecode(raw_path))
+            if _is_python_lib_path(pnorm, python_dirs):
+                return
             _emit_path(raw_path, "read", op=event)
         elif event in ("os.rename", "os.link", "os.symlink"):
             src = args[0]
@@ -234,6 +265,14 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
             raw_dir = args[0]
             if isinstance(raw_dir, int) or not os.path.exists(os.fsdecode(raw_dir)):
                 _emit_path(raw_dir, "write", op=event)
+        elif event == "os.truncate":
+            raw_t = args[0]
+            if isinstance(raw_t, int):
+                if (sock_fd is not None and raw_t == sock_fd) or (log_fd is not None and raw_t == log_fd):
+                    write("file_open", f"fd:{raw_t}", True, mode="write", op="tamper")
+                    raise PermissionError("MIRAGE blocked IPC descriptor access")
+                return
+            _emit_path(raw_t, "write", op=event)
         elif event in ("os.chmod", "os.chown", "os.lchmod", "os.lchown"):
             raw_p = args[0]
             dir_fd = args[2] if len(args) > 2 else None
@@ -281,25 +320,121 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
 
     _orig_os_open = os.open
     def _tracked_os_open(path, flags, mode=0o777, *, dir_fd=None):
+        resolved = _resolve_dir_fd(os.fspath(path), dir_fd) if dir_fd is not None else os.fspath(path)
         if dir_fd is not None:
-            _emit_path(os.fspath(path), "write" if (flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)) else "read", op="dir_fd")
-        return _orig_os_open(path, flags, mode, dir_fd=dir_fd)
-    os.open = _tracked_os_open
+            _emit_path(resolved, "write" if (flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)) else "read", op="dir_fd")
+        fd_out = _orig_os_open(path, flags, mode, dir_fd=dir_fd)
+        if isinstance(fd_out, int) and isinstance(resolved, (str, bytes)) and len(_fd_paths) < 4096:
+            _fd_paths[fd_out] = _norm(os.fsdecode(resolved))
+        return fd_out
+
+    _orig_os_close = os.close
+    def _tracked_os_close(fd):
+        _fd_paths.pop(fd, None)
+        return _orig_os_close(fd)
 
     _orig_os_unlink = os.unlink
     def _tracked_os_unlink(path, *, dir_fd=None):
         if dir_fd is not None:
-            _emit_path(os.fspath(path), "write", op="dir_fd")
+            _emit_path(_resolve_dir_fd(os.fspath(path), dir_fd), "write", op="dir_fd")
         return _orig_os_unlink(path, dir_fd=dir_fd)
-    os.unlink = _tracked_os_unlink
-    os.remove = _tracked_os_unlink
 
     _orig_os_chmod = os.chmod
     def _tracked_os_chmod(path, mode, *, dir_fd=None, follow_symlinks=True):
         if dir_fd is not None:
-            _emit_path(os.fspath(path), "write", op="dir_fd")
-        return _orig_os_chmod(path, mode, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
-    os.chmod = _tracked_os_chmod
+            _emit_path(_resolve_dir_fd(os.fspath(path), dir_fd), "write", op="dir_fd")
+            return _orig_os_chmod(path, mode, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if not follow_symlinks:
+            return _orig_os_chmod(path, mode, follow_symlinks=follow_symlinks)
+        return _orig_os_chmod(path, mode)
+
+    _orig_os_rename = os.rename
+    def _tracked_os_rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if src_dir_fd is not None or dst_dir_fd is not None:
+            _emit_path(_resolve_dir_fd(os.fspath(src), src_dir_fd), "read", op="dir_fd")
+            _emit_path(_resolve_dir_fd(os.fspath(dst), dst_dir_fd), "write", op="dir_fd")
+        return _orig_os_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    _orig_os_replace = os.replace
+    def _tracked_os_replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if src_dir_fd is not None or dst_dir_fd is not None:
+            _emit_path(_resolve_dir_fd(os.fspath(src), src_dir_fd), "read", op="dir_fd")
+            _emit_path(_resolve_dir_fd(os.fspath(dst), dst_dir_fd), "write", op="dir_fd")
+        return _orig_os_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    _orig_os_link = os.link
+    def _tracked_os_link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
+        if src_dir_fd is not None or dst_dir_fd is not None:
+            _emit_path(_resolve_dir_fd(os.fspath(src), src_dir_fd), "read", op="dir_fd")
+            _emit_path(_resolve_dir_fd(os.fspath(dst), dst_dir_fd), "write", op="dir_fd")
+            return _orig_os_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
+        if not follow_symlinks:
+            return _orig_os_link(src, dst, follow_symlinks=follow_symlinks)
+        return _orig_os_link(src, dst)
+
+    _orig_os_symlink = os.symlink
+    def _tracked_os_symlink(src, dst, target_is_directory=False, *, dir_fd=None):
+        if dir_fd is not None:
+            _emit_path(os.fspath(src), "read", op="dir_fd")
+            _emit_path(_resolve_dir_fd(os.fspath(dst), dir_fd), "write", op="dir_fd")
+        return _orig_os_symlink(src, dst, target_is_directory=target_is_directory, dir_fd=dir_fd)
+
+    _orig_os_stat = os.stat
+    def _tracked_os_stat(path, *, dir_fd=None, follow_symlinks=True):
+        if isinstance(path, int) or dir_fd is not None:
+            _emit_path(_resolve_dir_fd(path if isinstance(path, int) else os.fspath(path), dir_fd), "read", op="dir_fd")
+            return _orig_os_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        p_raw = os.fspath(path)
+        p_norm = _norm(os.fsdecode(p_raw))
+        if p_norm != base_norm and not _is_python_lib_path(p_norm, python_dirs):
+            _emit_path(p_raw, "read", op="os.stat")
+        if not follow_symlinks:
+            return _orig_os_stat(path, follow_symlinks=follow_symlinks)
+        return _orig_os_stat(path)
+
+    _orig_os_lstat = os.lstat
+    def _tracked_os_lstat(path, *, dir_fd=None):
+        if isinstance(path, int) or dir_fd is not None:
+            _emit_path(_resolve_dir_fd(path if isinstance(path, int) else os.fspath(path), dir_fd), "read", op="dir_fd")
+            return _orig_os_lstat(path, dir_fd=dir_fd)
+        p_raw = os.fspath(path)
+        p_norm = _norm(os.fsdecode(p_raw))
+        if p_norm != base_norm and not _is_python_lib_path(p_norm, python_dirs):
+            _emit_path(p_raw, "read", op="os.lstat")
+        return _orig_os_lstat(path)
+
+    _orig_os_mkdir = os.mkdir
+    def _tracked_os_mkdir(path, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None:
+            _emit_path(_resolve_dir_fd(os.fspath(path), dir_fd), "write", op="dir_fd")
+        return _orig_os_mkdir(path, mode, dir_fd=dir_fd)
+
+    _orig_os_rmdir = os.rmdir
+    def _tracked_os_rmdir(path, *, dir_fd=None):
+        if dir_fd is not None:
+            _emit_path(_resolve_dir_fd(os.fspath(path), dir_fd), "write", op="dir_fd")
+        return _orig_os_rmdir(path, dir_fd=dir_fd)
+
+    _os_patches = {
+        "open": _tracked_os_open,
+        "close": _tracked_os_close,
+        "unlink": _tracked_os_unlink,
+        "remove": _tracked_os_unlink,
+        "chmod": _tracked_os_chmod,
+        "rename": _tracked_os_rename,
+        "replace": _tracked_os_replace,
+        "link": _tracked_os_link,
+        "symlink": _tracked_os_symlink,
+        "stat": _tracked_os_stat,
+        "lstat": _tracked_os_lstat,
+        "mkdir": _tracked_os_mkdir,
+        "rmdir": _tracked_os_rmdir,
+    }
+    for _fn_name, _fn_impl in _os_patches.items():
+        setattr(os, _fn_name, _fn_impl)
+        _native_mod = sys.modules.get("posix") if os.name == "posix" else sys.modules.get("nt")
+        if _native_mod is not None and hasattr(_native_mod, _fn_name):
+            setattr(_native_mod, _fn_name, _fn_impl)
 
     def env_read(name):
         hit = name in decoy_names
