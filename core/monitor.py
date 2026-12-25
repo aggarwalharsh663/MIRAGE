@@ -187,6 +187,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
             _exit_monitor(was)
 
     base_norm = _norm_safe(os.getcwd())
+    data_dir_norm = _norm_safe(os.path.join(base_norm, "data"))
     _fd_paths: dict[int, str] = {}
     _orig_os_readlink = getattr(os, "readlink", None)
 
@@ -471,7 +472,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
             else:
                 p_raw = os.fspath(path)
                 p_norm = _norm_safe(os.fsdecode(p_raw))
-                if p_norm != base_norm and not _is_python_lib_path(p_norm, python_dirs):
+                if p_norm not in (base_norm, data_dir_norm) and not _is_python_lib_path(p_norm, python_dirs):
                     _emit_path(p_raw, "read", op="os.stat")
         finally:
             _exit_monitor(was)
@@ -492,7 +493,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
             else:
                 p_raw = os.fspath(path)
                 p_norm = _norm_safe(os.fsdecode(p_raw))
-                if p_norm != base_norm and not _is_python_lib_path(p_norm, python_dirs):
+                if p_norm not in (base_norm, data_dir_norm) and not _is_python_lib_path(p_norm, python_dirs):
                     _emit_path(p_raw, "read", op="os.lstat")
         finally:
             _exit_monitor(was)

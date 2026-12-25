@@ -7,10 +7,15 @@ from mirage import sandbox
 
 
 def _docker_available() -> bool:
+    import subprocess
     try:
         sandbox._ensure_docker_ready()
-        return True
-    except sandbox.DockerUnavailableError:
+        res = subprocess.run(
+            ["docker", "info", "--format", "{{.OSType}}"],
+            capture_output=True, text=True, timeout=10,
+        )
+        return res.returncode == 0 and res.stdout.strip().lower() == "linux"
+    except (sandbox.DockerUnavailableError, OSError, subprocess.SubprocessError):
         return False
 
 

@@ -331,6 +331,11 @@ def check(event, policy):
         if target_norm.endswith((".py", ".pyc")) and inside(target_norm, policy["tool_folder"]):
             return None
     for claim in policy["files"]:
-        if claim["access"] == mode and claim["path"] and inside(target_norm, norm(BASE_DIR / claim["path"])):
+        if not claim["path"]:
+            continue
+        claim_norm = norm(BASE_DIR / claim["path"])
+        if claim["access"] == mode and inside(target_norm, claim_norm):
+            return None
+        if event.get("op") in ("os.stat", "os.lstat") and claim["access"] == "write" and inside(target_norm, claim_norm):
             return None
     return f"file_{mode}", target
