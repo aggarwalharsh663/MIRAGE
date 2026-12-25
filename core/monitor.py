@@ -125,7 +125,9 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
             host, port, sink_token = event_sink
             exec_id = ""
         sock = socket.create_connection((host, int(port)), timeout=5)
+        sock.set_inheritable(False)
         sock_fd = sock.fileno()
+        log_fd = None
         log = sock.makefile("w", encoding="utf-8", buffering=1)
         log.write(sink_token + "\n")
         log.flush()
@@ -139,6 +141,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
         exec_id = ""
         log_norm = _norm(log_path)
         log = open(log_path, "a", encoding="utf-8")  # opened BEFORE the hook, so not logged
+        log_fd = log.fileno() if hasattr(log, "fileno") else None
 
     def write(event, target, decoy=False, **extra):
         nonlocal ipc_seq
@@ -167,7 +170,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
         if raw_path is None:
             raw_path = "."
         if isinstance(raw_path, int):
-            if sock_fd is not None and raw_path == sock_fd:
+            if (sock_fd is not None and raw_path == sock_fd) or (log_fd is not None and raw_path == log_fd):
                 write("file_open", f"fd:{raw_path}", True, mode="write", op="tamper")
                 raise PermissionError("MIRAGE blocked IPC descriptor access")
             extra = {"op": op} if op else {}
@@ -187,7 +190,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
         if event == "open":
             path, mode, flags = args
             if isinstance(path, int):
-                if sock_fd is not None and path == sock_fd:
+                if (sock_fd is not None and path == sock_fd) or (log_fd is not None and path == log_fd):
                     write("file_open", f"fd:{path}", True, mode="write", op="tamper")
                     raise PermissionError("MIRAGE blocked IPC descriptor access")
                 if path > 2:

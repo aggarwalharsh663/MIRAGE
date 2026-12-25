@@ -111,12 +111,28 @@ def _find_posix_cgroup_parent() -> Path | None:
     return None
 
 
+def _posix_pid_starttime(pid: int) -> str | None:
+    """Return /proc/<pid>/stat starttime token (field 22) to guard against PID reuse."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rparen = stat.rfind(")")
+        if rparen == -1:
+            return None
+        fields = stat[rparen + 2:].split()
+        if len(fields) >= 20:
+            return fields[19]
+    except OSError:
+        return None
+    return None
+
+
 def _posix_descendant_pids(root_pid: int, tree_marker: str = "") -> set[int]:
-    """Enumerate live descendant PIDs via /proc (PPID walk + _MIRAGE_TREE_ID marker) or ps."""
+    """Enumerate live (non-zombie) descendant PIDs via /proc (PPID walk + _MIRAGE_TREE_ID marker) or ps."""
     found: set[int] = set()
     proc_root = Path("/proc")
     if proc_root.is_dir():
         ppid_map: dict[int, int] = {}
+        zombies: set[int] = set()
         for entry in proc_root.iterdir():
             if not entry.name.isdigit():
                 continue
@@ -127,6 +143,9 @@ def _posix_descendant_pids(root_pid: int, tree_marker: str = "") -> set[int]:
                 if rparen != -1:
                     fields = stat[rparen + 2:].split()
                     if len(fields) >= 2:
+                        if fields[0] == "Z":
+                            zombies.add(pid)
+                            continue
                         ppid_map[pid] = int(fields[1])
                 if tree_marker:
                     env_bytes = (entry / "environ").read_bytes()
@@ -139,6 +158,7 @@ def _posix_descendant_pids(root_pid: int, tree_marker: str = "") -> set[int]:
             nxt = {p for p, pp in ppid_map.items() if pp in frontier and p not in found}
             found |= nxt
             frontier = nxt
+        found -= zombies
         found.discard(root_pid)
         return found
     try:
@@ -167,11 +187,13 @@ class ProcessTree:
         self.tree_id = tree_id
         self.status: str = "init"
         self.containment_mode: str = CONTAINMENT_UNAVAILABLE
+        self.containment_guarantee: str = "none"
         self._contained: bool = False
         self._job: int | None = None
         self._pgid: int | None = None
         self._cgroup_dir: Path | None = None
         self._tracked_pids: set[int] = set()
+        self._tracked_starttimes: dict[int, str] = {}
         self._closed = False
         self._active_limit = active_process_limit
 
@@ -192,6 +214,7 @@ class ProcessTree:
                 raise OSError(err, "SetInformationJobObject failed")
             self._job = job
             self.containment_mode = "win32_job_object"
+            self.containment_guarantee = "kernel_job_object"
         else:
             cg_parent = _find_posix_cgroup_parent()
             if cg_parent is not None and tree_id:
@@ -200,10 +223,12 @@ class ProcessTree:
                     cg_dir.mkdir(exist_ok=True)
                     self._cgroup_dir = cg_dir
                     self.containment_mode = "cgroup_v2"
+                    self.containment_guarantee = "kernel_cgroup_v2"
                 except OSError:
                     self._cgroup_dir = None
             if self._cgroup_dir is None:
                 self.containment_mode = "posix_pgid_tree_scan"
+                self.containment_guarantee = "best_effort_posix_scan"
 
     def popen_kwargs(self) -> dict[str, Any]:
         """Return platform-specific Popen keyword arguments to isolate the process tree."""
@@ -221,13 +246,18 @@ class ProcessTree:
                     if proc.poll() is None:
                         self._contained = False
                         self.containment_mode = CONTAINMENT_UNAVAILABLE
+                        self.containment_guarantee = "none"
                         raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject failed")
                 self._contained = True
             else:
                 self._contained = False
+                self.containment_guarantee = "none"
         else:
             self._pgid = proc.pid
             self._tracked_pids.add(proc.pid)
+            st = _posix_pid_starttime(proc.pid)
+            if st is not None:
+                self._tracked_starttimes[proc.pid] = st
             if self._cgroup_dir is not None:
                 try:
                     (self._cgroup_dir / "cgroup.procs").write_text(str(proc.pid), encoding="utf-8")
@@ -236,6 +266,7 @@ class ProcessTree:
                 except OSError:
                     self._cgroup_dir = None
                     self.containment_mode = "posix_pgid_tree_scan"
+                    self.containment_guarantee = "best_effort_posix_scan"
             self._contained = True
 
     def active_count(self) -> int:
@@ -265,11 +296,22 @@ class ProcessTree:
             except PermissionError:
                 alive += 1
         if self.proc is not None:
-            self._tracked_pids |= _posix_descendant_pids(self.proc.pid, self.tree_id)
+            for dpid in _posix_descendant_pids(self.proc.pid, self.tree_id):
+                self._tracked_pids.add(dpid)
+                if dpid not in self._tracked_starttimes:
+                    st = _posix_pid_starttime(dpid)
+                    if st is not None:
+                        self._tracked_starttimes[dpid] = st
         for pid in list(self._tracked_pids):
             if pid == (self.proc.pid if self.proc else None) and self.proc and self.proc.poll() is not None:
                 self._tracked_pids.discard(pid)
                 continue
+            expected_st = self._tracked_starttimes.get(pid)
+            if expected_st is not None:
+                cur_st = _posix_pid_starttime(pid)
+                if cur_st is not None and cur_st != expected_st:
+                    self._tracked_pids.discard(pid)
+                    continue
             try:
                 os.kill(pid, 0)
                 alive += 1
@@ -295,6 +337,7 @@ class ProcessTree:
                 "tree_terminated": False,
                 "remaining": self.active_count(),
                 "containment_mode": self.containment_mode,
+                "containment_guarantee": self.containment_guarantee,
             }
 
         self.status = TERMINATION_IN_PROGRESS
@@ -400,6 +443,7 @@ class ProcessTree:
             "tree_terminated": remaining == 0,
             "remaining": remaining,
             "containment_mode": self.containment_mode,
+            "containment_guarantee": self.containment_guarantee,
         }
 
     def close(self) -> None:

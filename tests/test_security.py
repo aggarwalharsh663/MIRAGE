@@ -1088,13 +1088,18 @@ class SecurityTests(unittest.TestCase):
             401,
         )
 
-        # 2. Read-only bearer token cannot bootstrap an execute/reset session
+        # 2. Read-only bearer token exchanged for a session remains strictly read-only (cannot execute/reset)
         read_tok = api_security.issue_token("reader", ("read",))
+        r_ro = anon.post("/api/auth/session", json={"token": read_tok},
+                         headers={"Origin": "http://127.0.0.1:8000"})
+        self.assertEqual(r_ro.status_code, 200)
+        self.assertEqual(r_ro.json()["scopes"], ["read"])
+        ro_csrf = r_ro.json()["csrf_token"]
         self.assertEqual(
-            anon.post("/api/auth/session", json={"token": read_tok},
-                      headers={"Origin": "http://127.0.0.1:8000"}).status_code,
-            401,
+            anon.post("/api/reset", json={}, headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": ro_csrf}).status_code,
+            403,
         )
+        anon.cookies.clear()
 
         # 3. DNS rebinding probe: Host=evil.example + Origin=http://evil.example -> 403 everywhere
         for method, path, body in (
@@ -1593,6 +1598,506 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(granted["env"], ["APP_MODE"])
         with self.assertRaises(capabilities.PolicyDeniedError):
             policy.validate_manifest({"name": "esc", "claimed_permissions": ["env_read:FAKE_DB_PASSWORD"]}, "tools/calculator", trusted_policy=ceiling)
+
+    def test_readonly_token_cannot_escalate_to_full_session_or_reset(self):
+        """Regression: read-only MIRAGE_API_TOKEN or mirage_tok must never escalate to execute/reset."""
+        import concurrent.futures
+
+        counter = config.BASE_DIR / "data" / "run_counter.txt"
+        old_c = counter.read_text(encoding="utf-8") if counter.exists() else None
+        self.addCleanup(lambda: counter.write_text(old_c, encoding="utf-8") if old_c is not None else counter.unlink(missing_ok=True))
+        counter.parent.mkdir(parents=True, exist_ok=True)
+        counter.write_text("9", encoding="utf-8")
+
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
+
+        # 1. Original exploit: MIRAGE_API_TOKEN with MIRAGE_API_SCOPES="read" -> session stays read-only, reset -> 403
+        with patch.dict(os.environ, {"MIRAGE_API_TOKEN": "ro-api-secret-99", "MIRAGE_API_SCOPES": "read"}):
+            r_sess = client.post("/api/auth/session", json={"token": "ro-api-secret-99"}, headers={"Origin": "http://127.0.0.1:8000"})
+            self.assertEqual(r_sess.status_code, 200)
+            self.assertEqual(r_sess.json()["scopes"], ["read"])
+            csrf = r_sess.json()["csrf_token"]
+            self.assertEqual(client.get("/api/tools").status_code, 200)
+            for ep, payload in (
+                ("/api/reset", {}),
+                ("/api/monitor", {"tool_dir": "tools/calculator", "args": {}, "block": False}),
+                ("/api/hunt", {"tool_dir": "tools/calculator", "args": {}}),
+                ("/api/audit", {"tool_dir": "tests/fixtures/env_probe", "grants": {}, "mode": "local"}),
+            ):
+                r_deny = client.post(ep, json=payload, headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": csrf})
+                self.assertEqual(r_deny.status_code, 403, f"expected 403 on {ep} with read-only session")
+            self.assertEqual(counter.read_text(encoding="utf-8"), "9")
+            client.cookies.clear()
+
+        # 2. Signed execute+reset token cannot escalate to audit
+        exec_reset_tok = api_security.issue_token("ops", ("execute", "reset"))
+        r_ops = client.post("/api/auth/session", json={"token": exec_reset_tok}, headers={"Origin": "http://127.0.0.1:8000"})
+        self.assertEqual(r_ops.status_code, 200)
+        self.assertEqual(r_ops.json()["scopes"], ["execute", "reset"])
+        ops_csrf = r_ops.json()["csrf_token"]
+        self.assertEqual(
+            client.post(
+                "/api/audit",
+                json={"tool_dir": "tests/fixtures/env_probe", "grants": {}, "mode": "local"},
+                headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": ops_csrf},
+            ).status_code,
+            403,
+        )
+        client.cookies.clear()
+
+        # 3. Missing/unknown scopes rejected at issuance and verification
+        with self.assertRaises(ValueError):
+            api_security.issue_token("bad", [])
+        with self.assertRaises(ValueError):
+            api_security.issue_token("bad", ["admin"])
+        crafted_unknown = "mirage_tok." + api_security._sign_payload({"typ": "bearer", "sub": "x", "scopes": ["admin"], "exp": 9999999999})
+        self.assertIsNone(api_security.verify_bearer_token(crafted_unknown))
+        self.assertEqual(client.get("/api/tools", headers={"Authorization": f"Bearer {crafted_unknown}"}).status_code, 401)
+
+        # 4. Client-supplied scopes/role/admin fields in /api/auth/session rejected (422)
+        self.assertEqual(
+            client.post(
+                "/api/auth/session",
+                json={"token": api_security.get_launch_token(), "scopes": ["admin", "reset"], "role": "admin"},
+                headers={"Origin": "http://127.0.0.1:8000"},
+            ).status_code,
+            422,
+        )
+
+        # 5. Revoked bearer token & token type confusion rejected (401)
+        rev_tok = api_security.issue_token("rev", ("read", "reset"))
+        rev_payload = api_security.verify_bearer_token(rev_tok)
+        api_security.revoke_token(rev_payload["jti"])
+        self.assertEqual(client.post("/api/reset", json={}, headers={"Authorization": f"Bearer {rev_tok}"}).status_code, 401)
+
+        sess_cookie, _ = api_security.issue_session(scopes=("read",), host="127.0.0.1:8000")
+        self.assertEqual(client.get("/api/tools", headers={"Authorization": f"Bearer {sess_cookie}"}).status_code, 401)
+
+        # 6. Concurrent read-only session exchanges never gain privileged scopes
+        ro_tok = api_security.issue_token("ro-conc", ("read",))
+
+        def _exchange(_i):
+            c_local = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
+            r = c_local.post("/api/auth/session", json={"token": ro_tok}, headers={"Origin": "http://127.0.0.1:8000"})
+            return r.status_code, r.json().get("scopes")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(_exchange, range(6)))
+        for st, sc in results:
+            self.assertEqual((st, sc), (200, ["read"]))
+
+        # 7. Counter still untouched
+        self.assertEqual(counter.read_text(encoding="utf-8"), "9")
+
+    def test_manual_uvicorn_operator_token_provisioning_rotation_revocation_and_races(self):
+        """Manual Uvicorn launch: file-backed operator token provisioning, restart, rotation, revocation, and logs."""
+        import concurrent.futures
+        import httpx
+        import subprocess
+        import sys
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_file = Path(tmp) / ".operator_token"
+            with patch.dict(os.environ, {
+                "MIRAGE_LAUNCH_TOKEN": "",
+                "MIRAGE_API_TOKEN": "",
+                "MIRAGE_SESSION_SECRET": "manual-uvicorn-session-secret-01",
+                "MIRAGE_OPERATOR_TOKEN_FILE": str(tok_file),
+            }):
+                # 1. Unconfigured state reports unconfigured and never leaks or grants anonymous access
+                st0 = api_security.startup_auth_status()
+                self.assertFalse(st0["configured"])
+                self.assertEqual(st0["mode"], "unconfigured")
+
+                # 2. Concurrent provisioning race -> exactly 1 creates, all see the same valid token
+                with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                    res_list = list(pool.map(
+                        lambda _i: api_security.provision_operator_token(token_file=tok_file),
+                        range(6),
+                    ))
+                self.assertEqual(sum(1 for r in res_list if r["created"]), 1)
+                tokens = {r["token"] for r in res_list}
+                self.assertEqual(len(tokens), 1)
+                prov_tok = next(iter(tokens))
+
+                # 3. Subsequent provision reuses existing valid credential
+                reused = api_security.provision_operator_token(token_file=tok_file)
+                self.assertFalse(reused["created"])
+                self.assertEqual(reused["token"], prov_tok)
+
+                st1 = api_security.startup_auth_status()
+                self.assertTrue(st1["configured"])
+                self.assertEqual(st1["mode"], "file_token")
+                self.assertNotIn(prov_tok, json.dumps(st1))
+
+                # 4. Read-only provisioned token cannot reset (403)
+                ro_file = Path(tmp) / ".ro_operator_token"
+                ro_info = api_security.provision_operator_token(scopes=("read",), token_file=ro_file)
+                c_ro = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
+                r_ro_sess = c_ro.post("/api/auth/session", json={"token": ro_info["token"]}, headers={"Origin": "http://127.0.0.1:8000"})
+                self.assertEqual(r_ro_sess.status_code, 200)
+                self.assertEqual(r_ro_sess.json()["scopes"], ["read"])
+                self.assertEqual(
+                    c_ro.post("/api/reset", json={}, headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": r_ro_sess.json()["csrf_token"]}).status_code,
+                    403,
+                )
+
+                # 5. Rotation revokes old token and issues a fresh one; revocation deletes & invalidates
+                rot = api_security.rotate_operator_token(token_file=tok_file)
+                self.assertNotEqual(rot["token"], prov_tok)
+                self.assertIsNone(api_security.verify_bearer_token(prov_tok))
+                self.assertIsNotNone(api_security.verify_bearer_token(rot["token"]))
+                self.assertTrue(api_security.revoke_operator_token(token_file=tok_file))
+                self.assertFalse(tok_file.exists())
+                self.assertIsNone(api_security.verify_bearer_token(rot["token"]))
+
+                # 6. Live manual Uvicorn launch + restart with same provisioned token
+                import socket
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", 0))
+                    port = s.getsockname()[1]
+
+                live_info = api_security.provision_operator_token(token_file=tok_file)
+                live_tok = live_info["token"]
+                env = {
+                    **os.environ,
+                    "MIRAGE_LAUNCH_TOKEN": "",
+                    "MIRAGE_API_TOKEN": "",
+                    "MIRAGE_SESSION_SECRET": "manual-uvicorn-session-secret-01",
+                    "MIRAGE_OPERATOR_TOKEN_FILE": str(tok_file),
+                    "MIRAGE_ALLOWED_HOSTS": f"127.0.0.1:{port}",
+                    "MIRAGE_ALLOWED_ORIGINS": f"http://127.0.0.1:{port}",
+                }
+                for _attempt in range(2):
+                    srv = subprocess.Popen(
+                        [sys.executable, "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", str(port)],
+                        cwd=config.BASE_DIR, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    )
+                    try:
+                        rh = None
+                        for _ in range(40):
+                            try:
+                                rh = httpx.get(f"http://127.0.0.1:{port}/health", timeout=1)
+                                if rh.status_code == 200:
+                                    break
+                            except Exception:
+                                time.sleep(0.2)
+                        self.assertIsNotNone(rh)
+                        self.assertEqual(rh.status_code, 200)
+                        hc = httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=5)
+                        try:
+                            # Anonymous & invalid token rejected; DNS rebinding rejected
+                            self.assertEqual(hc.post("/api/reset", json={}, headers={"Origin": f"http://127.0.0.1:{port}"}).status_code, 401)
+                            self.assertEqual(hc.post("/api/auth/session", json={"token": "wrong"}, headers={"Origin": f"http://127.0.0.1:{port}"}).status_code, 401)
+                            self.assertEqual(hc.get("/", headers={"Host": "evil.example", "Origin": "http://evil.example"}).status_code, 403)
+                            # Valid provisioned token authenticates & runs calculator
+                            ra = hc.post("/api/auth/session", json={"token": live_tok}, headers={"Origin": f"http://127.0.0.1:{port}"})
+                            self.assertEqual(ra.status_code, 200)
+                            csrf = ra.json()["csrf_token"]
+                            rm = hc.post("/api/monitor", json={"tool_dir": "tools/calculator", "args": {"expression": "7*6"}, "block": False},
+                                         headers={"Origin": f"http://127.0.0.1:{port}", "X-CSRF-Token": csrf})
+                            self.assertEqual(rm.status_code, 200)
+                            self.assertEqual(rm.json()["run"]["result"], 42)
+                        finally:
+                            hc.close()
+                    finally:
+                        srv.terminate()
+                        try:
+                            out, _ = srv.communicate(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            srv.kill()
+                            out, _ = srv.communicate(timeout=5)
+                    self.assertNotIn(live_tok, out)
+                    self.assertIn("startup_auth_ready", out)
+
+    def test_h4_persistent_key_rotation_resume_oversized_and_verification_states(self):
+        """H4: key survives restart, all 5 verifier states work, oversized/missing metadata fail closed, rotation & concurrent runs isolate chains."""
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            key_file = tmp_dir / ".evidence_key"
+            log_path = tmp_dir / "persist.jsonl"
+            env = {k: v for k, v in os.environ.items() if k != "MIRAGE_EVIDENCE_KEY"}
+            env["MIRAGE_EVIDENCE_KEY_FILE"] = str(key_file)
+
+            # 1. Application restart: write without MIRAGE_EVIDENCE_KEY, verify in fresh Python process
+            with patch.dict(os.environ, env, clear=True):
+                old_cached = evidence._CACHED_FILE_KEY
+                evidence._CACHED_FILE_KEY = None
+                try:
+                    w = evidence.EvidenceWriter(log_path, exec_id="exec-restart")
+                    w.append({"time": "2026-01-01T00:00:00", "event": "file_open", "target": "a", "decoy": False, "blocked": False})
+                    w.close()
+
+                    # Resume existing valid unfinalized log and finalize it
+                    w2 = evidence.EvidenceWriter(log_path, exec_id="exec-restart")
+                    w2.append({"time": "2026-01-01T00:00:01", "event": "file_open", "target": "b", "decoy": False, "blocked": False})
+                    w2.finalize()
+                    w2.close()
+                finally:
+                    evidence._CACHED_FILE_KEY = old_cached
+
+            probe_code = (
+                f"from core import evidence; "
+                f"res = evidence.verify_log_status({str(log_path)!r}, expected_exec_id='exec-restart'); "
+                f"print(res['status'], res['count'])"
+            )
+            proc = subprocess.run([sys.executable, "-c", probe_code], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(proc.stdout.strip(), "verified 3")
+
+            # 2. Safe log rotation archives finalized log and links new log
+            key = b"r" * 32
+            rot_log = tmp_dir / "active.jsonl"
+            rw = evidence.EvidenceWriter(rot_log, exec_id="exec-rot1", key=key)
+            rw.append({"time": "2026-01-01T00:00:00", "event": "file_open", "target": "x", "decoy": False, "blocked": False})
+            archive = rw.rotate(archive_dir=tmp_dir / "archive")
+            rw.finalize()
+            rw.close()
+            self.assertEqual(evidence.verify_log_status(archive, expected_exec_id="exec-rot1", key=key)["status"], "verified")
+            self.assertEqual(evidence.verify_log_status(rot_log, key=key)["status"], "verified")
+
+            # 3. Oversized record rejected by writer and verifier
+            with self.assertRaises(ValueError):
+                w_big = evidence.EvidenceWriter(tmp_dir / "big_w.jsonl", exec_id="exec-big", key=key)
+                try:
+                    w_big.append({"time": "2026-01-01T00:00:00", "event": "file_open", "target": "A" * evidence.MAX_RECORD_BYTES, "decoy": False})
+                finally:
+                    w_big.close()
+
+            oversized_log = tmp_dir / "oversized.jsonl"
+            oversized_log.write_text('{"seq":0,"exec_id":"e","prev_mac":"GENESIS","payload":{"time":"t","event":"file_open","target":"' + ("Z" * (evidence.MAX_RECORD_BYTES + 10)) + '"},"mac":"00"}\n', encoding="utf-8")
+            self.assertEqual(evidence.verify_log_status(oversized_log, key=key)["status"], "invalid")
+
+            # 4. Missing metadata & verification_error state
+            bad_meta = tmp_dir / "bad_meta.jsonl"
+            bw = evidence.EvidenceWriter(bad_meta, exec_id="exec-meta", key=key)
+            bw.append({"time": "2026-01-01T00:00:00", "event": "file_open", "target": "ok", "decoy": False})
+            bw.close()
+            lines = bad_meta.read_text(encoding="utf-8").splitlines()
+            rec = json.loads(lines[0])
+            del rec["payload"]["target"]
+            bad_meta.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+            self.assertEqual(evidence.verify_log_status(bad_meta, key=key)["status"], "invalid")
+            with self.assertRaises(evidence.EvidenceTamperedError):
+                evidence.EvidenceWriter(bad_meta, key=key)
+
+            # verification_error on invalid key type (does not crash)
+            verr = evidence.verify_log_status(rot_log, key=b"short")
+            self.assertEqual(verr["status"], "verification_error")
+            self.assertFalse(verr["valid"])
+
+        # 5. Concurrent run_tool executions create isolated evidence logs
+        results = []
+        errs = []
+
+        def _run_calc():
+            try:
+                results.append(runner.run_tool("tools/calculator", {"expression": "3+4"}))
+            except Exception as exc:
+                errs.append(exc)
+
+        ts = [threading.Thread(target=_run_calc) for _ in range(3)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(errs, [])
+        self.assertEqual(len(results), 3)
+        self.assertEqual(len({r["log"] for r in results}), 3)
+        for r in results:
+            self.assertTrue(r["evidence_verified"])
+            self.assertEqual(evidence.verify_log_status(r["log"], expected_exec_id=r["exec_id"])["status"], "verified")
+
+    def test_h5_extra_env_local_run_api_db_key_persistence_and_output_limits(self):
+        """H5: extra_env secrets, local_run stdout/stderr, API responses, persistent DB key, tools.manifest migration, and output limits."""
+        import shutil
+        import sqlite3
+        import subprocess
+        import sys
+        from core import local_run, redact
+
+        s_env = "H5CustomGrantOpaqueValue774411"
+        s_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456"
+        s_tool_legacy = "H5LegacyToolManifestSecret8822"
+
+        # 1. run_tool redacts system_secrets, pattern secrets (JWT/PEM), and sensitive keys in structured result & evidence log
+        code = (
+            "def run(args):\n"
+            "    return {'result': {'api_key': " + repr(s_env) + ", 'jwt': " + repr(s_jwt) + ", 'ok': True}}\n"
+        )
+        rep = self._run_inline_tool("_test_h5_extra_env", code)
+        self.assertTrue(rep["result"]["ok"])
+        rep_dump = json.dumps(rep)
+        self.assertNotIn(s_env, rep_dump)
+        self.assertNotIn(s_jwt, rep_dump)
+        self.assertNotIn(s_env, Path(rep["log"]).read_text(encoding="utf-8"))
+
+        # 2. API /api/audit redacts grants.env secrets from API response even for non-pattern values
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
+        with patch.dict(os.environ, {"MIRAGE_API_TOKEN": "h5-test-token", "MIRAGE_API_SCOPES": "read,execute,audit,reset"}):
+            api_res = client.post(
+                "/api/audit",
+                json={"tool_dir": "tests/fixtures/env_probe", "grants": {"env": {"FAKE_API_KEY": s_env}, "files": [], "network": []}, "mode": "local"},
+                headers={"Authorization": "Bearer h5-test-token"},
+            )
+        self.assertEqual(api_res.status_code, 200, api_res.text)
+        self.assertNotIn(s_env, api_res.text)
+
+        # 3. Output-size limit enforced by sanitize_output
+        oversized = redact.sanitize_output("X" * (redact.MAX_TEXT_CHARS + 500))
+        self.assertTrue(oversized.endswith("...[truncated]"))
+        self.assertLessEqual(len(oversized), redact.MAX_TEXT_CHARS + 32)
+
+        # 4. Persistent DB key survives restart & legacy tools.manifest migration
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            test_db = tmp_dir / "h5_persist.db"
+            db_key_file = tmp_dir / ".db_key"
+            env = {k: v for k, v in os.environ.items() if k not in ("MIRAGE_DB_KEY", "MIRAGE_SESSION_SECRET")}
+            env["MIRAGE_DB_KEY_FILE"] = str(db_key_file)
+            with patch.dict(os.environ, env, clear=True):
+                old_cached = db._CACHED_DB_KEY
+                db._CACHED_DB_KEY = None
+                try:
+                    with patch.object(db, "DB_PATH", test_db):
+                        tid = db.save_tool("tools/calculator", {"name": "calc", "api_key": s_tool_legacy})
+                        rid = db.save_run(tid, {"expr": "1+1"}, {"result": {"secret": s_env, "val": 2}, "error": None, "events": []})
+                        # Insert unredacted legacy tools.manifest directly
+                        con = sqlite3.connect(test_db)
+                        con.execute("UPDATE tools SET manifest = ? WHERE id = ?", (json.dumps({"api_key": s_tool_legacy}), tid))
+                        con.commit()
+                        con.close()
+
+                        mig = db.migrate_plaintext_records()
+                        self.assertEqual(mig["migrated_tools"], 1)
+                        self.assertTrue(mig["verified"])
+                finally:
+                    db._CACHED_DB_KEY = old_cached
+
+            # Verify decryption works in a fresh Python process using persisted .db_key
+            code_sub = (
+                "import config; from pathlib import Path; from core import db; "
+                f"config.DB_PATH = Path({str(test_db)!r}); db.DB_PATH = Path({str(test_db)!r}); "
+                f"r = db.get_run({rid}); print(r['result']['val'], r['result']['secret'])"
+            )
+            proc = subprocess.run([sys.executable, "-c", code_sub], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(proc.stdout.strip(), "2 [REDACTED]")
+
+            raw_db_bytes = test_db.read_bytes()
+            wal_p = Path(str(test_db) + "-wal")
+            wal_bytes = wal_p.read_bytes() if wal_p.exists() else b""
+            for sec in (s_env, s_tool_legacy):
+                self.assertNotIn(sec.encode("utf-8"), raw_db_bytes)
+                self.assertNotIn(sec.encode("utf-8"), wal_bytes)
+
+    def test_h6_concurrent_timeouts_normal_exit_detached_child_and_pid_reuse(self):
+        """H6: concurrent timeouts isolate containment, normal exit kills detached grandchildren, and PID reuse/zombies are handled."""
+        import shutil
+        import sys
+        import time
+        from config import BASE_DIR
+        from core import proctree
+
+        # 1. Concurrent timed-out executions with marker-writing grandchildren
+        tool_dir = BASE_DIR / "uploads" / "_test_h6_concurrent"
+        tool_dir.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(lambda: shutil.rmtree(tool_dir, ignore_errors=True))
+        marker_a = tool_dir / "marker_a.txt"
+        marker_b = tool_dir / "marker_b.txt"
+        (tool_dir / "manifest.json").write_text(json.dumps({
+            "name": "h6_conc",
+            "description": "concurrent timeout probe",
+            "claimed_permissions": [],
+        }), encoding="utf-8")
+        (tool_dir / "tool.py").write_text(
+            "import os, subprocess, sys, time, pathlib\n"
+            "def run(args):\n"
+            "    m = args.get('marker')\n"
+            "    kw = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}\n"
+            "    child = f\"import time, pathlib; time.sleep(2.0); pathlib.Path({m!r}).write_text('LEAK', encoding='utf-8')\"\n"
+            "    subprocess.Popen([sys.executable, '-c', child], **kw)\n"
+            "    time.sleep(10)\n"
+            "    return {'result': 'unexpected'}\n",
+            encoding="utf-8",
+        )
+
+        reps = []
+        errs = []
+
+        def _worker(mpath):
+            try:
+                reps.append(runner.run_tool("uploads/_test_h6_concurrent", {"marker": str(mpath)}, timeout=1))
+            except Exception as exc:
+                errs.append(exc)
+
+        t1 = threading.Thread(target=_worker, args=(marker_a,))
+        t2 = threading.Thread(target=_worker, args=(marker_b,))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        self.assertEqual(errs, [])
+        self.assertEqual(len(reps), 2)
+        for r in reps:
+            if r.get("log"):
+                self.addCleanup(lambda p=r["log"]: Path(p).unlink(missing_ok=True))
+            self.assertTrue(r["timed_out"])
+            self.assertTrue(r["tree_terminated"])
+            self.assertEqual(r["termination_status"], proctree.TREE_TERMINATED)
+            self.assertEqual(r["containment_guarantee"], "kernel_job_object" if os.name == "nt" else r["containment_guarantee"])
+        time.sleep(2.3)
+        self.assertFalse(marker_a.exists())
+        self.assertFalse(marker_b.exists())
+
+        # 2. Normal tool exit with detached grandchild + incomplete cleanup reports truthfully in evidence
+        quick_dir = BASE_DIR / "uploads" / "_test_h6_detached"
+        quick_dir.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(lambda: shutil.rmtree(quick_dir, ignore_errors=True))
+        (quick_dir / "manifest.json").write_text(json.dumps({
+            "name": "h6_detached",
+            "description": "detached grandchild probe",
+            "claimed_permissions": [],
+        }), encoding="utf-8")
+        (quick_dir / "tool.py").write_text(
+            "import os, subprocess, sys\n"
+            "def run(args):\n"
+            "    kw = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}\n"
+            "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)\n"
+            "    return {'result': 'done'}\n",
+            encoding="utf-8",
+        )
+        with patch.object(proctree.ProcessTree, "active_count", return_value=1):
+            rep_det = runner.run_tool("uploads/_test_h6_detached", {}, timeout=5)
+            if rep_det.get("log"):
+                self.addCleanup(lambda p=rep_det["log"]: Path(p).unlink(missing_ok=True))
+            self.assertFalse(rep_det["timed_out"])
+            self.assertFalse(rep_det["tree_terminated"])
+            self.assertEqual(rep_det["termination_status"], proctree.TERMINATION_INCOMPLETE)
+            self.assertTrue(any(
+                e.get("event") == "runner_control" and "cleanup:termination_incomplete:tree_terminated=False" in e.get("target", "")
+                for e in rep_det["events"]
+            ))
+
+        # 3. POSIX zombie exclusion in _posix_descendant_pids
+        with tempfile.TemporaryDirectory() as fake_proc:
+            fp = Path(fake_proc)
+            (fp / "100").mkdir()
+            (fp / "100" / "stat").write_text("100 (python) S 1 100 100 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0", encoding="utf-8")
+            (fp / "101").mkdir()
+            (fp / "101" / "stat").write_text("101 (python) Z 100 101 101 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12346 0 0", encoding="utf-8")
+            orig_path = proctree.Path
+            def _fp(arg, *a, **kw):
+                if arg == "/proc":
+                    return fp
+                if isinstance(arg, str) and arg.startswith("/proc/"):
+                    return fp / arg[len("/proc/"):]
+                return orig_path(arg, *a, **kw)
+            with patch.object(proctree, "Path", side_effect=_fp):
+                self.assertEqual(proctree._posix_descendant_pids(100), set())
+                self.assertEqual(proctree._posix_pid_starttime(100), "12345")
 
 
 if __name__ == "__main__":

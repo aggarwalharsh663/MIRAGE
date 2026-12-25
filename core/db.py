@@ -5,16 +5,23 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from config import DB_PATH
+from config import BASE_DIR, DB_PATH
 from core import redact
 
-_EPHEMERAL_DB_KEY = secrets.token_bytes(32)
+_DB_KEY_LOCK = threading.Lock()
+_CACHED_DB_KEY: bytes | None = None
 _ENC_PREFIX = "enc:v1:"
+
+
+class DatabaseCryptoError(RuntimeError):
+    """Raised when database encryption fails (fail-closed)."""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tools (
@@ -28,11 +35,49 @@ CREATE TABLE IF NOT EXISTS events (
 """
 
 
+def _db_key_path() -> Path:
+    override = os.getenv("MIRAGE_DB_KEY_FILE", "").strip()
+    if override:
+        return Path(override)
+    return BASE_DIR / "data" / ".db_key"
+
+
 def _db_key() -> bytes:
+    global _CACHED_DB_KEY
     raw = os.getenv("MIRAGE_DB_KEY", "") or os.getenv("MIRAGE_SESSION_SECRET", "")
     if raw:
         return hashlib.sha256(raw.encode("utf-8")).digest()
-    return _EPHEMERAL_DB_KEY
+    with _DB_KEY_LOCK:
+        if _CACHED_DB_KEY is not None:
+            return _CACHED_DB_KEY
+        key_path = _db_key_path()
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        if key_path.is_file():
+            data = key_path.read_text(encoding="utf-8").strip()
+            if len(data) >= 32:
+                try:
+                    _CACHED_DB_KEY = bytes.fromhex(data)
+                except ValueError:
+                    _CACHED_DB_KEY = hashlib.sha256(data.encode("utf-8")).digest()
+                return _CACHED_DB_KEY
+        new_key = secrets.token_bytes(32)
+        fd = None
+        try:
+            fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.write(fd, (new_key.hex() + "\n").encode("ascii"))
+        except FileExistsError:
+            data = key_path.read_text(encoding="utf-8").strip()
+            _CACHED_DB_KEY = bytes.fromhex(data) if len(data) == 64 else hashlib.sha256(data.encode("utf-8")).digest()
+            return _CACHED_DB_KEY
+        finally:
+            if fd is not None:
+                os.close(fd)
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
+        _CACHED_DB_KEY = new_key
+        return _CACHED_DB_KEY
 
 
 def _encrypt_text(plaintext: str | None) -> str | None:
@@ -40,9 +85,12 @@ def _encrypt_text(plaintext: str | None) -> str | None:
         return None
     if plaintext.startswith(_ENC_PREFIX):
         return plaintext
-    nonce = secrets.token_bytes(12)
-    ct = AESGCM(_db_key()).encrypt(nonce, plaintext.encode("utf-8"), None)
-    return _ENC_PREFIX + base64.urlsafe_b64encode(nonce + ct).decode("ascii")
+    try:
+        nonce = secrets.token_bytes(12)
+        ct = AESGCM(_db_key()).encrypt(nonce, plaintext.encode("utf-8"), None)
+        return _ENC_PREFIX + base64.urlsafe_b64encode(nonce + ct).decode("ascii")
+    except Exception as exc:
+        raise DatabaseCryptoError(f"database encryption failed: {type(exc).__name__}") from exc
 
 
 def _decrypt_text(stored: str | None) -> str | None:
@@ -81,11 +129,24 @@ def connect():
         con.close()
 
 
-def migrate_plaintext_records() -> dict[str, int]:
-    """Idempotently redact and encrypt any legacy plaintext rows in runs/events, then truncate WAL."""
+def migrate_plaintext_records() -> dict[str, int | bool]:
+    """Idempotently redact and encrypt any legacy plaintext rows in runs/events/tools, then truncate WAL."""
     migrated_runs = 0
     migrated_events = 0
+    migrated_tools = 0
     with connect() as con:
+        tool_rows = con.execute("SELECT id, manifest FROM tools").fetchall()
+        for trow in tool_rows:
+            man_s = trow["manifest"]
+            if isinstance(man_s, str):
+                try:
+                    clean_man = json.dumps(redact.redact_value(json.loads(man_s), redact_keys=True))
+                except Exception:
+                    clean_man = redact.redact_text(man_s)
+                if clean_man != man_s:
+                    con.execute("UPDATE tools SET manifest = ? WHERE id = ?", (clean_man, trow["id"]))
+                    migrated_tools += 1
+
         rows = con.execute("SELECT id, args, result, error FROM runs").fetchall()
         for row in rows:
             args_s, res_s, err_s = row["args"], row["result"], row["error"]
@@ -128,7 +189,24 @@ def migrate_plaintext_records() -> dict[str, int]:
         con2.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         con2.close()
-    return {"migrated_runs": migrated_runs, "migrated_events": migrated_events}
+    verified = verify_db_encryption()
+    return {
+        "migrated_runs": migrated_runs,
+        "migrated_events": migrated_events,
+        "migrated_tools": migrated_tools,
+        "verified": verified,
+    }
+
+
+def verify_db_encryption() -> bool:
+    """Verify no plaintext non-null runs columns remain unencrypted."""
+    with connect() as con:
+        rows = con.execute("SELECT args, result, error FROM runs").fetchall()
+        for row in rows:
+            for val in (row["args"], row["result"], row["error"]):
+                if val is not None and not str(val).startswith(_ENC_PREFIX):
+                    return False
+    return True
 
 
 def save_tool(path, manifest):

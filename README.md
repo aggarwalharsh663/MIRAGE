@@ -52,9 +52,11 @@ event and verdict on screen comes from a real API response, and the header chip 
 
 ```bash
 pip install -r requirements.txt
+python -m api.security provision --write-file --show   # creates 0600 data/.operator_token (or set MIRAGE_LAUNCH_TOKEN)
 python mock_server.py                                  # terminal 1: local mock server, port 9999
 python -m uvicorn api.main:app --port 8000             # terminal 2: API + UI
-# open http://127.0.0.1:8000
+# open http://127.0.0.1:8000 and paste the operator token into Local Unlock
+# rotate/revoke when done: python -m api.security rotate | revoke
 ```
 
 **Demo flow:** Reset demo → Run tool (`malicious_tools/json_prettifier`) five times

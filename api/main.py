@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from config import BASE_DIR
 from api import security as api_security
@@ -19,6 +19,15 @@ from core.runner import run_tool
 from mirage.sandbox import DockerUnavailableError
 
 app = FastAPI(title="MIRAGE")
+
+
+@app.on_event("startup")
+def _log_startup_auth_status():
+    st = api_security.startup_auth_status()
+    if st["configured"]:
+        api_security.log_security_event("startup_auth_ready", f"mode={st['mode']} scopes={','.join(st['scopes'])}")
+    else:
+        api_security.log_security_event("startup_auth_unconfigured", f"mode={st['mode']}")
 
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_ARGS_BYTES = 32 * 1024
@@ -292,17 +301,19 @@ def _validated_tool_folder(tool_dir: str) -> Path:
 
 
 class AuthSessionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     token: str
 
 
 @app.post("/api/auth/session")
 def api_auth_session(body: AuthSessionIn, request: Request):
-    """Explicitly exchange a valid operator launch/API token for a host-bound browser session."""
+    """Explicitly exchange an authorization token for a host-bound browser session without elevating scopes."""
     _check_rate_limit(request, "auth", int(os.getenv("MIRAGE_RATE_LIMIT_AUTH", "20")))
     if not api_security.is_trusted_request_origin(request, require_header=True):
         api_security.log_security_event("auth_untrusted_origin", "path=/api/auth/session")
         raise HTTPException(403, "Cross-origin or missing Origin rejected")
-    if not api_security.verify_launch_token(body.token):
+    auth_ctx = api_security.authorize_session_bootstrap(body.token)
+    if auth_ctx is None:
         api_security.log_security_event("auth_invalid_token", "path=/api/auth/session")
         raise HTTPException(401, "Invalid authorization token")
     # Revoke any pre-existing session cookie to prevent session fixation/reuse.
@@ -311,10 +322,14 @@ def api_auth_session(body: AuthSessionIn, request: Request):
     if old_payload:
         api_security.revoke_session(old_payload.get("sid"))
     valid_host = getattr(request.state, "valid_host", "")
-    cookie_val, payload = api_security.issue_session(host=valid_host)
+    cookie_val, payload = api_security.issue_session(
+        scopes=auth_ctx["scopes"],
+        sub=auth_ctx["sub"],
+        host=valid_host,
+    )
     csrf_tok = api_security.issue_csrf_token(payload["sid"])
     is_secure = request.url.scheme == "https" or os.getenv("MIRAGE_COOKIE_SECURE") == "1"
-    resp = JSONResponse(content={"authenticated": True, "csrf_token": csrf_tok})
+    resp = JSONResponse(content={"authenticated": True, "scopes": payload["scopes"], "csrf_token": csrf_tok})
     resp.set_cookie(
         key=api_security.SESSION_COOKIE_NAME,
         value=cookie_val,
@@ -447,7 +462,7 @@ def api_monitor(body: MonitorIn, request: Request):
         bool(blocking and any(e.get("blocked") for e in blocking.get("after", {}).get("events", [])))
     )
     exec_status = "blocked" if any_blocked else ("error" if run.get("error") else "completed")
-    return redact.redact_value(
+    return redact.sanitize_output(
         {"run_id": run_id, "execution_status": exec_status, "blocked": any_blocked,
          "run": run, "analysis": analysis, "rows": rows, "blocking": blocking,
          "manifest": {"name": manifest.get("name"), "description": manifest.get("description"),
@@ -467,20 +482,20 @@ def api_hunt(body: MonitorIn, request: Request):
         raise HTTPException(403, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return hunter.hunt(body.tool_dir, body.args)
+    return redact.sanitize_output(hunter.hunt(body.tool_dir, body.args), redact_keys=True)
 
 
 @app.post("/api/audit")
 def api_audit(body: AuditIn, request: Request):
     _check_rate_limit(request, "runs", int(os.getenv("MIRAGE_RATE_LIMIT_RUNS", "30")))
     _validated_tool_folder(body.tool_dir)
+    env_secrets = [v for v in (body.grants.get("env") or {}).values() if isinstance(v, str)]
     try:
         res, rep = access_audit.audit_tool(body.tool_dir, body.grants, mode=body.mode)
-        return {"result": res, "report": rep}
+        return redact.sanitize_output({"result": res, "report": rep}, env_secrets, redact_keys=True)
     except DockerUnavailableError as exc:
         raise HTTPException(503, "Docker is not running; use local mode") from exc
     except (ValueError, PermissionError) as exc:
-        env_secrets = [v for v in (body.grants.get("env") or {}).values() if isinstance(v, str)]
         raise HTTPException(400, redact.redact_text(str(exc), env_secrets)) from exc
 
 
@@ -488,12 +503,16 @@ def api_audit(body: AuditIn, request: Request):
 def api_audit_minimal(body: AuditIn, request: Request):
     _check_rate_limit(request, "runs", int(os.getenv("MIRAGE_RATE_LIMIT_RUNS", "30")))
     _validated_tool_folder(body.tool_dir)
+    env_secrets = [v for v in (body.grants.get("env") or {}).values() if isinstance(v, str)]
     try:
-        return access_audit.verify_minimal(body.tool_dir, body.grants, mode=body.mode)
+        return redact.sanitize_output(
+            access_audit.verify_minimal(body.tool_dir, body.grants, mode=body.mode),
+            env_secrets,
+            redact_keys=True,
+        )
     except DockerUnavailableError as exc:
         raise HTTPException(503, "Docker is not running; use local mode") from exc
     except (ValueError, PermissionError) as exc:
-        env_secrets = [v for v in (body.grants.get("env") or {}).values() if isinstance(v, str)]
         raise HTTPException(400, redact.redact_text(str(exc), env_secrets)) from exc
 
 
@@ -514,7 +533,7 @@ def submit_tool(body: ToolIn, request: Request):
     except (OSError, json.JSONDecodeError) as exc:
         raise HTTPException(400, "invalid manifest.json") from exc
     path = folder.relative_to(BASE_DIR.resolve()).as_posix()
-    return {"tool_id": db.save_tool(path, manifest), "path": path, "manifest": manifest}
+    return redact.sanitize_output({"tool_id": db.save_tool(path, manifest), "path": path, "manifest": manifest}, redact_keys=True)
 
 
 @app.post("/runs")
@@ -526,23 +545,23 @@ def create_run(body: RunIn, request: Request):
     api_security.resolve_approved_tool(tool["path"], allow_test_fixtures=False)
     report = run_tool(tool["path"], body.args)
     run_id = db.save_run(tool["id"], body.args, report)
-    return db.get_run(run_id)
+    return redact.sanitize_output(db.get_run(run_id), redact_keys=True)
 
 
 @app.get("/runs")
 def list_runs(request: Request):
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
-    return db.list_runs()
+    return redact.sanitize_output(db.list_runs(), redact_keys=True)
 
 
 @app.get("/runs/{run_id}")
 def get_run(run_id: int, request: Request):
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
-    return found(db.get_run(run_id))
+    return redact.sanitize_output(found(db.get_run(run_id)), redact_keys=True)
 
 
 @app.get("/runs/{run_id}/events")
 def get_events(run_id: int, request: Request):
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
     found(db.get_run(run_id))
-    return db.get_events(run_id)
+    return redact.sanitize_output(db.get_events(run_id), redact_keys=True)

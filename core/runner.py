@@ -35,13 +35,39 @@ _ALLOWED_EVENTS = frozenset({"file_open", "socket_connect", "process_create", "e
 def _normalize_event(event: dict, home_norm: str) -> dict | None:
     if not isinstance(event, dict):
         return None
-    if event.get("event") not in _ALLOWED_EVENTS:
+    ev_type = event.get("event")
+    if ev_type not in _ALLOWED_EVENTS:
         return None
-    if not isinstance(event.get("target"), str) or not isinstance(event.get("time"), str):
+    target = event.get("target")
+    ev_time = event.get("time")
+    if not isinstance(target, str) or not isinstance(ev_time, str) or len(target) > 4096:
         return None
-    out = dict(event)
-    if out["event"] == "file_open":
-        out["target"] = out["target"].replace(home_norm, "~")
+    try:
+        datetime.fromisoformat(ev_time)
+    except ValueError:
+        return None
+    decoy = event.get("decoy", False)
+    blocked = event.get("blocked", False)
+    if not isinstance(decoy, bool) or not isinstance(blocked, bool):
+        return None
+    if ev_type == "file_open":
+        target = target.replace(home_norm, "~")
+    out = {
+        "time": ev_time,
+        "event": ev_type,
+        "target": target,
+        "decoy": decoy,
+        "blocked": blocked,
+    }
+    for opt_key in ("mode", "op"):
+        if opt_key in event and event[opt_key] is not None:
+            if not isinstance(event[opt_key], str) or len(event[opt_key]) > 128:
+                return None
+            out[opt_key] = event[opt_key]
+    if "decoy_id" in event and event["decoy_id"] is not None:
+        if not isinstance(event["decoy_id"], str) or len(event["decoy_id"]) > 512:
+            return None
+        out["decoy_id"] = event["decoy_id"]
     return out
 
 
@@ -59,15 +85,16 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         policy_mod.verify_manifest_integrity(tool_file.parent, policy["manifest_sha256"])
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    log_path = LOG_DIR / f"{tool_file.parent.parent.name}.{tool_file.parent.name}.{stamp}.jsonl"
+    home = fake_env.create(home_files)
+    home_norm = os.path.normcase(os.path.realpath(home))
+    exec_id = secrets.token_urlsafe(16)
+    safe_exec = "".join(c for c in exec_id[:8] if c.isalnum() or c in "-_") or "run"
+    log_path = LOG_DIR / f"{tool_file.parent.parent.name}.{tool_file.parent.name}.{stamp}.{safe_exec}.jsonl"
 
     events = []
     pending_callbacks = []
     ev_lock = threading.Lock()
     stop_accepting = threading.Event()
-    home = fake_env.create(home_files)
-    home_norm = os.path.normcase(os.path.realpath(home))
-    exec_id = secrets.token_urlsafe(16)
     sink_token = secrets.token_hex(16)
     writer = evidence.EvidenceWriter(log_path, exec_id=exec_id)
     start_ev = {
@@ -82,86 +109,77 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.bind(("127.0.0.1", 0))
-    srv.listen(1)
+    srv.listen(4)
     srv.settimeout(timeout + 2)
     port = srv.getsockname()[1]
 
+    def _record_tamper(reason: str):
+        tamper_ev = {
+            "time": datetime.now().isoformat(),
+            "event": "runner_control",
+            "target": f"tamper:{reason}",
+            "decoy": False,
+            "blocked": True,
+        }
+        writer.append(tamper_ev)
+        with ev_lock:
+            events.append(tamper_ev)
+
     def _receive_events():
-        try:
-            conn, _ = srv.accept()
-        except OSError:
-            return
-        with conn:
-            fh = conn.makefile("r", encoding="utf-8", errors="replace")
-            auth_line = fh.readline().rstrip("\r\n")
-            if not hmac.compare_digest(auth_line, sink_token):
-                return
-            expected_ipc_seq = 0
-            ipc_key = sink_token.encode("utf-8")
+        while not stop_accepting.is_set():
             try:
-                for line in fh:
-                    if stop_accepting.is_set():
-                        break
-                    raw = line.strip()
-                    if not raw:
-                        continue
-                    try:
-                        frame = json.loads(raw)
-                    except json.JSONDecodeError:
-                        tamper_ev = {
-                            "time": datetime.now().isoformat(),
-                            "event": "runner_control",
-                            "target": "tamper:malformed_ipc_frame",
-                            "decoy": False,
-                            "blocked": True,
-                        }
-                        writer.append(tamper_ev)
-                        with ev_lock:
-                            events.append(tamper_ev)
-                        continue
-                    if (
-                        not isinstance(frame, dict)
-                        or frame.get("exec_id") != exec_id
-                        or frame.get("seq") != expected_ipc_seq
-                        or not isinstance(frame.get("event"), dict)
-                        or not isinstance(frame.get("ipc_mac"), str)
-                    ):
-                        tamper_ev = {
-                            "time": datetime.now().isoformat(),
-                            "event": "runner_control",
-                            "target": "tamper:unauthenticated_ipc_frame",
-                            "decoy": False,
-                            "blocked": True,
-                        }
-                        writer.append(tamper_ev)
-                        with ev_lock:
-                            events.append(tamper_ev)
-                        continue
-                    body_json = json.dumps(frame["event"], sort_keys=True, separators=(",", ":"))
-                    msg = f"{exec_id}:{expected_ipc_seq}:{body_json}".encode("utf-8")
-                    expected_mac = hmac.new(ipc_key, msg, hashlib.sha256).hexdigest()
-                    if not hmac.compare_digest(frame["ipc_mac"], expected_mac):
-                        tamper_ev = {
-                            "time": datetime.now().isoformat(),
-                            "event": "runner_control",
-                            "target": "tamper:ipc_mac_mismatch",
-                            "decoy": False,
-                            "blocked": True,
-                        }
-                        writer.append(tamper_ev)
-                        with ev_lock:
-                            events.append(tamper_ev)
-                        continue
-                    expected_ipc_seq += 1
-                    norm_ev = _normalize_event(frame["event"], home_norm)
-                    if norm_ev is None or stop_accepting.is_set():
-                        continue
-                    writer.append(norm_ev)
-                    with ev_lock:
-                        events.append(norm_ev)
-                        pending_callbacks.append(norm_ev)
+                conn, _ = srv.accept()
             except OSError:
-                pass
+                return
+            with conn:
+                fh = conn.makefile("r", encoding="utf-8", errors="replace")
+                auth_line = fh.readline().rstrip("\r\n")
+                if not hmac.compare_digest(auth_line, sink_token):
+                    _record_tamper("ipc_auth_failed")
+                    continue
+                expected_ipc_seq = 0
+                ipc_key = sink_token.encode("utf-8")
+                try:
+                    for line in fh:
+                        if stop_accepting.is_set():
+                            break
+                        raw = line.strip()
+                        if not raw:
+                            continue
+                        try:
+                            frame = json.loads(raw)
+                        except json.JSONDecodeError:
+                            _record_tamper("malformed_ipc_frame")
+                            continue
+                        if (
+                            not isinstance(frame, dict)
+                            or frame.get("exec_id") != exec_id
+                            or frame.get("seq") != expected_ipc_seq
+                            or not isinstance(frame.get("event"), dict)
+                            or not isinstance(frame.get("ipc_mac"), str)
+                        ):
+                            _record_tamper("unauthenticated_ipc_frame")
+                            continue
+                        body_json = json.dumps(frame["event"], sort_keys=True, separators=(",", ":"))
+                        msg = f"{exec_id}:{expected_ipc_seq}:{body_json}".encode("utf-8")
+                        expected_mac = hmac.new(ipc_key, msg, hashlib.sha256).hexdigest()
+                        if not hmac.compare_digest(frame["ipc_mac"], expected_mac):
+                            _record_tamper("ipc_mac_mismatch")
+                            continue
+                        expected_ipc_seq += 1
+                        norm_ev = _normalize_event(frame["event"], home_norm)
+                        if norm_ev is None:
+                            _record_tamper("invalid_event_schema")
+                            continue
+                        if stop_accepting.is_set():
+                            continue
+                        writer.append(norm_ev)
+                        with ev_lock:
+                            events.append(norm_ev)
+                            pending_callbacks.append(norm_ev)
+                except OSError:
+                    pass
+                return
 
     def _flush_callbacks():
         if not on_event:
@@ -180,6 +198,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
     tree_clean = True
     term_status = proctree.TREE_TERMINATED
     containment_mode = proctree.CONTAINMENT_UNAVAILABLE
+    containment_guarantee = "none"
     try:
         if clean_env:
             base = {k: os.environ[k] for k in _ENV_ALLOWLIST if k in os.environ}
@@ -195,7 +214,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             MIRAGE_EXEC_ID=exec_id,
             _MIRAGE_TREE_ID=exec_id,
         )
-        for secret_key in ("LLM_API_KEY", "MIRAGE_API_TOKEN", "MIRAGE_SESSION_SECRET", "MIRAGE_EVIDENCE_KEY", "MIRAGE_DB_KEY", "MIRAGE_LAUNCH_TOKEN"):
+        for secret_key in ("LLM_API_KEY", "MIRAGE_API_TOKEN", "MIRAGE_SESSION_SECRET", "MIRAGE_EVIDENCE_KEY", "MIRAGE_EVIDENCE_KEY_FILE", "MIRAGE_DB_KEY", "MIRAGE_DB_KEY_FILE", "MIRAGE_LAUNCH_TOKEN"):
             env.pop(secret_key, None)
         for name, value in (extra_env or {}).items():
             env.pop(name, None) if value is None else env.update({name: value})
@@ -204,11 +223,12 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             if os.environ.get(k):
                 system_secrets.append(os.environ[k])
         runtime_secrets = list(system_secrets)
-        for v in (extra_env or {}).values():
-            if isinstance(v, str) and v:
+        for k, v in (extra_env or {}).items():
+            if _SENSITIVE_ENV_RE.search(k) and isinstance(v, str) and len(v) >= 6:
                 runtime_secrets.append(v)
         tree = proctree.ProcessTree(tree_id=exec_id)
         containment_mode = tree.containment_mode
+        containment_guarantee = tree.containment_guarantee
         proc = subprocess.Popen(
             [sys.executable, "-B", "-m", "core.wrapper",
              str(tool_file), json.dumps(args or {}), "-", json.dumps(policy), fake_date or ""],
@@ -260,16 +280,28 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         finally:
             if proc.poll() is None or tree.active_count() > 0:
                 term_res = tree.terminate()
-                tree_clean = term_res["tree_terminated"]
-                term_status = term_res["status"]
+                if not timed_out or not tree_clean:
+                    tree_clean = term_res["tree_terminated"]
+                    term_status = term_res["status"]
+                if not term_res["tree_terminated"]:
+                    cleanup_ev = {
+                        "time": datetime.now().isoformat(),
+                        "event": "runner_control",
+                        "target": f"cleanup:{term_res['status']}:tree_terminated=False:remaining={term_res['remaining']}:mode={containment_mode}",
+                        "decoy": False,
+                        "blocked": False,
+                    }
+                    writer.append(cleanup_ev)
+                    with ev_lock:
+                        events.append(cleanup_ev)
             try:
                 proc.communicate(timeout=1)
             except Exception:
                 pass
         if output.get("error"):
-            output["error"] = redact.redact_text(str(output["error"]), runtime_secrets)
+            output["error"] = redact.sanitize_output(str(output["error"]), runtime_secrets, redact_keys=True)
         if output.get("result") is not None:
-            output["result"] = redact.redact_value(output["result"], system_secrets, redact_keys=True)
+            output["result"] = redact.sanitize_output(output["result"], system_secrets, redact_keys=True)
         recv_thread.join(timeout=3)
         _flush_callbacks()
         writer.finalize(status="timeout" if timed_out else "ok")
@@ -294,6 +326,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         "tree_terminated": tree_clean,
         "termination_status": term_status,
         "containment_mode": containment_mode,
+        "containment_guarantee": containment_guarantee,
     }
 
 

@@ -5,6 +5,7 @@ import re
 from typing import Any, Iterable
 
 REDACTED = "[REDACTED]"
+MAX_TEXT_CHARS = 256 * 1024
 
 SENSITIVE_FIELD_RE = re.compile(
     r"^(?:.*_)?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|credential|private[_-]?key)$",
@@ -19,7 +20,9 @@ _SECRET_PATTERNS = (
         r"(?i)\b((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|credential)"
         r"\s*[=:]\s*)([^\s,;\"']+)"
     ),
-    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16})\b"),
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,})\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
 )
 
 
@@ -38,7 +41,29 @@ def redact_text(text: str, secrets: Iterable[str] = ()) -> str:
     out = _SECRET_PATTERNS[2].sub(rf"\1{REDACTED}\3", out)
     out = _SECRET_PATTERNS[3].sub(rf"\1{REDACTED}", out)
     out = _SECRET_PATTERNS[4].sub(REDACTED, out)
+    out = _SECRET_PATTERNS[5].sub(REDACTED, out)
+    out = _SECRET_PATTERNS[6].sub(REDACTED, out)
     return out
+
+
+def sanitize_output(
+    obj: Any,
+    secrets: Iterable[str] = (),
+    *,
+    redact_keys: bool = True,
+    max_chars: int = MAX_TEXT_CHARS,
+) -> Any:
+    """Consistent output-sanitization boundary: recursively redact secrets and bound string size."""
+    cleaned = redact_value(obj, secrets, redact_keys=redact_keys)
+    if isinstance(cleaned, str):
+        return cleaned[:max_chars] + ("...[truncated]" if len(cleaned) > max_chars else "")
+    if isinstance(cleaned, dict):
+        return {k: sanitize_output(v, (), redact_keys=False, max_chars=max_chars) for k, v in cleaned.items()}
+    if isinstance(cleaned, list):
+        return [sanitize_output(v, (), redact_keys=False, max_chars=max_chars) for v in cleaned]
+    if isinstance(cleaned, tuple):
+        return tuple(sanitize_output(v, (), redact_keys=False, max_chars=max_chars) for v in cleaned)
+    return cleaned
 
 
 def redact_value(obj: Any, secrets: Iterable[str] = (), *, redact_keys: bool = True) -> Any:

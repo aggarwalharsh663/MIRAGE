@@ -48,8 +48,9 @@ DEFAULT_ALLOWED_ORIGINS: frozenset[str] = frozenset({
     "http://[::1]",
 })
 
-_REVOKED_LOCK = threading.Lock()
+_REVOKED_LOCK = threading.RLock()
 _REVOKED_SESSIONS: set[str] = set()
+_REVOKED_TOKENS: set[str] = set()
 
 # Least-privilege scopes for the interactive local browser UI session.
 DEFAULT_UI_SCOPES: tuple[str, ...] = ("read", "execute", "audit", "reset")
@@ -126,13 +127,37 @@ def _verify_signed_blob(token: str) -> dict | None:
     return payload
 
 
+def validate_scopes(scopes: Iterable[str] | None) -> list[str]:
+    """Validate non-empty scope list against ALL_SCOPES; reject missing/unknown/malformed scopes."""
+    if scopes is None or isinstance(scopes, (str, bytes)):
+        raise ValueError("scopes must be a non-empty iterable of scope strings")
+    cleaned: list[str] = []
+    for s in scopes:
+        if not isinstance(s, str) or not s or s not in ALL_SCOPES:
+            raise ValueError(f"invalid or unknown scope: {s!r}")
+        if s not in cleaned:
+            cleaned.append(s)
+    if not cleaned:
+        raise ValueError("at least one valid scope is required")
+    return sorted(cleaned)
+
+
+def revoke_token(jti: str | None) -> None:
+    if not jti:
+        return
+    with _REVOKED_LOCK:
+        _REVOKED_TOKENS.add(jti)
+
+
 def issue_token(sub: str, scopes: Iterable[str], ttl_seconds: int = DEFAULT_TTL_SECONDS) -> str:
     """Issue a signed, expiring scoped bearer token."""
+    valid_scopes = validate_scopes(scopes)
     now = int(time.time())
     payload = {
         "typ": "bearer",
+        "jti": secrets.token_urlsafe(16),
         "sub": sub,
-        "scopes": sorted(set(scopes)),
+        "scopes": valid_scopes,
         "iat": now,
         "exp": now + int(ttl_seconds),
     }
@@ -141,16 +166,30 @@ def issue_token(sub: str, scopes: Iterable[str], ttl_seconds: int = DEFAULT_TTL_
 
 def verify_bearer_token(raw_token: str) -> dict | None:
     """Verify either MIRAGE_API_TOKEN (if configured) or a signed mirage_tok."""
-    if not raw_token:
+    if not isinstance(raw_token, str) or not raw_token:
         return None
     configured = os.getenv("MIRAGE_API_TOKEN", "")
     if configured and hmac.compare_digest(raw_token, configured):
-        scopes_raw = os.getenv("MIRAGE_API_SCOPES", "read,execute,audit,tools:write,reset")
-        scopes = [s.strip() for s in scopes_raw.split(",") if s.strip()]
-        return {"sub": "api-token", "scopes": scopes, "auth_type": "bearer"}
+        # Least privilege default: read-only unless MIRAGE_API_SCOPES explicitly grants more.
+        scopes_raw = os.getenv("MIRAGE_API_SCOPES", "read")
+        raw_list = [s.strip() for s in scopes_raw.split(",") if s.strip()]
+        try:
+            valid_scopes = validate_scopes(raw_list)
+        except ValueError:
+            return None
+        return {"sub": "api-token", "scopes": valid_scopes, "auth_type": "bearer"}
     if raw_token.startswith("mirage_tok."):
         payload = _verify_signed_blob(raw_token[len("mirage_tok."):])
-        if payload and payload.get("typ") == "bearer" and isinstance(payload.get("scopes"), list):
+        if payload and payload.get("typ") == "bearer":
+            jti = payload.get("jti")
+            if isinstance(jti, str) and jti:
+                with _REVOKED_LOCK:
+                    if jti in _REVOKED_TOKENS:
+                        return None
+            try:
+                payload["scopes"] = validate_scopes(payload.get("scopes"))
+            except ValueError:
+                return None
             payload["auth_type"] = "bearer"
             return payload
     return None
@@ -161,28 +200,201 @@ def log_security_event(kind: str, detail: str) -> None:
     _SEC_LOG.warning("security_event=%s detail=%s", kind, detail)
 
 
+def _operator_token_path(token_file: Path | str | None = None) -> Path:
+    if token_file is not None:
+        return Path(token_file)
+    env_p = os.getenv("MIRAGE_OPERATOR_TOKEN_FILE", "")
+    if env_p:
+        return Path(env_p)
+    return BASE_DIR / "data" / ".operator_token"
+
+
+def load_operator_token_file(token_file: Path | str | None = None) -> dict | None:
+    """Load and verify an existing file-backed operator token without logging its value."""
+    path = _operator_token_path(token_file)
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        if os.name != "nt" and (path.stat().st_mode & 0o077) != 0:
+            log_security_event("insecure_token_file_perms", f"path={path.name}")
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("token"), str):
+        return None
+    principal = verify_bearer_token(data["token"])
+    if principal is None:
+        return None
+    return {
+        "token": data["token"],
+        "sub": principal.get("sub", "operator"),
+        "scopes": list(principal["scopes"]),
+        "jti": principal.get("jti", ""),
+        "exp": principal.get("exp"),
+        "path": str(path),
+    }
+
+
+def provision_operator_token(
+    scopes: Iterable[str] = DEFAULT_UI_SCOPES,
+    ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    token_file: Path | str | None = None,
+    overwrite: bool = False,
+) -> dict:
+    """Provision a scoped, expiring operator token into a 0600 file (race-safe)."""
+    valid_scopes = validate_scopes(scopes)
+    path = _operator_token_path(token_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tok = issue_token("operator", valid_scopes, ttl_seconds=ttl_seconds)
+    info = verify_bearer_token(tok)
+    record = {
+        "token": tok,
+        "sub": "operator",
+        "scopes": valid_scopes,
+        "jti": info["jti"],
+        "exp": info["exp"],
+    }
+    raw = json.dumps(record, indent=2) + "\n"
+
+    with _REVOKED_LOCK:
+        if not overwrite:
+            try:
+                fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                existing = load_operator_token_file(path)
+                if existing is not None:
+                    return {**existing, "created": False}
+                # Existing file is invalid/expired/corrupt: replace atomically.
+                overwrite = True
+            else:
+                try:
+                    os.write(fd, raw.encode("utf-8"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+                return {**record, "path": str(path), "created": True}
+
+        # Atomic replacement (rotation or replacing invalid file)
+        if path.exists() and not path.is_symlink():
+            old = load_operator_token_file(path)
+            if old and old.get("jti"):
+                _REVOKED_TOKENS.add(old["jti"])
+        tmp_path = path.parent / f".tmp_{secrets.token_hex(8)}"
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, raw.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+        return {**record, "path": str(path), "created": True}
+
+
+def rotate_operator_token(
+    scopes: Iterable[str] = DEFAULT_UI_SCOPES,
+    ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    token_file: Path | str | None = None,
+) -> dict:
+    """Revoke any existing file-backed operator token and atomically issue a new one."""
+    return provision_operator_token(scopes=scopes, ttl_seconds=ttl_seconds, token_file=token_file, overwrite=True)
+
+
+def revoke_operator_token(token_file: Path | str | None = None) -> bool:
+    """Revoke and delete the file-backed operator token if present."""
+    path = _operator_token_path(token_file)
+    info = load_operator_token_file(path)
+    if info and info.get("jti"):
+        revoke_token(info["jti"])
+    existed = path.exists()
+    path.unlink(missing_ok=True)
+    return existed
+
+
+def startup_auth_status() -> dict:
+    """Return safe, secret-free startup authentication status metadata."""
+    if os.getenv("MIRAGE_LAUNCH_TOKEN", ""):
+        return {
+            "configured": True,
+            "mode": "env_launch_token",
+            "scopes": sorted(DEFAULT_UI_SCOPES),
+            "detail": "Operator auth configured via MIRAGE_LAUNCH_TOKEN (scopes=audit,execute,read,reset).",
+        }
+    api_tok = os.getenv("MIRAGE_API_TOKEN", "")
+    if api_tok:
+        scopes_raw = os.getenv("MIRAGE_API_SCOPES", "read")
+        try:
+            valid = validate_scopes([s.strip() for s in scopes_raw.split(",") if s.strip()])
+            return {
+                "configured": True,
+                "mode": "env_api_token",
+                "scopes": valid,
+                "detail": f"Operator auth configured via MIRAGE_API_TOKEN (scopes={','.join(valid)}).",
+            }
+        except ValueError:
+            return {
+                "configured": False,
+                "mode": "invalid_env_api_scopes",
+                "scopes": [],
+                "detail": "MIRAGE_API_TOKEN is set but MIRAGE_API_SCOPES is invalid; rejecting requests.",
+            }
+    file_info = load_operator_token_file()
+    if file_info is not None:
+        return {
+            "configured": True,
+            "mode": "file_token",
+            "scopes": file_info["scopes"],
+            "jti": file_info["jti"],
+            "exp": file_info["exp"],
+            "detail": f"Operator auth loaded from {Path(file_info['path']).name} (scopes={','.join(file_info['scopes'])}, jti={file_info['jti'][:8]}).",
+        }
+    return {
+        "configured": False,
+        "mode": "unconfigured",
+        "scopes": [],
+        "detail": "No operator token configured. Run 'python -m api.security provision --write-file --show' or set MIRAGE_LAUNCH_TOKEN.",
+    }
+
+
 def get_launch_token() -> str:
-    """Return the operator launch token (from env or per-process CSPRNG)."""
-    return os.getenv("MIRAGE_LAUNCH_TOKEN", "") or _EPHEMERAL_LAUNCH_TOKEN
+    """Return the operator launch token (from env, file-backed token, or per-process CSPRNG)."""
+    env_tok = os.getenv("MIRAGE_LAUNCH_TOKEN", "")
+    if env_tok:
+        return env_tok
+    file_info = load_operator_token_file()
+    if file_info is not None:
+        return file_info["token"]
+    return _EPHEMERAL_LAUNCH_TOKEN
+
+
+def authorize_session_bootstrap(raw_token: str) -> dict | None:
+    """Validate an authorization token and return the exact non-escalating (sub, scopes) context.
+
+    - Operator launch token (`get_launch_token()`) grants `DEFAULT_UI_SCOPES`.
+    - Any API/bearer token preserves ONLY its own validated scopes (read-only stays read-only).
+    """
+    if not isinstance(raw_token, str) or not raw_token:
+        return None
+    expected = get_launch_token()
+    if hmac.compare_digest(raw_token, expected):
+        return {"sub": "operator-launch", "scopes": sorted(DEFAULT_UI_SCOPES)}
+    principal = verify_bearer_token(raw_token)
+    if principal is not None:
+        return {"sub": str(principal.get("sub", "api-token")), "scopes": list(principal["scopes"])}
+    return None
 
 
 def verify_launch_token(raw_token: str) -> bool:
-    """Verify an explicit authorization token before issuing a privileged browser session."""
-    if not isinstance(raw_token, str) or not raw_token:
-        return False
-    expected = get_launch_token()
-    if hmac.compare_digest(raw_token, expected):
-        return True
-    api_tok = os.getenv("MIRAGE_API_TOKEN", "")
-    if api_tok and hmac.compare_digest(raw_token, api_tok):
-        return True
-    # Allow a signed bearer token ONLY if it already holds execute+reset scopes (never elevate read-only tokens).
-    principal = verify_bearer_token(raw_token)
-    if principal is not None:
-        scopes = set(principal.get("scopes") or ())
-        if {"execute", "reset"}.issubset(scopes):
-            return True
-    return False
+    ctx = authorize_session_bootstrap(raw_token)
+    return ctx is not None and {"execute", "reset"}.issubset(set(ctx["scopes"]))
 
 
 def revoke_session(sid: str | None) -> None:
@@ -193,19 +405,20 @@ def revoke_session(sid: str | None) -> None:
 
 
 def issue_session(
-    scopes: Iterable[str] = DEFAULT_UI_SCOPES,
+    scopes: Iterable[str],
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     sub: str = "browser-session",
     host: str = "",
 ) -> tuple[str, dict]:
-    """Issue a signed session cookie value bound to a random session ID and trusted host."""
+    """Issue a signed session cookie value bound to a random session ID, trusted host, and explicit scopes."""
+    valid_scopes = validate_scopes(scopes)
     now = int(time.time())
     payload = {
         "typ": "session",
         "sid": secrets.token_urlsafe(24),
         "sub": sub,
         "host": host.lower(),
-        "scopes": sorted(set(scopes)),
+        "scopes": valid_scopes,
         "iat": now,
         "exp": now + int(ttl_seconds),
     }
@@ -213,7 +426,7 @@ def issue_session(
 
 
 def verify_session(cookie_val: str | None, expected_host: str | None = None) -> dict | None:
-    if not cookie_val:
+    if not isinstance(cookie_val, str) or not cookie_val:
         return None
     payload = _verify_signed_blob(cookie_val)
     if (
@@ -221,7 +434,6 @@ def verify_session(cookie_val: str | None, expected_host: str | None = None) -> 
         and payload.get("typ") == "session"
         and isinstance(payload.get("sid"), str)
         and len(payload["sid"]) >= 16
-        and isinstance(payload.get("scopes"), list)
     ):
         with _REVOKED_LOCK:
             if payload["sid"] in _REVOKED_SESSIONS:
@@ -229,6 +441,10 @@ def verify_session(cookie_val: str | None, expected_host: str | None = None) -> 
         if expected_host is not None:
             if not payload.get("host") or payload.get("host") != expected_host.lower():
                 return None
+        try:
+            payload["scopes"] = validate_scopes(payload.get("scopes"))
+        except ValueError:
+            return None
         payload["auth_type"] = "session"
         return payload
     return None
@@ -391,3 +607,58 @@ def resolve_approved_tool(tool_dir: str, *, allow_test_fixtures: bool = True) ->
     ):
         raise HTTPException(400, "tool_dir not found")
     return folder
+
+
+def _cli() -> int:
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(prog="python -m api.security", description="MIRAGE operator credential provisioning")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_prov = sub.add_parser("provision", help="Provision a scoped operator token")
+    p_prov.add_argument("--scopes", default="read,execute,audit,reset", help="Comma-separated scopes")
+    p_prov.add_argument("--ttl", type=int, default=DEFAULT_TTL_SECONDS, help="Lifetime in seconds")
+    p_prov.add_argument("--write-file", action="store_true", help="Write token to data/.operator_token (0600)")
+    p_prov.add_argument("--show", action="store_true", help="Print the token to stdout for local copy/paste")
+
+    p_rot = sub.add_parser("rotate", help="Revoke and replace data/.operator_token")
+    p_rot.add_argument("--scopes", default="read,execute,audit,reset", help="Comma-separated scopes")
+    p_rot.add_argument("--ttl", type=int, default=DEFAULT_TTL_SECONDS, help="Lifetime in seconds")
+    p_rot.add_argument("--show", action="store_true", help="Print the new token to stdout")
+
+    sub.add_parser("revoke", help="Revoke and delete data/.operator_token")
+    sub.add_parser("status", help="Show safe auth configuration metadata (no secrets)")
+
+    ns = parser.parse_args()
+    if ns.cmd == "status":
+        print(json.dumps(startup_auth_status(), indent=2))
+        return 0
+    if ns.cmd == "revoke":
+        removed = revoke_operator_token()
+        print("Operator token revoked." if removed else "No file-backed operator token found.")
+        return 0
+    scopes = [s.strip() for s in ns.scopes.split(",") if s.strip()]
+    if ns.cmd == "provision":
+        if ns.write_file:
+            res = provision_operator_token(scopes=scopes, ttl_seconds=ns.ttl)
+            print(f"Provisioned file={res['path']} scopes={','.join(res['scopes'])} exp={res['exp']} jti={res['jti']}")
+            if ns.show or sys.stdout.isatty():
+                print(f"Operator token (keep secret, paste in UI): {res['token']}")
+        else:
+            tok = issue_token("operator", scopes, ttl_seconds=ns.ttl)
+            print(f"Provisioned ephemeral token scopes={','.join(validate_scopes(scopes))} ttl={ns.ttl}s")
+            if ns.show or sys.stdout.isatty():
+                print(f"Operator token (keep secret, paste in UI): {tok}")
+        return 0
+    if ns.cmd == "rotate":
+        res = rotate_operator_token(scopes=scopes, ttl_seconds=ns.ttl)
+        print(f"Rotated file={res['path']} scopes={','.join(res['scopes'])} exp={res['exp']} jti={res['jti']}")
+        if ns.show or sys.stdout.isatty():
+            print(f"Operator token (keep secret, paste in UI): {res['token']}")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli())
