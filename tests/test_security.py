@@ -4185,6 +4185,112 @@ class SecurityTests(unittest.TestCase):
                     self.assertNotEqual(p.returncode, 0, f"{stmt} unexpectedly succeeded for {bad_val}")
                     self.assertIn("PermissionError", p.stderr)
 
+    def test_camelcase_acronym_redaction_false_positives_and_end_to_end(self):
+        """CamelCase, PascalCase, acronym field/text redaction without false positives, verified end-to-end."""
+        from fastapi.testclient import TestClient
+        from api import security as api_sec
+        from api.main import app
+        from core import local_run, redact
+
+        # 1. Structured camelCase, PascalCase, acronym, and nested list/dict redaction
+        sample = {
+            "apiKey": "cam-canary-1",
+            "n": {
+                "accessToken": "cam-canary-2",
+                "clientSecret": "cam-canary-3",
+                "privateKey": "cam-canary-4",
+                "authToken": "cam-canary-5",
+                "passwordHash": "cam-canary-6",
+                "refreshToken": "cam-canary-7",
+                "sessionSecret": "cam-canary-8",
+                "databasePassword": "cam-canary-9",
+                "authorization": "cam-canary-10",
+                "x-api-key": "cam-canary-11",
+                "APIKey": "cam-canary-12",
+                "OAuthToken": "cam-canary-13",
+            },
+            "items": [{"accessToken": "cam-canary-14", "label": "safe-item"}],
+            # Benign fields (false-positive guard)
+            "monkey": "banana",
+            "keyboard": "qwerty",
+            "author": "alice",
+            "publicKey": "ssh-ed25519-public",
+            "note": "ordinary descriptive prose about monkey keyboard",
+        }
+        red = redact.redact_value(sample)
+        dump = json.dumps(red)
+        for i in range(1, 15):
+            self.assertNotIn(f"cam-canary-{i}", dump)
+        self.assertEqual(red["apiKey"], redact.REDACTED)
+        self.assertEqual(red["items"][0]["accessToken"], redact.REDACTED)
+        self.assertEqual(red["items"][0]["label"], "safe-item")
+        self.assertEqual(red["monkey"], "banana")
+        self.assertEqual(red["keyboard"], "qwerty")
+        self.assertEqual(red["author"], "alice")
+        self.assertEqual(red["publicKey"], "ssh-ed25519-public")
+        self.assertEqual(red["note"], "ordinary descriptive prose about monkey keyboard")
+
+        # 2. Textual patterns & serialized JSON without over-redacting benign prose
+        txt = (
+            "accessToken: txt-sec-1\n"
+            "clientSecret=txt-sec-2\n"
+            "apiKey: txt-sec-3\n"
+            "passwordHash=txt-sec-4\n"
+            "Authorization: Bearer txt-sec-5\n"
+            "X-API-Key: txt-sec-6\n"
+            '{"apiKey": "txt-sec-7", "n": {"accessToken": "txt-sec-8"}}\n'
+            "monkey: banana keyboard: qwerty ordinary text"
+        )
+        red_txt = redact.redact_text(txt)
+        for i in range(1, 9):
+            self.assertNotIn(f"txt-sec-{i}", red_txt)
+        self.assertIn("monkey: banana", red_txt)
+        self.assertIn("keyboard: qwerty", red_txt)
+        self.assertIn("ordinary text", red_txt)
+
+        # 3. End-to-end: runner result, exception message, local_run, and API /api/monitor
+        cam_code = (
+            "def run(args):\n"
+            "    if args.get('fail'):\n"
+            "        raise RuntimeError('accessToken=err-canary-999')\n"
+            "    return {'result': {'apiKey': 'run-canary-1', 'n': {'accessToken': 'run-canary-2', 'clientSecret': 'run-canary-3'}, 'monkey': 'banana'}}\n"
+        )
+        rep_ok = self._run_inline_tool("_test_cam_e2e", cam_code)
+        self.assertNotIn("run-canary-1", json.dumps(rep_ok))
+        self.assertNotIn("run-canary-2", json.dumps(rep_ok))
+        self.assertNotIn("run-canary-3", json.dumps(rep_ok))
+        self.assertEqual(rep_ok["result"]["monkey"], "banana")
+
+        rep_err = self._run_inline_tool("_test_cam_e2e_err", cam_code)
+        import shutil
+        tool_dir = config.BASE_DIR / "uploads" / "_test_cam_e2e"
+        self.addCleanup(lambda: shutil.rmtree(tool_dir, ignore_errors=True))
+        (tool_dir / "manifest.json").write_text(json.dumps({"name": "_test_cam_e2e", "claimed_permissions": []}), encoding="utf-8")
+        (tool_dir / "tool.py").write_text(cam_code, encoding="utf-8")
+        from core import runner as _runner
+        err_run = _runner.run_tool("uploads/_test_cam_e2e", {"fail": True})
+        self.assertNotIn("err-canary-999", err_run["error"])
+
+        loc = local_run.run_local("uploads/_test_cam_e2e", 1, {"env": {}, "files": []})
+        self.assertNotIn("run-canary-1", loc["stdout"])
+        self.assertIn("banana", loc["stdout"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sec_dir = Path(tmp) / "cam_sec"
+            sec_dir.mkdir()
+            with patch.dict(os.environ, {"MIRAGE_SECRETS_DIR": str(sec_dir), "MIRAGE_LAUNCH_TOKEN": "cam-launch-tok"}, clear=False):
+                client = TestClient(app, base_url="http://127.0.0.1:8000")
+                ra = client.post("/api/auth/session", json={"token": "cam-launch-tok"}, headers={"Origin": "http://127.0.0.1:8000"})
+                self.assertEqual(ra.status_code, 200)
+                rm = client.post(
+                    "/api/monitor",
+                    json={"tool_dir": "tools/text_formatter", "args": {"text": "accessToken: api-canary-1 monkey: banana"}, "block": False},
+                    headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": ra.json()["csrf_token"]},
+                )
+                self.assertEqual(rm.status_code, 200, rm.text)
+                self.assertNotIn("api-canary-1", rm.text)
+                self.assertIn("Banana", rm.text)
+
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):
     import os

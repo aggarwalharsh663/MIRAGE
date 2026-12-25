@@ -53,8 +53,15 @@ SENSITIVE_FIELD_RE = re.compile(
 )
 
 
+def _normalize_field_name(key: str) -> str:
+    s = key.strip()
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s)
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
+    return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
+
+
 def _is_sensitive_field(key: str) -> bool:
-    norm = re.sub(r"[^a-z0-9]+", "_", key.strip().lower()).strip("_")
+    norm = _normalize_field_name(key)
     if not norm:
         return False
     return bool(SENSITIVE_FIELD_RE.match(norm))
@@ -92,17 +99,19 @@ def collect_runtime_secrets(
     return tuple(sorted(found, key=len, reverse=True))
 
 
+_TEXT_KEY_GROUP = (
+    r"(?:[A-Za-z0-9_-]*(?:password(?:_?hash)?|passwd|passphrase|secret|token|"
+    r"api[_-]?key|access[_-]?key|secret[_-]?access[_-]?key|private[_-]?key|"
+    r"signing[_-]?key|encryption[_-]?key|master[_-]?key|auth[_-]?token|credential)|"
+    r"authorization|x-api-key|pwd)"
+)
+
 _SECRET_PATTERNS = (
     re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}"),
     re.compile(r"(?i)(Basic\s+)[A-Za-z0-9+/=]{6,}"),
     re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@]+:)([^@\s/]+)(@)"),
-    re.compile(
-        r"(?i)\b((?:password|password_hash|passwd|pwd|secret|token|api[_-]?key|x-api-key|access[_-]?key|secret[_-]?access[_-]?key|aws_secret_access_key|auth[_-]?token|authorization|credential)"
-        r"\s*[=:]\s*)([^\s,;\"']+)"
-    ),
-    re.compile(
-        r'(?i)(["\'](?:password|password_hash|passwd|pwd|secret|token|api[_-]?key|x-api-key|access[_-]?key|secret[_-]?access[_-]?key|aws_secret_access_key|auth[_-]?token|authorization|credential)["\']\s*:\s*["\'])([^"\']+)(["\'])'
-    ),
+    re.compile(rf"(?i)\b({_TEXT_KEY_GROUP}\s*[=:]\s*)([^\s,;\"']+)"),
+    re.compile(rf'(?i)(["\']{_TEXT_KEY_GROUP}["\']\s*:\s*["\'])([^"\']+)(["\'])'),
     re.compile(r"(?i)((?:Set-)?Cookie\s*:\s*)([^\r\n]+)"),
     re.compile(r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,})\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
