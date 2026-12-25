@@ -4185,6 +4185,77 @@ class SecurityTests(unittest.TestCase):
                     self.assertNotEqual(p.returncode, 0, f"{stmt} unexpectedly succeeded for {bad_val}")
                     self.assertIn("PermissionError", p.stderr)
 
+    def test_db_ancestor_reparse_dynamic_patch_sidecar_perms_and_extra_env(self):
+        """Multi-level ancestor symlink/junction rejection, dynamic db.DB_PATH protection, sidecar chmod, and extra_env stripping."""
+        import subprocess
+        from core import db, path_guard, secrets_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            real_root = tmp_p / "real_root"
+            real_root.mkdir()
+            sym_gp = tmp_p / "sym_gp"
+            try:
+                sym_gp.symlink_to(real_root, target_is_directory=True)
+            except OSError:
+                sym_gp = None
+            if sym_gp is not None:
+                nested = sym_gp / "sub" / "child" / "deep.db"
+                with self.assertRaises(PermissionError):
+                    path_guard.validate_db_path(nested, base_dir=config.BASE_DIR)
+
+            # Windows junction ancestor check
+            if os.name == "nt":
+                junc_gp = tmp_p / "junc_gp"
+                jr = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(junc_gp), str(real_root)],
+                    capture_output=True, text=True,
+                )
+                if jr.returncode == 0 and junc_gp.exists():
+                    try:
+                        with self.assertRaises(PermissionError):
+                            path_guard.validate_db_path(junc_gp / "sub" / "junc.db", base_dir=config.BASE_DIR)
+                    finally:
+                        subprocess.run(["cmd", "/c", "rmdir", str(junc_gp)], capture_output=True)
+
+            # Dynamic db.DB_PATH patch is reflected in db_protected_paths() and blocked in monitor mode
+            dyn_db = tmp_p / "dyn_custom.sqlite"
+            old_cached = db._CACHED_DB_KEY
+            db._CACHED_DB_KEY = b"d" * 32
+            try:
+                with patch.object(db, "DB_PATH", dyn_db):
+                    tid = db.save_tool("tools/calculator", {"name": "calc"})
+                    db.save_run(tid, {"expr": "1+1"}, {"result": 2, "error": None, "events": []})
+                    prot = secrets_store.db_protected_paths()
+                    self.assertIn(os.path.normcase(os.path.realpath(str(dyn_db))), prot)
+                    self.assertIn(os.path.normcase(os.path.realpath(str(dyn_db) + "-wal")), prot)
+                    if os.name != "nt":
+                        for sp in (dyn_db, Path(str(dyn_db) + "-wal"), Path(str(dyn_db) + "-shm")):
+                            if sp.exists():
+                                self.assertEqual(sp.stat().st_mode & 0o077, 0)
+
+                    # Conflicting extra_env MIRAGE_DB_PATH is stripped from child env, and dyn_db is protected
+                    probe = (
+                        "import os\n"
+                        "from pathlib import Path\n"
+                        "def run(args):\n"
+                        "    try:\n"
+                        f"        Path({str(dyn_db)!r}).read_bytes()\n"
+                        "        r = 'allowed'\n"
+                        "    except Exception as exc:\n"
+                        "        r = type(exc).__name__\n"
+                        "    return {'result': {'has_env': 'MIRAGE_DB_PATH' in os.environ, 'db_read': r}}\n"
+                    )
+                    rep = self._run_inline_tool(
+                        "_test_dyn_db_extra",
+                        probe,
+                        extra_env={"MIRAGE_DB_PATH": str(tmp_p / "evil_override.db")},
+                    )
+                    self.assertFalse(rep["result"]["has_env"])
+                    self.assertEqual(rep["result"]["db_read"], "PermissionError")
+            finally:
+                db._CACHED_DB_KEY = old_cached
+
     def test_camelcase_acronym_redaction_false_positives_and_end_to_end(self):
         """CamelCase, PascalCase, acronym field/text redaction without false positives, verified end-to-end."""
         from fastapi.testclient import TestClient

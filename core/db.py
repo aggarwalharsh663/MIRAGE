@@ -138,6 +138,17 @@ def _decrypt_text(stored: str | None, *, table: str, record_id: int | str, field
         raise DatabaseCryptoError(f"database decryption failed for {table}.{field}: {type(exc).__name__}") from exc
 
 
+def _harden_db_permissions(dbp: Path) -> None:
+    s = str(dbp)
+    for sidecar in (s, f"{s}-wal", f"{s}-shm", f"{s}-journal", f"{s}.bak", f"{s}.tmp"):
+        sp = Path(sidecar)
+        if sp.exists():
+            try:
+                os.chmod(sp, 0o600)
+            except OSError:
+                pass
+
+
 @contextmanager
 def connect():
     dbp = _active_db_path()
@@ -145,12 +156,7 @@ def connect():
     con = sqlite3.connect(dbp, timeout=10, isolation_level=None)
     con.row_factory = sqlite3.Row
     try:
-        for p in (dbp, Path(str(dbp) + "-wal"), Path(str(dbp) + "-shm")):
-            if p.exists():
-                try:
-                    os.chmod(p, 0o600)
-                except OSError:
-                    pass
+        _harden_db_permissions(dbp)
         con.execute("PRAGMA foreign_keys = ON")
         con.execute("PRAGMA busy_timeout = 10000")
         con.execute("PRAGMA journal_mode = WAL")
@@ -166,6 +172,7 @@ def connect():
             raise
     finally:
         con.close()
+        _harden_db_permissions(dbp)
 
 
 def _migrate_field(raw_val: str | None, *, table: str, record_id: int | str, field: str, is_json: bool = False) -> tuple[str | None, bool]:
@@ -225,11 +232,13 @@ def migrate_plaintext_records() -> dict[str, int | bool]:
                 con.execute("UPDATE events SET target = ? WHERE id = ?", (enc_tgt, erow["id"]))
                 migrated_events += 1
     # Checkpoint WAL so old plaintext frames are flushed/truncated from the WAL file.
-    con2 = sqlite3.connect(_active_db_path(), timeout=10)
+    dbp = _active_db_path()
+    con2 = sqlite3.connect(dbp, timeout=10)
     try:
         con2.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         con2.close()
+        _harden_db_permissions(dbp)
     verified = verify_db_encryption()
     return {
         "migrated_runs": migrated_runs,

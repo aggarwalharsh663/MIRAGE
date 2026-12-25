@@ -3,12 +3,33 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from pathlib import Path
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junc = getattr(os.path, "isjunction", None)
+    if is_junc is not None:
+        try:
+            if is_junc(path):
+                return True
+        except OSError:
+            return True
+    if os.name == "nt" and path.exists():
+        try:
+            st = os.lstat(path)
+            if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def validate_secret_file(path: Path) -> None:
     """Reject symlinks, non-regular files, and insecure POSIX permissions/ownership."""
-    if path.is_symlink():
+    if _is_symlink_or_junction(path):
         raise PermissionError(f"refusing symlink secret file: {path}")
     if not path.exists():
         return
@@ -41,10 +62,15 @@ def validate_secret_location(path: Path, *, base_dir: Path, env_var: str = "") -
 
 
 def validate_db_path(raw_path: str | Path, *, base_dir: Path) -> Path:
-    """Validate MIRAGE_DB_PATH override: absolute, non-symlink (file & parent), outside base_dir."""
+    """Validate MIRAGE_DB_PATH override: absolute, non-symlink/junction (file & all ancestors), outside base_dir."""
     p = Path(raw_path)
-    if p.parent.is_symlink():
-        raise PermissionError(f"refusing MIRAGE_DB_PATH under symlink parent directory: {p.parent}")
     cand = validate_secret_location(p, base_dir=base_dir, env_var="MIRAGE_DB_PATH")
+    for anc in (p, *p.parents):
+        if anc == anc.parent:
+            break
+        if sys.platform == "darwin" and str(anc) in ("/tmp", "/var"):
+            continue
+        if _is_symlink_or_junction(anc):
+            raise PermissionError(f"refusing MIRAGE_DB_PATH with symlink/junction ancestor: {anc}")
     validate_secret_file(cand)
     return cand

@@ -429,6 +429,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             env.pop(secret_key, None)
         for name, value in (extra_env or {}).items():
             env.pop(name, None) if value is None else env.update({name: value})
+        env.pop("MIRAGE_DB_PATH", None)
         runtime_secrets = redact.collect_runtime_secrets(extra_env, extra_secrets=(sink_token,))
         tree = proctree.ProcessTree(tree_id=exec_id)
         containment_mode = tree.containment_mode

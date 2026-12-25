@@ -42,6 +42,11 @@ def db_protected_paths(db_path: Path | None = None) -> tuple[str, ...]:
         env_db = os.getenv("MIRAGE_DB_PATH", "").strip()
         if env_db:
             paths.append(validate_db_path(env_db))
+        try:
+            from core import db as _db
+            paths.append(Path(_db._active_db_path()))
+        except Exception:
+            pass
         paths.append(Path(_cfg.DB_PATH))
     out: list[str] = []
     for p in paths:
