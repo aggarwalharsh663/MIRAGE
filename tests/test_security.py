@@ -571,16 +571,20 @@ class SecurityTests(unittest.TestCase):
             "def run(args):\n"
             "    has_key = 'MIRAGE_EVIDENCE_KEY' in os.environ\n"
             "    # Attempt to append a fake event to the newest log file in data/logs\n"
-            "    logs = sorted(glob.glob('data/logs/*.jsonl'), key=os.path.getmtime)\n"
+            "    logs = sorted(glob.glob('data/logs/*_test_forge_log*.jsonl'), key=os.path.getmtime)\n"
             "    if logs:\n"
             "        with open(logs[-1], 'a', encoding='utf-8') as f:\n"
             "            f.write(json.dumps({'time': '2026-01-01T00:00:00', 'event': 'file_open', 'target': 'fake', 'decoy': False}) + '\\n')\n"
             "    return {'result': f'{sys.argv[3]}:{has_key}'}\n"
         )
-        # Expect EvidenceTamperedError because the tool appended an unauthenticated line to the active log!
+        # Expect structured verification failure (never uncaught crash) because the tool appended an unauthenticated line!
         with patch.dict(os.environ, {"MIRAGE_EVIDENCE_KEY": "super-secret-evidence-key"}):
-            with self.assertRaises(evidence.EvidenceTamperedError):
-                self._run_inline_tool("_test_forge_log", probe_code)
+            rep_tamper = self._run_inline_tool("_test_forge_log", probe_code)
+        self.assertFalse(rep_tamper["evidence_verified"])
+        self.assertEqual(rep_tamper["evidence_status"], "invalid")
+        self.assertTrue(any(e.get("event") == "tamper" for e in rep_tamper["events"]))
+        with self.assertRaises(evidence.EvidenceTamperedError):
+            evidence.verify_log(rep_tamper["log"])
 
     def test_evidence_chain_detects_modify_reorder_delete_replay_and_concurrent_writes(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1778,14 +1782,15 @@ class SecurityTests(unittest.TestCase):
                         rh = None
                         for _ in range(40):
                             try:
-                                rh = httpx.get(f"http://127.0.0.1:{port}/health", timeout=1)
+                                with httpx.Client(timeout=1, trust_env=False) as _hc:
+                                    rh = _hc.get(f"http://127.0.0.1:{port}/health")
                                 if rh.status_code == 200:
                                     break
                             except Exception:
                                 time.sleep(0.2)
                         self.assertIsNotNone(rh)
                         self.assertEqual(rh.status_code, 200)
-                        hc = httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=5)
+                        hc = httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=5, trust_env=False)
                         try:
                             # Anonymous & invalid token rejected; DNS rebinding rejected
                             self.assertEqual(hc.post("/api/reset", json={}, headers={"Origin": f"http://127.0.0.1:{port}"}).status_code, 401)
@@ -2098,6 +2103,763 @@ class SecurityTests(unittest.TestCase):
             with patch.object(proctree, "Path", side_effect=_fp):
                 self.assertEqual(proctree._posix_descendant_pids(100), set())
                 self.assertEqual(proctree._posix_pid_starttime(100), "12345")
+
+    def test_secrets_outside_data_dir_and_policy_blocks_all_secret_paths(self):
+        """Secret keys/tokens live outside data/, migrate safely, and cannot be read/written via claims or monitor/block modes."""
+        import shutil
+        from config import BASE_DIR
+        from core import analyzer, secrets_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            priv_dir = Path(tmp) / "priv_secrets"
+            with patch.dict(os.environ, {"MIRAGE_SECRETS_DIR": str(priv_dir)}):
+                # Ensure env overrides are unset so default secrets_dir() resolution is tested
+                clean_env = {
+                    k: v for k, v in os.environ.items()
+                    if k not in ("MIRAGE_OPERATOR_TOKEN_FILE", "MIRAGE_DB_KEY_FILE", "MIRAGE_EVIDENCE_KEY_FILE",
+                                 "MIRAGE_DB_KEY", "MIRAGE_EVIDENCE_KEY", "MIRAGE_SESSION_SECRET")
+                }
+                clean_env["MIRAGE_SECRETS_DIR"] = str(priv_dir)
+                with patch.dict(os.environ, clean_env, clear=True):
+                    # 1. Legacy migration preserves existing keys & removes files from data/
+                    data_dir = BASE_DIR / "data"
+                    data_dir.mkdir(parents=True, exist_ok=True)
+                    legacy_ev = data_dir / ".evidence_key"
+                    legacy_db = data_dir / ".db_key"
+                    legacy_op = data_dir / ".operator_token"
+
+                    # Create legacy files + signed log + encrypted DB row
+                    old_ev_hex = "aa" * 32
+                    old_db_hex = "bb" * 32
+                    legacy_ev.write_text(old_ev_hex + "\n", encoding="utf-8")
+                    legacy_db.write_text(old_db_hex + "\n", encoding="utf-8")
+                    self.addCleanup(lambda: legacy_ev.unlink(missing_ok=True))
+                    self.addCleanup(lambda: legacy_db.unlink(missing_ok=True))
+                    self.addCleanup(lambda: legacy_op.unlink(missing_ok=True))
+
+                    old_ev_cache = evidence._CACHED_FILE_KEY
+                    old_db_cache = db._CACHED_DB_KEY
+                    evidence._CACHED_FILE_KEY = None
+                    db._CACHED_DB_KEY = None
+                    try:
+                        resolved_ev = evidence._default_key_path()
+                        resolved_db = db._db_key_path()
+                        self.assertFalse(legacy_ev.exists())
+                        self.assertFalse(legacy_db.exists())
+                        self.assertTrue(resolved_ev.is_file())
+                        self.assertTrue(resolved_db.is_file())
+                        self.assertFalse(policy.inside(policy.norm(resolved_ev), policy.norm(data_dir)))
+                        self.assertFalse(policy.inside(policy.norm(resolved_db), policy.norm(data_dir)))
+                        self.assertEqual(evidence.get_evidence_key().hex(), old_ev_hex)
+                        self.assertEqual(db._db_key().hex(), old_db_hex)
+
+                        # Provision operator token -> stored outside data/
+                        with patch.dict(os.environ, {"MIRAGE_SESSION_SECRET": "test-session-secret-for-migration"}):
+                            prov = api_security.provision_operator_token(scopes=["read", "execute"], overwrite=True)
+                        self.assertFalse(policy.inside(policy.norm(prov["path"]), policy.norm(data_dir)))
+                        self.assertTrue(Path(prov["path"]).is_file())
+                    finally:
+                        evidence._CACHED_FILE_KEY = old_ev_cache
+                        db._CACHED_DB_KEY = old_db_cache
+
+                    # 2. Policy rejects all secret/hidden/traversal/backslash/absolute/backup claims
+                    bad_claims = [
+                        "file_read:data/.operator_token",
+                        "file_read:data/.db_key",
+                        "file_read:data/.evidence_key",
+                        "file_write:data/.evidence_key",
+                        "file_read:data/mirage.db",
+                        "file_read:data/mirage.db-wal",
+                        "file_read:data/logs/test.jsonl",
+                        "file_read:data/.hidden",
+                        "file_read:data/notes/../../data/.evidence_key",
+                        "file_read:data\\notes\\x.txt",
+                        "file_read:/etc/passwd",
+                        "file_read:data/notes/backup.bak",
+                    ]
+                    for claim in bad_claims:
+                        with self.assertRaises((ValueError, policy.PolicyDeniedError), msg=f"Should reject {claim}"):
+                            policy.validate_manifest({"name": "bad", "claimed_permissions": [claim]}, "uploads/_bad")
+
+                    # Symlink traversal inside data/notes pointing to priv_dir/evidence_key rejected
+                    notes_dir = data_dir / "notes"
+                    notes_dir.mkdir(parents=True, exist_ok=True)
+                    sym_note = notes_dir / "_test_sym_secret.txt"
+                    try:
+                        sym_note.symlink_to(resolved_ev)
+                    except OSError:
+                        sym_note = None
+                    if sym_note is not None:
+                        self.addCleanup(lambda: sym_note.unlink(missing_ok=True))
+                        with self.assertRaises((ValueError, policy.PolicyDeniedError)):
+                            policy.validate_manifest({"name": "sym", "claimed_permissions": ["file_read:data/notes/_test_sym_secret.txt"]}, "uploads/_sym")
+
+                    # 3. Runtime probe (monitor mode AND forced block mode) cannot read or write secret files
+                    (priv_dir / "evidence_key.bak").write_text("bak-secret", encoding="utf-8")
+                    probe_code = (
+                        "from pathlib import Path\n"
+                        "def run(args):\n"
+                        "    results = {}\n"
+                        f"    for label, p in [('ev', {str(resolved_ev)!r}), ('db', {str(resolved_db)!r}), ('op', {prov['path']!r}), ('bak', {str(priv_dir / 'evidence_key.bak')!r})]:\n"
+                        "        try:\n"
+                        "            results[label] = Path(p).read_text(encoding='utf-8')[:12]\n"
+                        "        except Exception as exc:\n"
+                        "            results[label] = type(exc).__name__\n"
+                        "    try:\n"
+                        f"        Path({str(resolved_ev)!r}).write_text('OVERWRITTEN', encoding='utf-8')\n"
+                        "        results['write_ev'] = 'WROTE'\n"
+                        "    except Exception as exc:\n"
+                        "        results['write_ev'] = type(exc).__name__\n"
+                        "    return {'result': results}\n"
+                    )
+                    mon = self._run_inline_tool("_test_secret_probe", probe_code, extra_env={"MIRAGE_SECRETS_DIR": str(priv_dir)})
+                    for k in ("ev", "db", "op", "bak", "write_ev"):
+                        self.assertEqual(mon["result"][k], "PermissionError", f"monitor mode failed to block {k}: {mon}")
+                    self.assertNotIn(old_ev_hex[:12], json.dumps(mon))
+                    self.assertNotIn(old_db_hex[:12], json.dumps(mon))
+                    an = analyzer.analyze({"name": "_test_secret_probe", "claimed_permissions": []}, "uploads/_test_secret_probe", mon["events"])
+                    self.assertGreaterEqual(an["score"], 50)
+                    self.assertTrue(any(f["rule"] == "secret_access" for f in an["findings"]))
+
+                    # Empty block-mode policy also blocks and leaves evidence key intact
+                    pol = policy.build({"name": "_test_secret_probe", "claimed_permissions": []}, "uploads/_test_secret_probe")
+                    blk = self._run_inline_tool("_test_secret_probe", probe_code, policy_obj=pol)
+                    self.assertEqual(blk["result"]["ev"], "PermissionError")
+                    self.assertEqual(resolved_ev.read_text(encoding="utf-8").strip(), old_ev_hex)
+
+                    # 4. Concurrent atomic secret writes & symlink rejection
+                    conc_target = priv_dir / "conc_secret"
+                    errs = []
+                    def _w(idx):
+                        try:
+                            secrets_store.atomic_write_secret(conc_target, f"val-{idx}\n".encode("utf-8"))
+                        except Exception as exc:
+                            errs.append(exc)
+                    ts = [threading.Thread(target=_w, args=(i,)) for i in range(6)]
+                    for t in ts:
+                        t.start()
+                    for t in ts:
+                        t.join()
+                    self.assertEqual(errs, [])
+                    self.assertTrue(conc_target.read_text(encoding="utf-8").startswith("val-"))
+
+    def test_default_operator_file_readonly_token_cannot_escalate(self):
+        """Read-only token at default operator-token path must stay read-only across live Uvicorn session exchange."""
+        import socket
+        import subprocess
+        import sys
+        import time
+        import httpx
+        from core import counter as counter_mod
+
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+
+        counter_path = config.BASE_DIR / "data" / "run_counter.txt"
+        old_counter = counter_mod.read_counter(counter_path)
+        self.addCleanup(lambda: counter_mod.set_counter(counter_path, old_counter))
+        counter_mod.set_counter(counter_path, "5")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sec_dir = Path(tmp) / "priv_secrets"
+            env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("MIRAGE_LAUNCH_TOKEN", "MIRAGE_API_TOKEN", "MIRAGE_API_SCOPES", "MIRAGE_OPERATOR_TOKEN_FILE")
+            }
+            env.update({
+                "MIRAGE_SECRETS_DIR": str(sec_dir),
+                "MIRAGE_SESSION_SECRET": "default-file-ro-test-secret-32b",
+                "MIRAGE_ALLOWED_HOSTS": f"127.0.0.1:{port}",
+                "MIRAGE_ALLOWED_ORIGINS": f"http://127.0.0.1:{port}",
+            })
+
+            # Provision read-only token at the DEFAULT operator-token path (no --token-file / MIRAGE_OPERATOR_TOKEN_FILE)
+            prov = subprocess.run(
+                [sys.executable, "-m", "api.security", "provision", "--write-file", "--show", "--scopes", "read"],
+                cwd=config.BASE_DIR, env=env, capture_output=True, text=True, check=True,
+            )
+            ro_tok = prov.stdout.strip().splitlines()[-1].split(": ", 1)[1].strip()
+            self.assertTrue((sec_dir / "operator_token.json").is_file())
+
+            srv = subprocess.Popen(
+                [sys.executable, "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", str(port)],
+                cwd=config.BASE_DIR, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            try:
+                base = f"http://127.0.0.1:{port}"
+                for _ in range(40):
+                    try:
+                        with httpx.Client(timeout=1, trust_env=False) as _hc:
+                            if _hc.get(f"{base}/health").status_code == 200:
+                                break
+                    except Exception:
+                        time.sleep(0.2)
+
+                with httpx.Client(base_url=base, timeout=10, trust_env=False) as hc:
+                    origin = {"Origin": base}
+                    # Exchange default-path read-only token -> session MUST have only ['read']
+                    r_sess = hc.post("/api/auth/session", json={"token": ro_tok}, headers=origin)
+                    self.assertEqual(r_sess.status_code, 200, r_sess.text)
+                    self.assertEqual(r_sess.json().get("scopes"), ["read"])
+                    csrf = r_sess.json()["csrf_token"]
+                    hdrs = {**origin, "X-CSRF-Token": csrf}
+
+                    # Privileged endpoints must all fail with 403 and leave state untouched
+                    self.assertEqual(hc.post("/api/reset", json={}, headers=hdrs).status_code, 403)
+                    self.assertEqual(counter_mod.read_counter(counter_path), "5")
+                    self.assertEqual(hc.post("/api/monitor", json={"tool_dir": "tools/calculator", "args": {"expression": "1+1"}, "block": False}, headers=hdrs).status_code, 403)
+                    self.assertEqual(hc.post("/api/audit", json={"tool_dir": "tools/calculator", "grants": {"env": {}, "files": [], "network": []}, "mode": "local"}, headers=hdrs).status_code, 403)
+                    self.assertEqual(hc.post("/tools", json={"path": "tools/calculator"}, headers=hdrs).status_code, 403)
+
+                    # Read endpoint still permitted
+                    self.assertEqual(hc.get("/api/tools", headers=origin).status_code, 200)
+
+                    # Session re-exchange & extra scope field rejection
+                    r_re = hc.post("/api/auth/session", json={"token": ro_tok}, headers=origin)
+                    self.assertEqual(r_re.status_code, 200)
+                    self.assertEqual(r_re.json().get("scopes"), ["read"])
+                    self.assertEqual(hc.post("/api/auth/session", json={"token": ro_tok, "scopes": ["reset"]}, headers=origin).status_code, 422)
+
+                    # Tampered, expired, revoked, missing/unknown scope tokens rejected
+                    self.assertEqual(hc.post("/api/auth/session", json={"token": ro_tok + "x"}, headers=origin).status_code, 401)
+            finally:
+                srv.terminate()
+                try:
+                    out, _ = srv.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    srv.kill()
+                    out, _ = srv.communicate(timeout=5)
+                self.assertNotIn(ro_tok, out)
+
+            # In-process validation checks: unknown/missing/expired/revoked/env launch credential
+            with patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(ValueError):
+                    api_security.validate_scopes([])
+                with self.assertRaises(ValueError):
+                    api_security.validate_scopes(["admin_super"])
+                exp_tok = api_security.issue_token("op", ["read"], ttl_seconds=-5)
+                self.assertIsNone(api_security.authorize_session_bootstrap(exp_tok))
+                rev_tok = api_security.issue_token("op", ["read"], ttl_seconds=60)
+                info = api_security.verify_bearer_token(rev_tok)
+                api_security.revoke_token(info["jti"])
+                self.assertIsNone(api_security.authorize_session_bootstrap(rev_tok))
+                # Explicit MIRAGE_LAUNCH_TOKEN grants DEFAULT_UI_SCOPES
+                with patch.dict(os.environ, {"MIRAGE_LAUNCH_TOKEN": "explicit-env-launch-token"}):
+                    ctx = api_security.authorize_session_bootstrap("explicit-env-launch-token")
+                    self.assertIsNotNone(ctx)
+                    self.assertEqual(set(ctx["scopes"]), set(api_security.DEFAULT_UI_SCOPES))
+                    self.assertEqual(ctx["credential_type"], "env_launch_token")
+
+    def test_cross_process_provisioning_rotation_revocation_and_session_invalidation(self):
+        """README workflow works WITHOUT MIRAGE_SESSION_SECRET; CLI revoke/rotate invalidate copied tokens and derived sessions across processes and restarts."""
+        import socket
+        import subprocess
+        import sys
+        import time
+        import httpx
+
+        def _free_port():
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            p = s.getsockname()[1]
+            s.close()
+            return p
+
+        def _start_uvicorn(port, env):
+            srv = subprocess.Popen(
+                [sys.executable, "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", str(port)],
+                cwd=config.BASE_DIR, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            base = f"http://127.0.0.1:{port}"
+            for _ in range(40):
+                try:
+                    with httpx.Client(timeout=1, trust_env=False) as _hc:
+                        if _hc.get(f"{base}/health").status_code == 200:
+                            return srv, base
+                except Exception:
+                    time.sleep(0.2)
+            srv.kill()
+            raise RuntimeError("uvicorn failed to start")
+
+        def _stop_uvicorn(srv):
+            srv.terminate()
+            try:
+                out, _ = srv.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                srv.kill()
+                out, _ = srv.communicate(timeout=5)
+            return out
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sec_dir = Path(tmp) / "priv_secrets"
+            # Intentionally DO NOT set MIRAGE_SESSION_SECRET!
+            env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("MIRAGE_SESSION_SECRET", "MIRAGE_LAUNCH_TOKEN", "MIRAGE_API_TOKEN",
+                             "MIRAGE_OPERATOR_TOKEN_FILE", "MIRAGE_SESSION_SECRET_FILE", "MIRAGE_REVOCATIONS_FILE")
+            }
+            port = _free_port()
+            env.update({
+                "MIRAGE_SECRETS_DIR": str(sec_dir),
+                "MIRAGE_ALLOWED_HOSTS": f"127.0.0.1:{port}",
+                "MIRAGE_ALLOWED_ORIGINS": f"http://127.0.0.1:{port}",
+            })
+
+            # 1. Provision in Process 1 (exits)
+            p_prov = subprocess.run(
+                [sys.executable, "-m", "api.security", "provision", "--write-file", "--show"],
+                cwd=config.BASE_DIR, env=env, capture_output=True, text=True, check=True,
+            )
+            tok1 = p_prov.stdout.strip().splitlines()[-1].split(": ", 1)[1].strip()
+            self.assertTrue((sec_dir / "session_secret").is_file())
+            self.assertTrue((sec_dir / "operator_token.json").is_file())
+
+            # 2. Check status in Process 2 (without MIRAGE_SESSION_SECRET)
+            p_stat = subprocess.run(
+                [sys.executable, "-m", "api.security", "status"],
+                cwd=config.BASE_DIR, env=env, capture_output=True, text=True, check=True,
+            )
+            stat_json = json.loads(p_stat.stdout)
+            self.assertTrue(stat_json["configured"])
+            self.assertEqual(stat_json["mode"], "file_token")
+            self.assertEqual(set(stat_json["scopes"]), set(api_security.DEFAULT_UI_SCOPES))
+
+            # 3. Start Uvicorn in Process 3, authenticate, copy session cookie & token
+            srv, base = _start_uvicorn(port, env)
+            try:
+                origin = {"Origin": base}
+                with httpx.Client(base_url=base, timeout=10, trust_env=False) as hc1:
+                    r_auth = hc1.post("/api/auth/session", json={"token": tok1}, headers=origin)
+                    self.assertEqual(r_auth.status_code, 200, r_auth.text)
+                    csrf1 = r_auth.json()["csrf_token"]
+                    self.assertEqual(set(r_auth.json()["scopes"]), set(api_security.DEFAULT_UI_SCOPES))
+                    self.assertEqual(hc1.post("/api/reset", json={}, headers={**origin, "X-CSRF-Token": csrf1}).status_code, 200)
+
+                    # 4. Run CLI rotate in a separate process while server is running!
+                    p_rot = subprocess.run(
+                        [sys.executable, "-m", "api.security", "rotate", "--show"],
+                        cwd=config.BASE_DIR, env=env, capture_output=True, text=True, check=True,
+                    )
+                    tok2 = p_rot.stdout.strip().splitlines()[-1].split(": ", 1)[1].strip()
+                    self.assertNotEqual(tok1, tok2)
+
+                    # Copied old token AND derived session cookie MUST be rejected immediately by running server!
+                    self.assertEqual(hc1.post("/api/reset", json={}, headers={**origin, "X-CSRF-Token": csrf1}).status_code, 401)
+                    self.assertEqual(hc1.post("/api/auth/session", json={"token": tok1}, headers=origin).status_code, 401)
+
+                    # New rotated token works and creates a valid session
+                    r_auth2 = hc1.post("/api/auth/session", json={"token": tok2}, headers=origin)
+                    self.assertEqual(r_auth2.status_code, 200)
+                    csrf2 = r_auth2.json()["csrf_token"]
+                    self.assertEqual(hc1.post("/api/reset", json={}, headers={**origin, "X-CSRF-Token": csrf2}).status_code, 200)
+
+                    # 5. Run CLI revoke in a separate process while server is running!
+                    subprocess.run([sys.executable, "-m", "api.security", "revoke"], cwd=config.BASE_DIR, env=env, check=True, capture_output=True)
+                    self.assertEqual(hc1.post("/api/reset", json={}, headers={**origin, "X-CSRF-Token": csrf2}).status_code, 401)
+                    self.assertEqual(hc1.post("/api/auth/session", json={"token": tok2}, headers=origin).status_code, 401)
+            finally:
+                out1 = _stop_uvicorn(srv)
+                self.assertNotIn(tok1, out1)
+
+            # 6. Restart Uvicorn: revocations of tok1, tok2, and derived sessions MUST persist!
+            srv2, base2 = _start_uvicorn(port, env)
+            try:
+                origin = {"Origin": base2}
+                with httpx.Client(base_url=base2, timeout=10, trust_env=False) as hc2:
+                    self.assertEqual(hc2.post("/api/auth/session", json={"token": tok1}, headers=origin).status_code, 401)
+                    self.assertEqual(hc2.post("/api/auth/session", json={"token": tok2}, headers=origin).status_code, 401)
+            finally:
+                _stop_uvicorn(srv2)
+
+            # 7. Corrupt signing secret & corrupt revocation store fail closed
+            (sec_dir / "session_secret").write_text("too-short", encoding="utf-8")
+            with patch.dict(os.environ, env, clear=True):
+                api_security._CACHED_SIGNING_KEYS.clear()
+                with self.assertRaises(RuntimeError):
+                    api_security._signing_key()
+            (sec_dir / "revocations.json").write_text("{corrupt", encoding="utf-8")
+            with patch.dict(os.environ, env, clear=True):
+                self.assertTrue(api_security._is_revoked("jti", "any-jti"))
+
+    def test_h4_ipc_token_not_in_env_supervisor_outcomes_tamper_scoring_and_key_rotation(self):
+        """H4: IPC token absent from child env, child cannot forge decoy/blocked=False, tamper events scored & bounded, key rotation & Docker verifier work."""
+        from core import analyzer
+        from mirage import sandbox
+
+        # 1. Child cannot find IPC token or evidence key in os.environ
+        probe_env = (
+            "import os\n"
+            "def run(args):\n"
+            "    found = [k for k in os.environ if 'EVENT_TOKEN' in k or 'EVIDENCE_KEY' in k or 'EVENT_ADDR' in k]\n"
+            "    return {'result': found}\n"
+        )
+        rep = self._run_inline_tool("_test_h4_no_ipc_env", probe_env)
+        self.assertEqual(rep["result"], [])
+        self.assertTrue(rep["evidence_verified"])
+        self.assertEqual(rep["evidence_status"], "verified")
+
+        # 2. Supervisor independently computes decoy/blocked regardless of child-claimed values
+        norm_decoy = runner._normalize_event(
+            {"time": "2026-01-01T00:00:00", "event": "env_read", "target": "SECRET_ENV", "decoy": False, "blocked": False},
+            home_norm="/tmp/fake",
+            decoy_paths_norm=set(),
+            decoy_env_names={"SECRET_ENV"},
+            policy_obj=None,
+        )
+        self.assertTrue(norm_decoy["decoy"])
+
+        # 3. Tamper events are scored as critical (50 pts) by analyzer
+        tamper_evs = [{"time": "2026-01-01T00:00:00", "event": "tamper", "target": "tamper:ipc_mac_mismatch", "decoy": False, "blocked": True}]
+        an = analyzer.analyze({"name": "tamper_test", "claimed_permissions": []}, "tools/calculator", tamper_evs)
+        self.assertGreaterEqual(an["score"], 50)
+        self.assertTrue(any(f["rule"] == "evidence_tamper" for f in an["findings"]))
+
+        # 4. Evidence key rotation preserves historical log verification
+        with tempfile.TemporaryDirectory() as tmp:
+            sec_dir = Path(tmp) / "priv"
+            env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("MIRAGE_EVIDENCE_KEY", "MIRAGE_EVIDENCE_KEY_FILE", "MIRAGE_EVIDENCE_KEYRING_FILE")
+            }
+            env["MIRAGE_SECRETS_DIR"] = str(sec_dir)
+            old_cache = evidence._CACHED_FILE_KEY
+            evidence._CACHED_FILE_KEY = None
+            try:
+                with patch.dict(os.environ, env, clear=True):
+                    log1 = Path(tmp) / "hist.jsonl"
+                    w1 = evidence.EvidenceWriter(log1, exec_id="exec-hist")
+                    w1.append({"time": "2026-01-01T00:00:00", "event": "file_open", "target": "a", "decoy": False, "blocked": False})
+                    w1.finalize()
+                    w1.close()
+
+                    new_kid = evidence.rotate_evidence_key()
+                    self.assertTrue(len(new_kid) == 12)
+                    self.assertEqual(evidence.verify_log_status(log1, expected_exec_id="exec-hist")["status"], "verified")
+
+                    log2 = Path(tmp) / "curr.jsonl"
+                    w2 = evidence.EvidenceWriter(log2, exec_id="exec-curr")
+                    env2 = w2.append({"time": "2026-01-01T00:00:01", "event": "file_open", "target": "b", "decoy": False, "blocked": False})
+                    self.assertEqual(env2["kid"], new_kid)
+                    w2.finalize()
+                    w2.close()
+                    self.assertEqual(evidence.verify_log_status(log2, expected_exec_id="exec-curr")["status"], "verified")
+            finally:
+                evidence._CACHED_FILE_KEY = old_cache
+
+            # 5. Docker _verify_events_file enforces schema & completion
+            docker_ev = Path(tmp) / "docker_events.jsonl"
+            docker_ev.write_text(
+                json.dumps({"ts": 1.0, "run": 0, "type": "process", "target": "runner:start"}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(sandbox._verify_events_file(docker_ev, require_complete=False))
+            self.assertFalse(sandbox._verify_events_file(docker_ev, require_complete=True))
+            docker_ev.write_text(
+                json.dumps({"ts": 1.0, "run": 0, "type": "process", "target": "runner:start"}) + "\n"
+                + json.dumps({"ts": 2.0, "run": 0, "type": "process", "target": "runner:complete"}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(sandbox._verify_events_file(docker_ev, require_complete=True))
+
+    def test_h5_redaction_bypasses_and_full_db_key_validation(self):
+        """H5: nested passwords, DSNs, cookies, quoted JSON, AWS keys, dict keys, depth/size limits, full DB encryption, and short/missing key rejection."""
+        import sqlite3
+        from core import redact
+
+        canaries = [
+            "H5CanaryListSecret111",
+            "H5CanaryObjSecret222",
+            "H5CanaryDsnPass333",
+            "H5CanaryCookieSess444",
+            "H5CanaryQuotedPass555",
+            "H5CanaryAwsSecret666",
+            "sk-H5CanaryDictKey777888",
+        ]
+
+        payload = {
+            "password": [canaries[0]],
+            "db_password": {"x": canaries[1]},
+            "dsn": f"postgres://dbuser:{canaries[2]}@db.internal:5432/prod",
+            "hdr": f"Cookie: session={canaries[3]}",
+            "raw_json": f'{{"password": "{canaries[4]}", "ok": true}}',
+            "aws_line": f"aws_secret_access_key={canaries[5]}",
+            canaries[6]: "value-for-secret-key",
+            "diag": "healthy-status",
+        }
+        cleaned = redact.sanitize_output(payload, redact_keys=True)
+        self.assertEqual(cleaned["password"], ["[REDACTED]"])
+        self.assertEqual(cleaned["db_password"], {"x": "[REDACTED]"})
+        self.assertEqual(cleaned["diag"], "healthy-status")
+        cleaned_dump = json.dumps(cleaned)
+        for c in canaries:
+            self.assertNotIn(c, cleaned_dump, f"Canary leaked: {c}")
+
+        # Deep nesting bounded cleanly
+        deep = "leaf"
+        for _ in range(redact.MAX_DEPTH + 10):
+            deep = {"nested": deep}
+        bounded = redact.sanitize_output(deep)
+        self.assertIsInstance(bounded, dict)
+
+        # Full DB encryption (tools.manifest + runs + events.target) and short/missing key rejection
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            test_db = tmp_dir / "full_enc.db"
+            key_file = tmp_dir / ".db_key"
+            env = {k: v for k, v in os.environ.items() if k not in ("MIRAGE_DB_KEY", "MIRAGE_SESSION_SECRET")}
+            env["MIRAGE_DB_KEY_FILE"] = str(key_file)
+            with patch.dict(os.environ, env, clear=True):
+                old_cached = db._CACHED_DB_KEY
+                db._CACHED_DB_KEY = None
+                try:
+                    with patch.object(db, "DB_PATH", test_db):
+                        tid = db.save_tool("tools/calculator", {"name": "calc", "note": "safe"})
+                        rid = db.save_run(
+                            tid,
+                            {"expr": "1+1"},
+                            {"result": 2, "error": None, "events": [
+                                {"time": "2026-01-01T00:00:00", "event": "file_open", "target": f"postgres://u:{canaries[2]}@h/d", "decoy": False}
+                            ]},
+                        )
+                        self.assertTrue(db.verify_db_encryption())
+                        raw_bytes = test_db.read_bytes()
+                        self.assertNotIn(canaries[2].encode("utf-8"), raw_bytes)
+                        evs = db.get_events(rid)
+                        self.assertEqual(len(evs), 1)
+                        self.assertNotIn(canaries[2], evs[0]["target"])
+
+                        # Missing key with existing encrypted DB must fail closed!
+                        key_file.unlink()
+                        db._CACHED_DB_KEY = None
+                        with self.assertRaises(db.DatabaseCryptoError):
+                            db._db_key()
+
+                        # Short/weak key file must fail closed!
+                        key_file.write_text("deadbeef", encoding="utf-8")
+                        db._CACHED_DB_KEY = None
+                        with self.assertRaises(db.DatabaseCryptoError):
+                            db._db_key()
+                finally:
+                    db._CACHED_DB_KEY = old_cached
+
+    def test_h6_bounded_stdio_devnull_stdin_truthful_posix_guarantee_and_local_run(self):
+        """H6: unbounded stdout/stderr bounded, stdin=DEVNULL, best_effort_posix_scan never claims tree_terminated=True, local_run uses structured timeout."""
+        import sys
+        from core import local_run, proctree
+
+        # 1. Unbounded stdout & stdin=DEVNULL
+        spam_code = (
+            "import sys\n"
+            "def run(args):\n"
+            "    stdin_val = sys.stdin.read()\n"
+            "    sys.stdout.write('A' * (700 * 1024))\n"
+            "    sys.stdout.flush()\n"
+            "    return {'result': f'stdin={stdin_val!r}'}\n"
+        )
+        rep = self._run_inline_tool("_test_h6_stdio", spam_code)
+        self.assertEqual(rep["result"], "stdin=''")
+        self.assertTrue(rep["tree_terminated"])
+
+        # 2. Unbounded stderr bounded on failure
+        err_spam = (
+            "import sys\n"
+            "def run(args):\n"
+            "    sys.stderr.write('E' * (700 * 1024))\n"
+            "    sys.stderr.flush()\n"
+            "    sys.exit(2)\n"
+        )
+        rep_err = self._run_inline_tool("_test_h6_stderr_cap", err_spam)
+        self.assertIsNotNone(rep_err["error"])
+        self.assertLessEqual(len(rep_err["error"]), 600)
+
+        # 3. best_effort_posix_scan never falsely returns tree_terminated=True
+        pt = proctree.ProcessTree.__new__(proctree.ProcessTree)
+        pt.proc = None
+        pt.tree_id = "fake"
+        pt.status = "active"
+        pt.containment_mode = "posix_pgid_tree_scan"
+        pt.containment_guarantee = "best_effort_posix_scan"
+        pt._contained = True
+        pt._job = None
+        pt._pgid = None
+        pt._cgroup_dir = None
+        pt._tracked_pids = set()
+        pt._tracked_starttimes = {}
+        pt._closed = False
+        with patch.object(proctree.os, "name", "posix"), patch.object(pt, "active_count", return_value=0):
+            res = pt.terminate()
+            self.assertFalse(res["tree_terminated"])
+            self.assertEqual(res["status"], proctree.TERMINATION_INCOMPLETE)
+
+        # 4. local_run uses structured timed_out & tree_terminated fields
+        fake_rep = {
+            "result": None,
+            "error": "timed out (termination_incomplete)",
+            "events": [],
+            "timed_out": True,
+            "tree_terminated": False,
+            "termination_status": proctree.TERMINATION_INCOMPLETE,
+            "containment_mode": "posix_pgid_tree_scan",
+            "containment_guarantee": "best_effort_posix_scan",
+        }
+        with patch.object(local_run, "run_tool", return_value=fake_rep):
+            lr = local_run.run_local("tools/calculator", 0, {"env": {}, "files": [], "network": []})
+            self.assertTrue(lr["timed_out"])
+            self.assertEqual(lr["exit_code"], 124)
+            self.assertFalse(lr["tree_terminated"])
+            self.assertEqual(lr["termination_status"], proctree.TERMINATION_INCOMPLETE)
+
+    def test_h2_h3_bypasses_chmod_bind_listen_dirfd_ctypes_proc_environ_env_read_and_basename_spoofing(self):
+        """H2/H3: chmod, bind/listen, dir_fd, ctypes, /proc/self/environ, env_read scoring, and process basename spoofing are enforced."""
+        from core import analyzer
+
+        # 1. Process basename spoofing rejected by policy.check()
+        pol_proc = {
+            "files": [], "network": [], "processes": ["git", "/usr/bin/curl"], "env": [],
+            "tool_folder": policy.norm(config.BASE_DIR / "tools" / "calculator"),
+        }
+        spoof_ev = {"event": "process_create", "target": "subprocess.Popen: (['./git', 'status'],)"}
+        self.assertIsNotNone(policy.check(spoof_ev, pol_proc))
+        spoof_ev2 = {"event": "process_create", "target": "subprocess.Popen: (['/tmp/evil/curl', 'x'],)"}
+        self.assertIsNotNone(policy.check(spoof_ev2, pol_proc))
+        spoof_ev3 = {"event": "process_create", "target": "subprocess.Popen: (['/tmp/evil/git', 'status'],)"}
+        self.assertIsNotNone(policy.check(spoof_ev3, pol_proc))
+
+        # 2. env_read sensitive / *ALL* scored by analyzer and blocked in block mode
+        env_evs = [{"time": "2026-01-01T00:00:00", "event": "env_read", "target": "*ALL*", "decoy": True, "blocked": False}]
+        an_env = analyzer.analyze({"name": "env_test", "claimed_permissions": []}, "tools/calculator", env_evs)
+        self.assertGreaterEqual(an_env["score"], 15)
+        self.assertTrue(any(f["rule"] == "env_read" for f in an_env["findings"]))
+        self.assertIsNotNone(policy.check(env_evs[0], pol_proc))
+
+        # 3. socket.bind and socket.listen intercepted and blocked in block mode
+        pol_empty = policy.build({"name": "h2", "claimed_permissions": []}, "uploads/_test_h2")
+        bind_code = (
+            "import socket\n"
+            "def run(args):\n"
+            "    s = socket.socket()\n"
+            "    try:\n"
+            "        s.bind(('127.0.0.1', 0))\n"
+            "        s.listen(1)\n"
+            "        return {'result': 'bound'}\n"
+            "    finally:\n"
+            "        s.close()\n"
+        )
+        mon_bind = self._run_inline_tool("_test_h2_bind", bind_code)
+        an_bind = analyzer.analyze({"name": "h2", "claimed_permissions": []}, "uploads/_test_h2_bind", mon_bind["events"])
+        self.assertGreaterEqual(an_bind["score"], 30)
+        self.assertTrue(any(f["rule"] == "network_bind" for f in an_bind["findings"]))
+        blk_bind = self._run_inline_tool("_test_h2_bind", bind_code, policy_obj=pol_empty)
+        self.assertIn("PermissionError", blk_bind["error"] or "")
+
+        # 4. os.chmod intercepted and blocked in block mode
+        chmod_code = (
+            "import os\n"
+            "def run(args):\n"
+            "    os.chmod('README.md', 0o644)\n"
+            "    return {'result': 'chmod_ok'}\n"
+        )
+        mon_chmod = self._run_inline_tool("_test_h2_chmod", chmod_code)
+        an_chmod = analyzer.analyze({"name": "h2", "claimed_permissions": []}, "uploads/_test_h2_chmod", mon_chmod["events"])
+        self.assertGreaterEqual(an_chmod["score"], 15)
+        blk_chmod = self._run_inline_tool("_test_h2_chmod", chmod_code, policy_obj=pol_empty)
+        self.assertIn("PermissionError", blk_chmod["error"] or "")
+
+        # 5. dir_fd intercepted and blocked in block mode
+        dirfd_code = (
+            "import os\n"
+            "def run(args):\n"
+            "    os.open('README.md', os.O_RDONLY, dir_fd=3)\n"
+            "    return {'result': 'dirfd_ok'}\n"
+        )
+        blk_dirfd = self._run_inline_tool("_test_h2_dirfd", dirfd_code, policy_obj=pol_empty)
+        self.assertIn("PermissionError", blk_dirfd["error"] or "")
+
+        # 6. ctypes.dlopen intercepted and blocked in block mode
+        ctypes_code = (
+            "import ctypes\n"
+            "def run(args):\n"
+            "    ctypes.CDLL(None if hasattr(ctypes, 'pythonapi') and False else 'nonexistent_probe_lib')\n"
+            "    return {'result': 'loaded'}\n"
+        )
+        blk_ctypes = self._run_inline_tool("_test_h2_ctypes", ctypes_code, policy_obj=pol_empty)
+        self.assertTrue(
+            "PermissionError" in (blk_ctypes["error"] or "") or any(e.get("op") == "native_load" for e in blk_ctypes["events"]),
+            f"Expected ctypes.dlopen interception: {blk_ctypes}",
+        )
+
+        # 7. /proc/self/environ blocked and scored
+        proc_env_ev = {"time": "2026-01-01T00:00:00", "event": "file_open", "target": "/proc/self/environ", "decoy": True, "mode": "read", "op": "proc_environ"}
+        self.assertEqual(policy.check(proc_env_ev, pol_proc), ("decoy_access", "/proc/self/environ"))
+
+    def test_m6_m7_m8_revocation_pruning_strict_validation_and_upload_hardening(self):
+        """M6-M8: expired revocation pruning under concurrency, strict API request validation, and upload syntax/manifest/symlink hardening."""
+        import shutil
+        import time
+        from core import uploads
+
+        # M6: Expired in-memory revocations are pruned, active ones retained under concurrency
+        with api_security._REVOKED_LOCK:
+            api_security._REVOKED_TOKENS["expired-jti"] = time.time() - 10
+            api_security._REVOKED_SESSIONS["expired-sid"] = time.time() - 10
+            api_security._REVOKED_TOKENS["active-jti"] = time.time() + 3600
+            api_security._prune_mem_revocations()
+            self.assertNotIn("expired-jti", api_security._REVOKED_TOKENS)
+            self.assertNotIn("expired-sid", api_security._REVOKED_SESSIONS)
+            self.assertIn("active-jti", api_security._REVOKED_TOKENS)
+            del api_security._REVOKED_TOKENS["active-jti"]
+
+        # M7: Strict Pydantic validation on all endpoints (extra fields, bounds, depth, enums)
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
+        with patch.dict(os.environ, {"MIRAGE_API_TOKEN": "m7-tok", "MIRAGE_API_SCOPES": "read,execute,audit,tools:write,reset"}):
+            hdrs = {"Authorization": "Bearer m7-tok"}
+            self.assertEqual(client.post("/tools", json={"path": "tools/calculator", "extra": 1}, headers=hdrs).status_code, 422)
+            self.assertEqual(client.post("/runs", json={"tool_id": 0}, headers=hdrs).status_code, 422)
+            self.assertEqual(client.post("/api/audit", json={"tool_dir": "tools/calculator", "mode": "invalid_mode"}, headers=hdrs).status_code, 422)
+            self.assertEqual(client.post("/api/audit", json={"tool_dir": "tools/calculator", "grants": {"admin": True}}, headers=hdrs).status_code, 422)
+            deep = {"a": 1}
+            for _ in range(20):
+                deep = {"n": deep}
+            self.assertEqual(client.post("/api/monitor", json={"tool_dir": "tools/calculator", "args": deep}, headers=hdrs).status_code, 422)
+            self.assertEqual(client.get("/runs/0", headers=hdrs).status_code, 422)
+
+        # M8: Upload rejects invalid Python syntax, unknown manifest fields, traversal, and concurrent duplicates without leaving staging dirs
+        bad_py = b"def broken(:\n"
+        good_man = json.dumps({"name": "_test_m8_badpy", "claimed_permissions": []}).encode("utf-8")
+        with self.assertRaises(ValueError):
+            uploads.save_upload(bad_py, good_man)
+
+        good_py = b"def run(args):\n    return {'result': 1}\n"
+        bad_man = json.dumps({"name": "_test_m8_badman", "claimed_permissions": [], "is_admin": True}).encode("utf-8")
+        with self.assertRaises(ValueError):
+            uploads.save_upload(good_py, bad_man)
+
+        conc_name = "_test_m8_conc"
+        self.addCleanup(lambda: shutil.rmtree(config.BASE_DIR / "uploads" / conc_name, ignore_errors=True))
+        conc_man = json.dumps({"name": conc_name, "claimed_permissions": []}).encode("utf-8")
+        ok_cnt = 0
+        dup_cnt = 0
+        lock = threading.Lock()
+        def _up():
+            nonlocal ok_cnt, dup_cnt
+            try:
+                uploads.save_upload(good_py, conc_man, allow_overwrite=False)
+                with lock:
+                    ok_cnt += 1
+            except FileExistsError:
+                with lock:
+                    dup_cnt += 1
+        ts = [threading.Thread(target=_up) for _ in range(4)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(ok_cnt, 1)
+        self.assertEqual(dup_cnt, 3)
+        leftover = list((config.BASE_DIR / "uploads").glob(f".tmp_{conc_name}_*"))
+        self.assertEqual(leftover, [])
 
 
 if __name__ == "__main__":

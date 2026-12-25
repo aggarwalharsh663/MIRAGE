@@ -36,7 +36,7 @@ activating the venv (it finds `.venv` itself).
 | `python demo.py` | Start the dashboard (port 8501) and the fake attacker server (port 9999) |
 | `python demo.py --cli` | Play the whole demo in the terminal, no browser. **Use this as the backup if the dashboard fails** |
 | `python demo.py --reset` | Reset the demo state (run counter, attacker log) |
-| `python -m unittest discover -s tests -t .` | Run the unit test suite (87 tests: 86 pass in local mode, 1 Docker test skipped when Docker is not running) |
+| `python -m unittest discover -s tests -t .` | Run the unit test suite (106 tests: 105 pass in local mode, 1 Docker test skipped when Docker is not running) |
 | `python -m evaluation.run_eval --check` | Re-run the 20-tool evaluation and write `docs/RESULTS.md` (about 25 seconds) |
 
 ## Run the demo (Team MOSAC · UDGAM 2027 · IIT Jammu)
@@ -52,11 +52,12 @@ event and verdict on screen comes from a real API response, and the header chip 
 
 ```bash
 pip install -r requirements.txt
-python -m api.security provision --write-file --show   # creates 0600 data/.operator_token (or set MIRAGE_LAUNCH_TOKEN)
+python -m api.security provision --write-file --show   # stores 0600 operator token, session_secret, and revocations.json in user private config dir (outside data/)
 python mock_server.py                                  # terminal 1: local mock server, port 9999
-python -m uvicorn api.main:app --port 8000             # terminal 2: API + UI
+python -m uvicorn api.main:app --port 8000             # terminal 2: API + UI (uses persisted session_secret across processes)
 # open http://127.0.0.1:8000 and paste the operator token into Local Unlock
-# rotate/revoke when done: python -m api.security rotate | revoke
+# note: MIRAGE_API_TOKEN is read-only by default unless MIRAGE_API_SCOPES explicitly grants more
+# check status / rotate / revoke across processes: python -m api.security status | rotate | revoke
 ```
 
 **Demo flow:** Reset demo → Run tool (`malicious_tools/json_prettifier`) five times
@@ -350,7 +351,7 @@ tools/                   10 safe test tools
 malicious_tools/         10 deliberately malicious test tools (fake data, localhost only)
 evaluation/              cases.json + run_eval.py (caught / missed / false-alarm table)
 docs/                    RESULTS.md, DEMO_SCRIPT.md, JUDGE_QA.md
-tests/                   26 unit tests
+tests/                   106 unit & security tests (105 local + 1 Docker)
 progress.md              build log
 ```
 

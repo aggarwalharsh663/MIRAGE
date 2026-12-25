@@ -195,9 +195,9 @@ def _decoy_files(grants: dict[str, Any]) -> list[str]:
     return expand_files(_validate_files(grants.get("files")))
 
 
-def _verify_events_file(events_path: Path) -> bool:
-    """Verify events.jsonl is valid NDJSON starting with the runner:start marker."""
-    if not events_path.is_file():
+def _verify_events_file(events_path: Path, require_complete: bool = False) -> bool:
+    """Verify events.jsonl is valid NDJSON with valid schema, runner:start, and optional completion."""
+    if not events_path.is_file() or events_path.is_symlink():
         return False
     try:
         lines = [ln for ln in events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -206,12 +206,21 @@ def _verify_events_file(events_path: Path) -> bool:
     if not lines:
         return False
     try:
-        first = json.loads(lines[0])
+        parsed = [json.loads(ln) for ln in lines]
+        first = parsed[0]
         if first.get("type") != "process" or first.get("target") != "runner:start":
             return False
-        for ln in lines[1:]:
-            json.loads(ln)
-    except (json.JSONDecodeError, AttributeError):
+        for rec in parsed:
+            if not isinstance(rec, dict):
+                return False
+            for field in ("ts", "run", "type", "target"):
+                if field not in rec:
+                    return False
+        if require_complete:
+            last = parsed[-1]
+            if not (last.get("type") == "process" and last.get("target") in ("runner:complete", "events truncated")):
+                return False
+    except (json.JSONDecodeError, AttributeError, TypeError):
         return False
     return True
 

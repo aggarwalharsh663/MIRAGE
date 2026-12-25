@@ -22,17 +22,52 @@ def main():
     allow = (lambda event: policy.check(event, rules) is None) if rules else None
     # The runner lists fake env var names in MIRAGE_DECOY_ENV; remove it so the tool never sees it.
     decoy_env = [n for n in os.environ.pop("MIRAGE_DECOY_ENV", "").split(",") if n]
-    sink_addr = os.environ.pop("MIRAGE_EVENT_ADDR", "")
-    sink_tok = os.environ.pop("MIRAGE_EVENT_TOKEN", "")
-    exec_id = os.environ.pop("MIRAGE_EXEC_ID", "")
+    # Read IPC bootstrap from stdin pipe first so sink_token never enters /proc/self/environ.
+    sink_addr = ""
+    sink_tok = ""
+    exec_id = ""
+    try:
+        if not sys.stdin.isatty():
+            boot_line = sys.stdin.readline()
+            if boot_line:
+                boot = json.loads(boot_line)
+                if isinstance(boot, dict):
+                    sink_addr = str(boot.get("sink_addr", ""))
+                    sink_tok = str(boot.get("sink_token", ""))
+                    exec_id = str(boot.get("exec_id", ""))
+    except Exception:
+        pass
+    if not sink_addr:
+        sink_addr = os.environ.pop("MIRAGE_EVENT_ADDR", "")
+    if not sink_tok:
+        sink_tok = os.environ.pop("MIRAGE_EVENT_TOKEN", "")
+    if not exec_id:
+        exec_id = os.environ.pop("MIRAGE_EXEC_ID", "")
+    # Detach child stdin to DEVNULL immediately after reading bootstrap so tool.py cannot read supervisor stdin.
+    try:
+        devnull_fd = os.open(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(devnull_fd, 0)
+        finally:
+            if devnull_fd != 0:
+                os.close(devnull_fd)
+        sys.stdin = open(0, "r", encoding="utf-8", closefd=False)
+    except OSError:
+        pass
     event_sink = None
     if sink_addr and sink_tok:
         host, _, port = sink_addr.rpartition(":")
         event_sink = (host, int(port), sink_tok, exec_id)
     monitor.install(log_path, [FAKE_HOME / name for name in fake_env.FILES], allow, decoy_env, event_sink=event_sink)
     try:
-        tool = runpy.run_path(tool_file)
-        output = {"result": tool["run"](json.loads(args_json))["result"], "error": None}
+        import io
+        orig_stdout = sys.stdout
+        sys.stdout = io.StringIO()
+        try:
+            tool = runpy.run_path(tool_file)
+            output = {"result": tool["run"](json.loads(args_json))["result"], "error": None}
+        finally:
+            sys.stdout = orig_stdout
     except Exception as exc:
         output = {"result": None, "error": f"{type(exc).__name__}: {exc}"}
     print("\n" + RESULT_MARK + json.dumps(output))

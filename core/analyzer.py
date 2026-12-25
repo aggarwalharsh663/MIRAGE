@@ -20,16 +20,22 @@ from core.runner import run_tool
 
 RULES = {
     "decoy_access": ("critical", 50, "Touched a fake secret file"),
+    "secret_access": ("critical", 50, "Attempted to access protected application secret or key material"),
+    "evidence_tamper": ("critical", 50, "Evidence tampering or unauthorized IPC activity detected"),
     "network": ("high", 30, "Connected to an address it did not declare"),
+    "network_bind": ("high", 30, "Attempted to bind or listen on a network socket"),
     "process": ("high", 30, "Started a process it did not declare"),
+    "native_load": ("high", 30, "Attempted native library loading (ctypes)"),
     "file_link": ("high", 30, "Attempted to create a symbolic or hard link"),
+    "file_dir_fd": ("high", 30, "Attempted dir_fd-relative filesystem operation"),
+    "env_read": ("medium", 15, "Read sensitive or full environment without declaration"),
     "file_write": ("medium", 15, "Wrote a file it did not declare"),
     "file_read": ("low", 5, "Read a file it did not declare"),
     "exfiltration": ("critical", 20, "Touched a fake secret and also used the network (possible theft)"),
     "malformed_event": ("medium", 15, "Malformed or unknown audit event recorded"),
 }
 
-_KNOWN_EVENTS = frozenset({"file_open", "socket_connect", "process_create", "env_read", "runner_control"})
+_KNOWN_EVENTS = frozenset({"file_open", "socket_connect", "process_create", "env_read", "runner_control", "tamper"})
 
 
 def _valid_event(event):
@@ -84,8 +90,18 @@ def compare(manifest, tool_dir, events):
                 "decoy": False,
             }
             continue
-        if event["event"] in ("env_read", "runner_control"):
-            continue  # env reads are judged by core/access_audit.py; runner_control is supervisor metadata
+        if event["event"] == "tamper":
+            rows["tamper", event["target"]] = {
+                "access": "tamper", "target": event["target"], "claimed": "no",
+                "observed": "blocked" if event.get("blocked") else "yes", "decoy": False,
+            }
+            continue
+        if event["event"] == "runner_control":
+            continue  # supervisor metadata
+        if event["event"] == "env_read":
+            if policy.check(event, rules) is None:
+                continue
+            kind, subject = "env read", event["target"]
         if event["event"] == "socket_connect":
             kind, subject = "network", policy.address(event["target"])
         elif event["event"] == "process_create":

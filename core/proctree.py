@@ -230,11 +230,30 @@ class ProcessTree:
                 self.containment_mode = "posix_pgid_tree_scan"
                 self.containment_guarantee = "best_effort_posix_scan"
 
-    def popen_kwargs(self) -> dict[str, Any]:
+    def popen_kwargs(self, timeout: int | float = 30) -> dict[str, Any]:
         """Return platform-specific Popen keyword arguments to isolate the process tree."""
         if os.name == "nt":
             return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-        return {"start_new_session": True}
+        def _posix_preexec() -> None:
+            try:
+                import resource
+                mem_bytes = 1024 * 1024 * 1024  # 1 GiB virtual address cap
+                cpu_secs = max(5, int(timeout) + 5)
+                for lim, val in (
+                    (resource.RLIMIT_AS, (mem_bytes, mem_bytes)),
+                    (resource.RLIMIT_CPU, (cpu_secs, cpu_secs)),
+                    (resource.RLIMIT_NOFILE, (256, 256)),
+                ):
+                    try:
+                        cur_soft, cur_hard = resource.getrlimit(lim)
+                        new_soft = min(val[0], cur_hard) if cur_hard != resource.RLIM_INFINITY else val[0]
+                        new_hard = min(val[1], cur_hard) if cur_hard != resource.RLIM_INFINITY else val[1]
+                        resource.setrlimit(lim, (new_soft, new_hard))
+                    except (ValueError, OSError):
+                        pass
+            except Exception:
+                pass
+        return {"start_new_session": True, "preexec_fn": _posix_preexec}
 
     def attach(self, proc: subprocess.Popen[Any]) -> None:
         """Bind a freshly spawned Popen process into the containment boundary."""
@@ -434,13 +453,17 @@ class ProcessTree:
             time.sleep(0.02)
             remaining = self.active_count()
 
-        if remaining == 0:
+        if remaining == 0 and self.containment_guarantee in ("kernel_job_object", "kernel_cgroup_v2"):
             self.status = TREE_TERMINATED
+            verified_clean = True
         else:
+            # Best-effort POSIX scan without cgroup v2 cannot prove double-fork/setsid/scrubbed-env
+            # descendants are dead; never falsely claim tree_terminated=True.
             self.status = TERMINATION_INCOMPLETE
+            verified_clean = False
         return {
             "status": self.status,
-            "tree_terminated": remaining == 0,
+            "tree_terminated": verified_clean,
             "remaining": remaining,
             "containment_mode": self.containment_mode,
             "containment_guarantee": self.containment_guarantee,

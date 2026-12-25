@@ -10,7 +10,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-_KEY_LOCK = threading.Lock()
+_KEY_LOCK = threading.RLock()
 _CACHED_FILE_KEY: bytes | None = None
 GENESIS_MAC = "GENESIS"
 MAX_LOG_BYTES = 16 * 1024 * 1024
@@ -21,12 +21,87 @@ class EvidenceTamperedError(ValueError):
     """Raised when an evidence log fails integrity, sequence, or provenance verification."""
 
 
+def _key_id(key: bytes) -> str:
+    return hashlib.sha256(key).hexdigest()[:12]
+
+
 def _default_key_path() -> Path:
-    override = os.getenv("MIRAGE_EVIDENCE_KEY_FILE", "").strip()
-    if override:
-        return Path(override)
-    from config import BASE_DIR
-    return BASE_DIR / "data" / ".evidence_key"
+    from core import secrets_store
+    return secrets_store.resolve_secret_path(
+        "evidence_key",
+        env_var="MIRAGE_EVIDENCE_KEY_FILE",
+        legacy_filename=".evidence_key",
+    )
+
+
+def _keyring_path() -> Path:
+    from core import secrets_store
+    return secrets_store.resolve_secret_path(
+        "evidence_keyring.json",
+        env_var="MIRAGE_EVIDENCE_KEYRING_FILE",
+    )
+
+
+def _load_keyring() -> dict[str, bytes]:
+    kr_path = _keyring_path()
+    if not kr_path.is_file():
+        return {}
+    try:
+        data = json.loads(kr_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        out: dict[str, bytes] = {}
+        for kid, hex_val in data.items():
+            if isinstance(kid, str) and isinstance(hex_val, str) and len(hex_val) >= 32:
+                out[kid] = bytes.fromhex(hex_val)
+        return out
+    except Exception:
+        return {}
+
+
+def rotate_evidence_key() -> str:
+    """Rotate the persisted evidence HMAC key while retaining prior keys for historical verification."""
+    global _CACHED_FILE_KEY
+    from core import secrets_store
+    with _KEY_LOCK:
+        old_key = get_evidence_key()
+        kr_path = _keyring_path()
+        kr = _load_keyring()
+        kr[_key_id(old_key)] = old_key
+        new_key = secrets.token_bytes(32)
+        new_kid = _key_id(new_key)
+        kr[new_kid] = new_key
+        secrets_store.atomic_write_secret(
+            kr_path,
+            (json.dumps({k: v.hex() for k, v in kr.items()}, separators=(",", ":")) + "\n").encode("utf-8"),
+        )
+        key_path = _default_key_path()
+        secrets_store.atomic_write_secret(key_path, (new_key.hex() + "\n").encode("ascii"))
+        _CACHED_FILE_KEY = new_key
+        return new_kid
+
+
+def rotate_logs_if_needed(log_dir: Path | str, max_files: int = 200) -> int:
+    """Archive oldest finalized logs into log_dir/archive when count exceeds max_files."""
+    d = Path(log_dir)
+    if not d.is_dir():
+        return 0
+    files = sorted((p for p in d.glob("*.jsonl") if p.is_file()), key=lambda p: p.stat().st_mtime)
+    excess = len(files) - max_files
+    if excess <= 0:
+        return 0
+    arch = d / "archive"
+    arch.mkdir(parents=True, exist_ok=True)
+    moved = 0
+    for p in files[:excess]:
+        try:
+            st = verify_log_status(p, require_complete=False)
+            if st["valid"]:
+                os.replace(p, arch / p.name)
+                moved += 1
+        except OSError:
+            continue
+    return moved
 
 
 def get_evidence_key(key: bytes | None = None) -> bytes:
@@ -42,8 +117,10 @@ def get_evidence_key(key: bytes | None = None) -> bytes:
     with _KEY_LOCK:
         if _CACHED_FILE_KEY is not None:
             return _CACHED_FILE_KEY
+        from core import secrets_store
         key_path = _default_key_path()
-        key_path.parent.mkdir(parents=True, exist_ok=True)
+        secrets_store.ensure_private_dir(key_path.parent)
+        secrets_store.validate_secret_file(key_path)
         if key_path.is_file():
             raw = key_path.read_text(encoding="utf-8").strip()
             if len(raw) >= 32:
@@ -58,6 +135,7 @@ def get_evidence_key(key: bytes | None = None) -> bytes:
             fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.write(fd, (new_key.hex() + "\n").encode("ascii"))
         except FileExistsError:
+            secrets_store.validate_secret_file(key_path)
             raw = key_path.read_text(encoding="utf-8").strip()
             _CACHED_FILE_KEY = bytes.fromhex(raw) if len(raw) == 64 else hashlib.sha256(raw.encode("utf-8")).digest()
             return _CACHED_FILE_KEY
@@ -94,6 +172,7 @@ class EvidenceWriter:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.exec_id = exec_id or secrets.token_urlsafe(16)
         self._key = get_evidence_key(key)
+        self._kid = _key_id(self._key)
         self._seq = 0
         self._prev_mac = GENESIS_MAC
         self._lock = threading.Lock()
@@ -123,6 +202,7 @@ class EvidenceWriter:
             envelope = {
                 "seq": self._seq,
                 "exec_id": self.exec_id,
+                "kid": self._kid,
                 "prev_mac": self._prev_mac,
                 "payload": payload,
                 "mac": mac,
@@ -269,7 +349,10 @@ def verify_log_status(
         return {"status": "invalid", "valid": False, "events": [], "reason": f"unreadable or corrupted evidence encoding ({type(exc).__name__})", "exec_id": expected_exec_id, "count": 0, "last_mac": GENESIS_MAC}
 
     try:
-        verify_key = get_evidence_key(key)
+        active_key = get_evidence_key(key)
+        keyring = {_key_id(active_key): active_key}
+        if key is None:
+            keyring.update(_load_keyring())
     except Exception as exc:
         return {"status": "verification_error", "valid": False, "events": [], "reason": f"verification key error ({type(exc).__name__})", "exec_id": expected_exec_id, "count": 0, "last_mac": GENESIS_MAC}
 
@@ -321,6 +404,13 @@ def verify_log_status(
                 or not isinstance(mac, str)
             ):
                 return {"status": "invalid", "valid": False, "events": [], "reason": f"invalid payload/mac at record {idx}", "exec_id": seen_exec_id, "count": len(events), "last_mac": expected_prev}
+            rec_kid = rec.get("kid")
+            if isinstance(rec_kid, str) and rec_kid:
+                verify_key = keyring.get(rec_kid)
+                if verify_key is None:
+                    return {"status": "verification_error", "valid": False, "events": [], "reason": f"unknown key id {rec_kid!r} at record {idx}", "exec_id": seen_exec_id, "count": len(events), "last_mac": expected_prev}
+            else:
+                verify_key = active_key
             expected_mac = _compute_mac(verify_key, seq, exec_id, prev_mac, payload)
             if not hmac.compare_digest(mac, expected_mac):
                 return {"status": "invalid", "valid": False, "events": [], "reason": f"HMAC verification failed at record {idx}", "exec_id": seen_exec_id, "count": len(events), "last_mac": expected_prev}

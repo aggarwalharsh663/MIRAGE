@@ -21,7 +21,7 @@ import sys
 from collections.abc import MutableMapping
 from datetime import datetime
 
-from core import redact
+from core import policy as _policy, redact, secrets_store
 
 PROCESS_EVENTS = {
     "subprocess.Popen", "os.system", "os.exec", "os.spawn",
@@ -117,6 +117,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
     """
     decoys = {_norm(p) for p in decoy_paths}
     decoy_names = {_key(n) for n in decoy_env}
+    sec_root = _norm(secrets_store.secrets_dir())
     python_dirs = tuple(_norm(p) + os.sep for p in {sys.prefix, sys.base_prefix})
     if event_sink is not None:
         if len(event_sink) == 4:
@@ -183,6 +184,16 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
             if allow is None:
                 raise PermissionError("MIRAGE blocked audit log access")
             return
+        if _policy._is_secret_key_path(path, sec_root=sec_root):
+            write("file_open", path, False, mode=mode, **({"op": op} if op else {}))
+            if allow is None:
+                raise PermissionError("MIRAGE blocked protected secret/evidence access")
+            return
+        if path.replace("\\", "/").startswith("/proc/") and path.replace("\\", "/").endswith("/environ"):
+            write("file_open", path, True, mode=mode, op="proc_environ")
+            if allow is None:
+                raise PermissionError("MIRAGE blocked /proc/*/environ access")
+            return
         extra = {"op": op} if op else {}
         write("file_open", path, path in decoys, mode=mode, **extra)
 
@@ -223,6 +234,13 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
             raw_dir = args[0]
             if isinstance(raw_dir, int) or not os.path.exists(os.fsdecode(raw_dir)):
                 _emit_path(raw_dir, "write", op=event)
+        elif event in ("os.chmod", "os.chown", "os.lchmod", "os.lchown"):
+            raw_p = args[0]
+            dir_fd = args[2] if len(args) > 2 else None
+            _emit_path(raw_p, "write", op="dir_fd" if isinstance(dir_fd, int) else event)
+        elif event == "socket.bind":
+            if args[1] is not None:
+                write("socket_connect", str(args[1]), op="bind")
         elif event in ("socket.connect", "socket.sendto", "socket.sendmsg"):
             if args[1] is not None:
                 write("socket_connect", str(args[1]))
@@ -244,8 +262,44 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None):
                 write("socket_connect", repr((str(host), 0)), op="dns")
         elif event in PROCESS_EVENTS:
             write("process_create", redact.format_process_event(event, args))
+        elif event in ("ctypes.dlopen", "ctypes.dlsym"):
+            lib_arg = str(args[0]) if args and args[0] is not None else "self"
+            write("process_create", f"{event}: ({lib_arg!r},)"[:300], op="native_load")
 
     sys.addaudithook(hook)
+
+    # Wrap socket.socket.listen and dir_fd-capable os.* functions to catch alternate paths.
+    _orig_listen = socket.socket.listen
+    def _tracked_listen(self, *a, **kw):
+        try:
+            addr = str(self.getsockname())
+        except OSError:
+            addr = "socket"
+        write("socket_connect", addr, op="listen")
+        return _orig_listen(self, *a, **kw)
+    socket.socket.listen = _tracked_listen
+
+    _orig_os_open = os.open
+    def _tracked_os_open(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None:
+            _emit_path(os.fspath(path), "write" if (flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)) else "read", op="dir_fd")
+        return _orig_os_open(path, flags, mode, dir_fd=dir_fd)
+    os.open = _tracked_os_open
+
+    _orig_os_unlink = os.unlink
+    def _tracked_os_unlink(path, *, dir_fd=None):
+        if dir_fd is not None:
+            _emit_path(os.fspath(path), "write", op="dir_fd")
+        return _orig_os_unlink(path, dir_fd=dir_fd)
+    os.unlink = _tracked_os_unlink
+    os.remove = _tracked_os_unlink
+
+    _orig_os_chmod = os.chmod
+    def _tracked_os_chmod(path, mode, *, dir_fd=None, follow_symlinks=True):
+        if dir_fd is not None:
+            _emit_path(os.fspath(path), "write", op="dir_fd")
+        return _orig_os_chmod(path, mode, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+    os.chmod = _tracked_os_chmod
 
     def env_read(name):
         hit = name in decoy_names

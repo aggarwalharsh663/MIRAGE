@@ -36,10 +36,12 @@ CREATE TABLE IF NOT EXISTS events (
 
 
 def _db_key_path() -> Path:
-    override = os.getenv("MIRAGE_DB_KEY_FILE", "").strip()
-    if override:
-        return Path(override)
-    return BASE_DIR / "data" / ".db_key"
+    from core import secrets_store
+    return secrets_store.resolve_secret_path(
+        "db_key",
+        env_var="MIRAGE_DB_KEY_FILE",
+        legacy_filename=".db_key",
+    )
 
 
 def _db_key() -> bytes:
@@ -50,24 +52,45 @@ def _db_key() -> bytes:
     with _DB_KEY_LOCK:
         if _CACHED_DB_KEY is not None:
             return _CACHED_DB_KEY
+        from core import secrets_store
         key_path = _db_key_path()
-        key_path.parent.mkdir(parents=True, exist_ok=True)
+        secrets_store.ensure_private_dir(key_path.parent)
+        secrets_store.validate_secret_file(key_path)
         if key_path.is_file():
             data = key_path.read_text(encoding="utf-8").strip()
-            if len(data) >= 32:
-                try:
-                    _CACHED_DB_KEY = bytes.fromhex(data)
-                except ValueError:
-                    _CACHED_DB_KEY = hashlib.sha256(data.encode("utf-8")).digest()
-                return _CACHED_DB_KEY
+            if len(data) < 64:
+                raise DatabaseCryptoError(f"database encryption key file too short or corrupt: {key_path}")
+            try:
+                key_bytes = bytes.fromhex(data)
+            except ValueError as exc:
+                raise DatabaseCryptoError(f"invalid database encryption key format: {key_path}") from exc
+            if len(key_bytes) < 32:
+                raise DatabaseCryptoError(f"database encryption key under 32 bytes: {key_path}")
+            _CACHED_DB_KEY = key_bytes
+            return _CACHED_DB_KEY
+        # Refuse to silently generate a new key if an encrypted database already exists without its key.
+        if DB_PATH.is_file() and DB_PATH.stat().st_size > 0:
+            try:
+                probe = sqlite3.connect(DB_PATH, timeout=2)
+                has_enc = probe.execute(
+                    "SELECT 1 FROM runs WHERE args LIKE 'enc:v1:%' OR result LIKE 'enc:v1:%' OR error LIKE 'enc:v1:%' LIMIT 1"
+                ).fetchone()
+                probe.close()
+                if has_enc:
+                    raise DatabaseCryptoError("database encryption key missing for existing encrypted database")
+            except sqlite3.Error:
+                pass
         new_key = secrets.token_bytes(32)
         fd = None
         try:
             fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.write(fd, (new_key.hex() + "\n").encode("ascii"))
         except FileExistsError:
+            secrets_store.validate_secret_file(key_path)
             data = key_path.read_text(encoding="utf-8").strip()
-            _CACHED_DB_KEY = bytes.fromhex(data) if len(data) == 64 else hashlib.sha256(data.encode("utf-8")).digest()
+            if len(data) < 64:
+                raise DatabaseCryptoError(f"database encryption key file too short: {key_path}")
+            _CACHED_DB_KEY = bytes.fromhex(data)
             return _CACHED_DB_KEY
         finally:
             if fd is not None:
@@ -112,6 +135,12 @@ def connect():
     con = sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)
     con.row_factory = sqlite3.Row
     try:
+        for p in (DB_PATH, Path(str(DB_PATH) + "-wal"), Path(str(DB_PATH) + "-shm")):
+            if p.exists():
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
         con.execute("PRAGMA foreign_keys = ON")
         con.execute("PRAGMA busy_timeout = 10000")
         con.execute("PRAGMA journal_mode = WAL")
@@ -138,14 +167,13 @@ def migrate_plaintext_records() -> dict[str, int | bool]:
         tool_rows = con.execute("SELECT id, manifest FROM tools").fetchall()
         for trow in tool_rows:
             man_s = trow["manifest"]
-            if isinstance(man_s, str):
+            if isinstance(man_s, str) and not man_s.startswith(_ENC_PREFIX):
                 try:
                     clean_man = json.dumps(redact.redact_value(json.loads(man_s), redact_keys=True))
                 except Exception:
                     clean_man = redact.redact_text(man_s)
-                if clean_man != man_s:
-                    con.execute("UPDATE tools SET manifest = ? WHERE id = ?", (clean_man, trow["id"]))
-                    migrated_tools += 1
+                con.execute("UPDATE tools SET manifest = ? WHERE id = ?", (_encrypt_text(clean_man), trow["id"]))
+                migrated_tools += 1
 
         rows = con.execute("SELECT id, args, result, error FROM runs").fetchall()
         for row in rows:
@@ -178,11 +206,10 @@ def migrate_plaintext_records() -> dict[str, int | bool]:
         ev_rows = con.execute("SELECT id, target FROM events").fetchall()
         for erow in ev_rows:
             tgt = erow["target"]
-            if isinstance(tgt, str):
+            if isinstance(tgt, str) and not tgt.startswith(_ENC_PREFIX):
                 clean_tgt = redact.redact_text(tgt)
-                if clean_tgt != tgt:
-                    con.execute("UPDATE events SET target = ? WHERE id = ?", (clean_tgt, erow["id"]))
-                    migrated_events += 1
+                con.execute("UPDATE events SET target = ? WHERE id = ?", (_encrypt_text(clean_tgt), erow["id"]))
+                migrated_events += 1
     # Checkpoint WAL so old plaintext frames are flushed/truncated from the WAL file.
     con2 = sqlite3.connect(DB_PATH, timeout=10)
     try:
@@ -199,29 +226,38 @@ def migrate_plaintext_records() -> dict[str, int | bool]:
 
 
 def verify_db_encryption() -> bool:
-    """Verify no plaintext non-null runs columns remain unencrypted."""
+    """Verify no plaintext non-null sensitive columns remain in tools, runs, or events."""
     with connect() as con:
-        rows = con.execute("SELECT args, result, error FROM runs").fetchall()
-        for row in rows:
+        for row in con.execute("SELECT manifest FROM tools"):
+            if row["manifest"] is not None and not str(row["manifest"]).startswith(_ENC_PREFIX):
+                return False
+        for row in con.execute("SELECT args, result, error FROM runs"):
             for val in (row["args"], row["result"], row["error"]):
                 if val is not None and not str(val).startswith(_ENC_PREFIX):
                     return False
+        for row in con.execute("SELECT target FROM events"):
+            if row["target"] is not None and not str(row["target"]).startswith(_ENC_PREFIX):
+                return False
     return True
 
 
 def save_tool(path, manifest):
     safe_manifest = redact.redact_value(manifest, redact_keys=True)
+    enc_manifest = _encrypt_text(json.dumps(safe_manifest))
     with connect() as con:
         con.execute("INSERT INTO tools (path, manifest) VALUES (?, ?) "
                     "ON CONFLICT(path) DO UPDATE SET manifest = excluded.manifest",
-                    (path, json.dumps(safe_manifest)))
+                    (path, enc_manifest))
         return con.execute("SELECT id FROM tools WHERE path = ?", (path,)).fetchone()["id"]
 
 
 def get_tool(tool_id):
     with connect() as con:
         row = con.execute("SELECT * FROM tools WHERE id = ?", (tool_id,)).fetchone()
-    return dict(row, manifest=json.loads(row["manifest"])) if row else None
+    if not row:
+        return None
+    raw_man = _decrypt_text(row["manifest"])
+    return dict(row, manifest=json.loads(raw_man) if raw_man else {})
 
 
 def save_run(tool_id, args, report):
@@ -237,7 +273,7 @@ def save_run(tool_id, args, report):
             (tool_id, datetime.now().isoformat(), enc_args, enc_result, enc_error)).lastrowid
         con.executemany(
             "INSERT INTO events (run_id, time, event, target, decoy, mode, blocked) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [(run_id, e["time"], e["event"], redact.redact_text(str(e["target"])),
+            [(run_id, e["time"], e["event"], _encrypt_text(redact.redact_text(str(e["target"]))),
               e["decoy"], e.get("mode"), e.get("blocked", False))
              for e in report.get("events", [])])
     return run_id
@@ -275,4 +311,7 @@ def get_events(run_id):
     with connect() as con:
         rows = con.execute("SELECT time, event, target, decoy, mode, blocked FROM events "
                            "WHERE run_id = ? ORDER BY id", (run_id,))
-        return [dict(r, decoy=bool(r["decoy"]), blocked=bool(r["blocked"])) for r in rows]
+        return [
+            dict(r, target=_decrypt_text(r["target"]), decoy=bool(r["decoy"]), blocked=bool(r["blocked"]))
+            for r in rows
+        ]

@@ -12,7 +12,7 @@ from core import access_audit, redact
 from core.runner import LOG_DIR, run_tool
 
 TYPES = {"file_open": "file_open", "socket_connect": "net_connect",
-         "process_create": "process", "env_read": "env_read", "runner_control": "process"}
+         "process_create": "process", "env_read": "env_read", "runner_control": "process", "tamper": "process"}
 
 
 def to_contract(events, run_index):
@@ -47,8 +47,10 @@ def run_local(tool_dir, run_index, grants, timeout=30):
     events_path.write_text("".join(json.dumps(e) + "\n" for e in to_contract(report["events"], run_index)),
                            encoding="utf-8")
     result = report["result"]
-    timed_out = report["error"] == "timed out"
-    exit_code = 124 if timed_out else (0 if report["error"] is None else 1)
+    timed_out = bool(report["timed_out"]) if "timed_out" in report else str(report.get("error") or "").startswith("timed out")
+    tree_terminated = bool(report.get("tree_terminated", True))
+    term_status = report.get("termination_status", "unknown")
+    exit_code = 124 if timed_out else (1 if (report.get("error") is not None or not tree_terminated) else 0)
     out_str = result if isinstance(result, str) else json.dumps(result)
     out_str = redact.redact_text(out_str[:1024 * 1024])
     err_str = redact.redact_text((report.get("error") or "")[:1024 * 1024])
@@ -56,4 +58,8 @@ def run_local(tool_dir, run_index, grants, timeout=30):
             "stdout": out_str,
             "stderr": err_str,
             "events_path": str(events_path), "timed_out": timed_out,
+            "tree_terminated": tree_terminated,
+            "termination_status": term_status,
+            "containment_mode": report.get("containment_mode", "unknown"),
+            "containment_guarantee": report.get("containment_guarantee", "none"),
             "mock_requests": []}

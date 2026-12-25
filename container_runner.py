@@ -250,6 +250,7 @@ def main() -> int:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         exit_code = 1
     finally:
+        emit("process", "runner:complete", decoy=False, decoy_id=None)
         log_fp.flush()
         log_fp.close()
 

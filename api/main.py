@@ -5,12 +5,14 @@ import secrets
 import threading
 import time
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from typing import Literal
+from fastapi import FastAPI, HTTPException, Path as FPath, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from config import BASE_DIR
 from api import security as api_security
@@ -18,16 +20,27 @@ from core import access_audit, analyzer, claims, counter as counter_mod, db, hun
 from core.runner import run_tool
 from mirage.sandbox import DockerUnavailableError
 
-app = FastAPI(title="MIRAGE")
 
-
-@app.on_event("startup")
-def _log_startup_auth_status():
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        db.migrate_plaintext_records()
+    except Exception as exc:
+        api_security.log_security_event("db_migration_failed", f"err={type(exc).__name__}")
+        raise
     st = api_security.startup_auth_status()
     if st["configured"]:
         api_security.log_security_event("startup_auth_ready", f"mode={st['mode']} scopes={','.join(st['scopes'])}")
     else:
         api_security.log_security_event("startup_auth_unconfigured", f"mode={st['mode']}")
+    yield
+    with _rate_lock:
+        _rate_buckets.clear()
+    with _state_lock:
+        _execution_records.clear()
+
+
+app = FastAPI(title="MIRAGE", lifespan=lifespan)
 
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_ARGS_BYTES = 32 * 1024
@@ -140,6 +153,10 @@ def _check_rate_limit(request: Request, bucket: str, limit: int) -> None:
         q = _rate_buckets[key]
         while q and now - q[0] >= RATE_LIMIT_WINDOW_SEC:
             q.popleft()
+        if len(_rate_buckets) > 2048:
+            stale = [k for k, dq in _rate_buckets.items() if not dq or now - dq[-1] >= RATE_LIMIT_WINDOW_SEC]
+            for k in stale:
+                del _rate_buckets[k]
         if len(q) >= limit:
             retry_after = max(1, int(RATE_LIMIT_WINDOW_SEC - (now - q[0])))
             raise HTTPException(
@@ -245,30 +262,69 @@ async def safe_exception_handler(_request: Request, _exc: Exception):
     return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
 
+def _check_json_depth(obj, depth: int = 0, max_depth: int = 16) -> None:
+    if depth > max_depth:
+        raise ValueError("JSON nesting depth exceeds limit")
+    if isinstance(obj, dict):
+        if len(obj) > 200:
+            raise ValueError("JSON object too many keys")
+        for v in obj.values():
+            _check_json_depth(v, depth + 1, max_depth)
+    elif isinstance(obj, list):
+        if len(obj) > 500:
+            raise ValueError("JSON array too large")
+        for v in obj:
+            _check_json_depth(v, depth + 1, max_depth)
+
+
 class ToolIn(BaseModel):
-    path: str  # e.g. "malicious_tools/json_prettifier"
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1, max_length=256)
 
 
 class RunIn(BaseModel):
-    tool_id: int
-    args: dict = {}
+    model_config = ConfigDict(extra="forbid")
+    tool_id: int = Field(ge=1, le=10_000_000)
+    args: dict = Field(default_factory=dict)
+
+    @field_validator("args")
+    @classmethod
+    def _val_args(cls, v: dict) -> dict:
+        _check_json_depth(v)
+        return v
 
 
 class MonitorIn(BaseModel):
-    tool_dir: str
-    args: dict = {}
+    model_config = ConfigDict(extra="forbid")
+    tool_dir: str = Field(min_length=1, max_length=256)
+    args: dict = Field(default_factory=dict)
     block: bool = False
     # When blocking, repeat the most recent unblocked run of this tool
     # (restore the run counter to what it was before that run), so the
     # before/after pair shows the same attempt with and without policy.
     repeat_last: bool = False
-    run_id: str | None = None
+    run_id: str | None = Field(default=None, max_length=128)
+
+    @field_validator("args")
+    @classmethod
+    def _val_args(cls, v: dict) -> dict:
+        _check_json_depth(v)
+        return v
 
 
 class AuditIn(BaseModel):
-    tool_dir: str
-    grants: dict = {}
-    mode: str = "docker"
+    model_config = ConfigDict(extra="forbid")
+    tool_dir: str = Field(min_length=1, max_length=256)
+    grants: dict = Field(default_factory=dict)
+    mode: Literal["local", "docker"] = "docker"
+
+    @field_validator("grants")
+    @classmethod
+    def _val_grants(cls, v: dict) -> dict:
+        if set(v.keys()) - {"env", "files", "network"}:
+            raise ValueError("unknown grant categories")
+        _check_json_depth(v)
+        return v
 
 
 def found(item):
@@ -326,6 +382,7 @@ def api_auth_session(body: AuthSessionIn, request: Request):
         scopes=auth_ctx["scopes"],
         sub=auth_ctx["sub"],
         host=valid_host,
+        parent_jti=auth_ctx.get("parent_jti"),
     )
     csrf_tok = api_security.issue_csrf_token(payload["sid"])
     is_secure = request.url.scheme == "https" or os.getenv("MIRAGE_COOKIE_SECURE") == "1"
@@ -346,7 +403,7 @@ def api_auth_session(body: AuthSessionIn, request: Request):
 def api_auth_logout(request: Request):
     principal = getattr(request.state, "principal", None)
     if principal and principal.get("auth_type") == "session":
-        api_security.revoke_session(principal.get("sid"))
+        api_security.revoke_session(principal.get("sid"), exp=principal.get("exp"))
     resp = JSONResponse(content={"authenticated": False})
     resp.delete_cookie(api_security.SESSION_COOKIE_NAME, path="/")
     return resp
@@ -430,6 +487,9 @@ def api_monitor(body: MonitorIn, request: Request):
 
     with _state_lock:
         if not body.block:
+            if len(_execution_records) > 1000:
+                oldest = next(iter(_execution_records))
+                del _execution_records[oldest]
             run_id = secrets.token_urlsafe(12)
             _execution_records[run_id] = {
                 "run_id": run_id,
@@ -474,6 +534,8 @@ def api_monitor(body: MonitorIn, request: Request):
 @app.post("/api/hunt")
 def api_hunt(body: MonitorIn, request: Request):
     _check_rate_limit(request, "runs", int(os.getenv("MIRAGE_RATE_LIMIT_RUNS", "30")))
+    if len(json.dumps(body.args).encode("utf-8")) > MAX_ARGS_BYTES:
+        raise HTTPException(413, "args payload too large")
     folder = _validated_tool_folder(body.tool_dir)
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     try:
@@ -555,13 +617,13 @@ def list_runs(request: Request):
 
 
 @app.get("/runs/{run_id}")
-def get_run(run_id: int, request: Request):
+def get_run(request: Request, run_id: int = FPath(ge=1, le=10_000_000)):
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
     return redact.sanitize_output(found(db.get_run(run_id)), redact_keys=True)
 
 
 @app.get("/runs/{run_id}/events")
-def get_events(run_id: int, request: Request):
+def get_events(request: Request, run_id: int = FPath(ge=1, le=10_000_000)):
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
     found(db.get_run(run_id))
     return redact.sanitize_output(db.get_events(run_id), redact_keys=True)

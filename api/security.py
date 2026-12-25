@@ -49,8 +49,9 @@ DEFAULT_ALLOWED_ORIGINS: frozenset[str] = frozenset({
 })
 
 _REVOKED_LOCK = threading.RLock()
-_REVOKED_SESSIONS: set[str] = set()
-_REVOKED_TOKENS: set[str] = set()
+_REVOKED_SESSIONS: dict[str, float] = {}
+_REVOKED_TOKENS: dict[str, float] = {}
+_CACHED_SIGNING_KEYS: dict[str, bytes] = {}
 
 # Least-privilege scopes for the interactive local browser UI session.
 DEFAULT_UI_SCOPES: tuple[str, ...] = ("read", "execute", "audit", "reset")
@@ -79,11 +80,60 @@ ENDPOINT_PERMISSIONS: list[tuple[str, re.Pattern[str], str]] = [
 STATE_CHANGING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
+def _session_secret_path() -> Path:
+    from core import secrets_store
+    return secrets_store.resolve_secret_path(
+        "session_secret",
+        env_var="MIRAGE_SESSION_SECRET_FILE",
+    )
+
+
 def _signing_key() -> bytes:
     env_secret = os.getenv("MIRAGE_SESSION_SECRET", "")
     if env_secret:
+        if len(env_secret) < 16:
+            raise RuntimeError("MIRAGE_SESSION_SECRET must be at least 16 characters")
         return hashlib.sha256(env_secret.encode("utf-8")).digest()
-    return _EPHEMERAL_SECRET
+    from core import secrets_store
+    key_path = _session_secret_path()
+    cache_key = str(key_path)
+    with _REVOKED_LOCK:
+        if cache_key in _CACHED_SIGNING_KEYS and key_path.is_file():
+            return _CACHED_SIGNING_KEYS[cache_key]
+        secrets_store.ensure_private_dir(key_path.parent)
+        secrets_store.validate_secret_file(key_path)
+        if key_path.exists():
+            raw = key_path.read_text(encoding="utf-8").strip()
+            if len(raw) < 32:
+                raise RuntimeError(f"Invalid signing secret file (corrupt or too short): {key_path}")
+            try:
+                key_bytes = bytes.fromhex(raw)
+            except ValueError as exc:
+                raise RuntimeError(f"Invalid hex signing secret file: {key_path}") from exc
+            if len(key_bytes) < 32:
+                raise RuntimeError(f"Signing secret too short: {key_path}")
+            _CACHED_SIGNING_KEYS[cache_key] = key_bytes
+            return key_bytes
+        new_key = secrets.token_bytes(32)
+        try:
+            fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            secrets_store.validate_secret_file(key_path)
+            raw = key_path.read_text(encoding="utf-8").strip()
+            key_bytes = bytes.fromhex(raw)
+            _CACHED_SIGNING_KEYS[cache_key] = key_bytes
+            return key_bytes
+        try:
+            os.write(fd, (new_key.hex() + "\n").encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
+        _CACHED_SIGNING_KEYS[cache_key] = new_key
+        return new_key
 
 
 def _b64e(data: bytes) -> str:
@@ -142,11 +192,127 @@ def validate_scopes(scopes: Iterable[str] | None) -> list[str]:
     return sorted(cleaned)
 
 
-def revoke_token(jti: str | None) -> None:
+def _revocations_path() -> Path:
+    from core import secrets_store
+    return secrets_store.resolve_secret_path(
+        "revocations.json",
+        env_var="MIRAGE_REVOCATIONS_FILE",
+    )
+
+
+def _acquire_file_lock(lock_path: Path, timeout: float = 5.0):
+    from core import secrets_store
+    secrets_store.ensure_private_dir(lock_path.parent)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise TimeoutError(f"timed out locking revocation store: {lock_path}")
+            time.sleep(0.01)
+
+
+def _release_file_lock(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _read_revocations_locked(path: Path) -> dict[str, dict[str, float]]:
+    from core import secrets_store
+    secrets_store.validate_secret_file(path)
+    if not path.exists():
+        return {"jti": {}, "sid": {}}
+    raw = path.read_text(encoding="utf-8")
+    if not raw.strip():
+        return {"jti": {}, "sid": {}}
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("corrupted revocation store")
+    jti_map = data.get("jti", {})
+    sid_map = data.get("sid", {})
+    if not isinstance(jti_map, dict) or not isinstance(sid_map, dict):
+        raise ValueError("corrupted revocation store maps")
+    return {
+        "jti": {str(k): float(v) for k, v in jti_map.items()},
+        "sid": {str(k): float(v) for k, v in sid_map.items()},
+    }
+
+
+def _mutate_revocations(kind: str, ident: str, exp: float | None = None) -> None:
+    from core import secrets_store
+    path = _revocations_path()
+    lock_path = path.parent / f".{path.name}.lock"
+    with _REVOKED_LOCK:
+        fd = _acquire_file_lock(lock_path)
+        try:
+            state = _read_revocations_locked(path)
+            now = time.time()
+            # Prune only entries whose associated credentials are already expired.
+            state["jti"] = {k: v for k, v in state["jti"].items() if v > now}
+            state["sid"] = {k: v for k, v in state["sid"].items() if v > now}
+            ttl_exp = float(exp) if exp is not None and float(exp) > now else (now + DEFAULT_TTL_SECONDS * 24)
+            state[kind][ident] = max(state[kind].get(ident, 0.0), ttl_exp)
+            secrets_store.atomic_write_secret(path, (json.dumps(state, separators=(",", ":")) + "\n").encode("utf-8"))
+        finally:
+            _release_file_lock(fd)
+
+
+def _prune_mem_revocations(now: float | None = None) -> None:
+    ts = now if now is not None else time.time()
+    for store in (_REVOKED_TOKENS, _REVOKED_SESSIONS):
+        expired = [k for k, exp in store.items() if exp <= ts]
+        for k in expired:
+            del store[k]
+
+
+def _is_revoked(kind: str, ident: str | None) -> bool:
+    if not ident:
+        return False
+    mem_map = _REVOKED_TOKENS if kind == "jti" else _REVOKED_SESSIONS
+    with _REVOKED_LOCK:
+        _prune_mem_revocations()
+        if ident in mem_map:
+            return True
+    try:
+        path = _revocations_path()
+        if not path.exists():
+            return False
+        state = _read_revocations_locked(path)
+        exp = state[kind].get(ident)
+        return exp is not None
+    except Exception as exc:
+        log_security_event("revocation_store_error", f"kind={kind} err={type(exc).__name__}")
+        return True  # Fail closed if revocation store is corrupted/unreadable
+
+
+def revoke_token(jti: str | None, exp: float | None = None) -> None:
     if not jti:
         return
+    now = time.time()
+    ttl_exp = float(exp) if exp is not None and float(exp) > now else (now + DEFAULT_TTL_SECONDS * 24)
     with _REVOKED_LOCK:
-        _REVOKED_TOKENS.add(jti)
+        _prune_mem_revocations(now)
+        _REVOKED_TOKENS[jti] = max(_REVOKED_TOKENS.get(jti, 0.0), ttl_exp)
+    _mutate_revocations("jti", jti, exp=ttl_exp)
 
 
 def issue_token(sub: str, scopes: Iterable[str], ttl_seconds: int = DEFAULT_TTL_SECONDS) -> str:
@@ -182,10 +348,8 @@ def verify_bearer_token(raw_token: str) -> dict | None:
         payload = _verify_signed_blob(raw_token[len("mirage_tok."):])
         if payload and payload.get("typ") == "bearer":
             jti = payload.get("jti")
-            if isinstance(jti, str) and jti:
-                with _REVOKED_LOCK:
-                    if jti in _REVOKED_TOKENS:
-                        return None
+            if isinstance(jti, str) and jti and _is_revoked("jti", jti):
+                return None
             try:
                 payload["scopes"] = validate_scopes(payload.get("scopes"))
             except ValueError:
@@ -201,12 +365,16 @@ def log_security_event(kind: str, detail: str) -> None:
 
 
 def _operator_token_path(token_file: Path | str | None = None) -> Path:
+    from core import secrets_store
     if token_file is not None:
-        return Path(token_file)
-    env_p = os.getenv("MIRAGE_OPERATOR_TOKEN_FILE", "")
-    if env_p:
-        return Path(env_p)
-    return BASE_DIR / "data" / ".operator_token"
+        p = Path(token_file)
+        secrets_store.validate_secret_file(p)
+        return p
+    return secrets_store.resolve_secret_path(
+        "operator_token.json",
+        env_var="MIRAGE_OPERATOR_TOKEN_FILE",
+        legacy_filename=".operator_token",
+    )
 
 
 def load_operator_token_file(token_file: Path | str | None = None) -> dict | None:
@@ -244,8 +412,9 @@ def provision_operator_token(
 ) -> dict:
     """Provision a scoped, expiring operator token into a 0600 file (race-safe)."""
     valid_scopes = validate_scopes(scopes)
+    from core import secrets_store
     path = _operator_token_path(token_file)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    secrets_store.ensure_private_dir(path.parent)
     tok = issue_token("operator", valid_scopes, ttl_seconds=ttl_seconds)
     info = verify_bearer_token(tok)
     record = {
@@ -283,7 +452,7 @@ def provision_operator_token(
         if path.exists() and not path.is_symlink():
             old = load_operator_token_file(path)
             if old and old.get("jti"):
-                _REVOKED_TOKENS.add(old["jti"])
+                revoke_token(old["jti"], exp=old.get("exp"))
         tmp_path = path.parent / f".tmp_{secrets.token_hex(8)}"
         fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -313,7 +482,7 @@ def revoke_operator_token(token_file: Path | str | None = None) -> bool:
     path = _operator_token_path(token_file)
     info = load_operator_token_file(path)
     if info and info.get("jti"):
-        revoke_token(info["jti"])
+        revoke_token(info["jti"], exp=info.get("exp"))
     existed = path.exists()
     path.unlink(missing_ok=True)
     return existed
@@ -376,19 +545,44 @@ def get_launch_token() -> str:
 
 
 def authorize_session_bootstrap(raw_token: str) -> dict | None:
-    """Validate an authorization token and return the exact non-escalating (sub, scopes) context.
+    """Validate an authorization token and return its exact non-escalating context.
 
-    - Operator launch token (`get_launch_token()`) grants `DEFAULT_UI_SCOPES`.
-    - Any API/bearer token preserves ONLY its own validated scopes (read-only stays read-only).
+    Credential types and monotonic scope rules:
+    1. Signed bearer/file-backed tokens (`mirage_tok.*`) and `MIRAGE_API_TOKEN`
+       always preserve ONLY their validated scopes (`read` stays `read`, regardless
+       of whether the token came from the default operator-token file or elsewhere).
+    2. Explicit environment launch credential (`MIRAGE_LAUNCH_TOKEN`) grants
+       `DEFAULT_UI_SCOPES`.
+    3. Per-process ephemeral fallback (`_EPHEMERAL_LAUNCH_TOKEN`) is only valid
+       when neither `MIRAGE_LAUNCH_TOKEN` nor a file-backed operator token exists.
     """
     if not isinstance(raw_token, str) or not raw_token:
         return None
-    expected = get_launch_token()
-    if hmac.compare_digest(raw_token, expected):
-        return {"sub": "operator-launch", "scopes": sorted(DEFAULT_UI_SCOPES)}
+    # 1. Signed bearer/file tokens and MIRAGE_API_TOKEN: always preserve exact validated scopes.
     principal = verify_bearer_token(raw_token)
     if principal is not None:
-        return {"sub": str(principal.get("sub", "api-token")), "scopes": list(principal["scopes"])}
+        return {
+            "sub": str(principal.get("sub", "api-token")),
+            "scopes": list(principal["scopes"]),
+            "credential_type": str(principal.get("auth_type", "bearer")),
+            "parent_jti": principal.get("jti"),
+        }
+    # 2. Explicit environment launch credential.
+    env_launch = os.getenv("MIRAGE_LAUNCH_TOKEN", "")
+    if env_launch and hmac.compare_digest(raw_token, env_launch):
+        return {
+            "sub": "operator-launch",
+            "scopes": sorted(DEFAULT_UI_SCOPES),
+            "credential_type": "env_launch_token",
+        }
+    # 3. Ephemeral fallback only when no env/file operator token is configured.
+    if not env_launch and load_operator_token_file() is None:
+        if hmac.compare_digest(raw_token, _EPHEMERAL_LAUNCH_TOKEN):
+            return {
+                "sub": "operator-launch",
+                "scopes": sorted(DEFAULT_UI_SCOPES),
+                "credential_type": "ephemeral_launch_token",
+            }
     return None
 
 
@@ -397,11 +591,15 @@ def verify_launch_token(raw_token: str) -> bool:
     return ctx is not None and {"execute", "reset"}.issubset(set(ctx["scopes"]))
 
 
-def revoke_session(sid: str | None) -> None:
+def revoke_session(sid: str | None, exp: float | None = None) -> None:
     if not sid:
         return
+    now = time.time()
+    ttl_exp = float(exp) if exp is not None and float(exp) > now else (now + DEFAULT_TTL_SECONDS * 24)
     with _REVOKED_LOCK:
-        _REVOKED_SESSIONS.add(sid)
+        _prune_mem_revocations(now)
+        _REVOKED_SESSIONS[sid] = max(_REVOKED_SESSIONS.get(sid, 0.0), ttl_exp)
+    _mutate_revocations("sid", sid, exp=ttl_exp)
 
 
 def issue_session(
@@ -409,6 +607,7 @@ def issue_session(
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     sub: str = "browser-session",
     host: str = "",
+    parent_jti: str | None = None,
 ) -> tuple[str, dict]:
     """Issue a signed session cookie value bound to a random session ID, trusted host, and explicit scopes."""
     valid_scopes = validate_scopes(scopes)
@@ -422,6 +621,8 @@ def issue_session(
         "iat": now,
         "exp": now + int(ttl_seconds),
     }
+    if parent_jti:
+        payload["parent_jti"] = str(parent_jti)
     return _sign_payload(payload), payload
 
 
@@ -435,9 +636,10 @@ def verify_session(cookie_val: str | None, expected_host: str | None = None) -> 
         and isinstance(payload.get("sid"), str)
         and len(payload["sid"]) >= 16
     ):
-        with _REVOKED_LOCK:
-            if payload["sid"] in _REVOKED_SESSIONS:
-                return None
+        if _is_revoked("sid", payload["sid"]):
+            return None
+        if payload.get("parent_jti") and _is_revoked("jti", payload.get("parent_jti")):
+            return None
         if expected_host is not None:
             if not payload.get("host") or payload.get("host") != expected_host.lower():
                 return None
