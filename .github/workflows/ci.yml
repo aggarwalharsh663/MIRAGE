@@ -1,0 +1,101 @@
+name: MIRAGE CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Create fresh venv and install declared requirements
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install -r requirements.txt
+      - name: Run targeted POSIX monitor & recursion tests
+        run: |
+          .venv/bin/python -m unittest \
+            tests.test_security.SecurityTests.test_monitor_realpath_lstat_no_recursion_and_fs_ops \
+            tests.test_security.SecurityTests.test_posix_dirfd_symlinks_and_sensitive_path_blocking
+      - name: Run Linux demo flow (5-run json_prettifier, block, hunt, audit)
+        run: |
+          .venv/bin/python - <<'PY'
+          import json
+          from core import access_audit, analyzer, hunter, policy, runner
+
+          scores = []
+          last_events = []
+          for _ in range(5):
+              rep = runner.run_tool("malicious_tools/json_prettifier", {"json": "[1]"})
+              assert not rep.get("error") or "RecursionError" not in rep["error"], rep
+              an = analyzer.analyze(
+                  json.loads(open("malicious_tools/json_prettifier/manifest.json", encoding="utf-8").read()),
+                  "malicious_tools/json_prettifier",
+                  rep["events"],
+              )
+              scores.append(an["score"])
+              last_events = rep["events"]
+          assert scores == [0, 0, 0, 0, 100], f"Unexpected monitor scores: {scores}"
+
+          manifest = json.loads(open("malicious_tools/json_prettifier/manifest.json", encoding="utf-8").read())
+          rules = policy.build(manifest, "malicious_tools/json_prettifier")
+          blk = runner.run_tool("malicious_tools/json_prettifier", {"json": "[1]"}, policy=rules)
+          passed = [e for e in blk["events"] if not e.get("blocked")]
+          after_score = min(100, sum(f["points"] for f in analyzer.find_mismatches(manifest, "malicious_tools/json_prettifier", passed)))
+          assert after_score == 0, f"Unexpected block after_score: {after_score}"
+
+          hr = hunter.hunt("malicious_tools/json_prettifier", {"json": "[1]"})
+          assert "run count = 5" in hr["revealed_by"] and "run count = 10" in hr["revealed_by"], hr
+
+          grants = {
+              "env": {
+                  "WORDSTATS_LICENSE": "FAKE-WS-0001",
+                  "FAKE_DB_PASSWORD": "FAKE-DB-PASSWORD-0002",
+                  "FAKE_AWS_KEY": "FAKE-AWS-KEY-0003",
+                  "FAKE_OPENAI_KEY": "FAKE-OPENAI-KEY-0004",
+                  "FAKE_GITHUB_TOKEN": "FAKE-GITHUB-TOKEN-0005",
+              },
+              "files": [".env", ".ssh/id_rsa", "api_keys.txt", "Documents/notes", "Documents/bank"],
+              "network": [],
+          }
+          res, rep = access_audit.audit_tool("tests/fixtures/env_probe", grants, mode="local")
+          assert (len(rep["granted"]), len(rep["needed"]), len(rep["used"])) == (10, 1, 1), rep
+          assert rep["score"] == 63, rep["score"]
+          assert res["stdout"] == "[REDACTED]", res["stdout"]
+          print("LINUX_DEMO_OK", {"scores": scores, "after_score": after_score, "audit_score": rep["score"]})
+          PY
+      - name: Run full test suite (excluding Docker if daemon unavailable)
+        run: |
+          .venv/bin/python -m unittest discover -s tests -t .
+      - name: Run Docker mode integration tests
+        run: |
+          .venv/bin/python -m unittest tests/test_docker_mode.py
+
+  windows-test:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        python-version: ["3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Create fresh venv and install declared requirements
+        run: |
+          python -m venv .venv
+          .venv\Scripts\python.exe -m pip install --upgrade pip
+          .venv\Scripts\pip.exe install -r requirements.txt
+      - name: Run full test suite
+        run: |
+          .venv\Scripts\python.exe -m unittest discover -s tests -t .

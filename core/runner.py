@@ -35,7 +35,7 @@ _ALLOWED_OPS = frozenset({
     "fdopen", "tamper", "proc_environ", "dir_fd", "dns", "bind", "listen", "native_load",
     "os.listdir", "os.scandir", "os.rename", "os.link", "os.symlink",
     "os.remove", "os.unlink", "os.rmdir", "os.mkdir",
-    "os.chmod", "os.chown", "os.lchmod", "os.lchown", "os.truncate", "os.stat", "os.lstat",
+    "os.chmod", "os.chown", "os.lchmod", "os.lchown", "os.truncate", "os.stat", "os.lstat", "os.readlink",
 })
 MAX_IPC_FRAME_BYTES = 64 * 1024
 MAX_IPC_AUTH_BYTES = 256
@@ -234,6 +234,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             os.getenv("MIRAGE_EVIDENCE_KEYRING_FILE", ""),
             os.getenv("MIRAGE_SESSION_SECRET_FILE", ""),
             os.getenv("MIRAGE_REVOCATIONS_FILE", ""),
+            *secrets_store.db_protected_paths(),
             str(LOG_DIR),
             str(log_path),
         )
@@ -424,7 +425,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             MIRAGE_FAKE_HOME=str(home),
             _MIRAGE_TREE_ID=exec_id,
         )
-        for secret_key in ("LLM_API_KEY", "MIRAGE_API_TOKEN", "MIRAGE_SESSION_SECRET", "MIRAGE_EVIDENCE_KEY", "MIRAGE_EVIDENCE_KEY_FILE", "MIRAGE_DB_KEY", "MIRAGE_DB_KEY_FILE", "MIRAGE_LAUNCH_TOKEN", "MIRAGE_OPERATOR_TOKEN_FILE", "MIRAGE_SECRETS_DIR"):
+        for secret_key in ("LLM_API_KEY", "MIRAGE_API_TOKEN", "MIRAGE_SESSION_SECRET", "MIRAGE_EVIDENCE_KEY", "MIRAGE_EVIDENCE_KEY_FILE", "MIRAGE_DB_KEY", "MIRAGE_DB_KEY_FILE", "MIRAGE_DB_PATH", "MIRAGE_LAUNCH_TOKEN", "MIRAGE_OPERATOR_TOKEN_FILE", "MIRAGE_SECRETS_DIR"):
             env.pop(secret_key, None)
         for name, value in (extra_env or {}).items():
             env.pop(name, None) if value is None else env.update({name: value})

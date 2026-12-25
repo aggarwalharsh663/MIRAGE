@@ -36,6 +36,37 @@ def validate_secret_location(path: Path, *, env_var: str = "") -> Path:
     return cand_abs
 
 
+def validate_db_path(raw_path: str | Path) -> Path:
+    """Validate MIRAGE_DB_PATH override: absolute, non-symlink (file & parent), outside BASE_DIR."""
+    p = Path(raw_path)
+    if p.parent.is_symlink():
+        raise PermissionError(f"refusing MIRAGE_DB_PATH under symlink parent directory: {p.parent}")
+    cand = validate_secret_location(p, env_var="MIRAGE_DB_PATH")
+    validate_secret_file(cand)
+    return cand
+
+
+def db_protected_paths(db_path: Path | None = None) -> tuple[str, ...]:
+    """Return the active database file and its SQLite sidecar/backup paths for monitor protection."""
+    import config as _cfg
+    paths: list[Path] = []
+    if db_path is not None:
+        paths.append(Path(db_path))
+    else:
+        env_db = os.getenv("MIRAGE_DB_PATH", "").strip()
+        if env_db:
+            paths.append(validate_db_path(env_db))
+        paths.append(Path(_cfg.DB_PATH))
+    out: list[str] = []
+    for p in paths:
+        s = str(p)
+        for cand in (s, f"{s}-wal", f"{s}-shm", f"{s}-journal", f"{s}.bak", f"{s}.tmp"):
+            norm_c = os.path.normcase(os.path.realpath(cand))
+            if norm_c not in out:
+                out.append(norm_c)
+    return tuple(out)
+
+
 def secrets_dir() -> Path:
     """Return the CWD-independent, application-private directory for credentials and keys."""
     override = os.getenv("MIRAGE_SECRETS_DIR", "").strip()

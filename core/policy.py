@@ -230,6 +230,7 @@ def build(manifest, tool_dir, trusted_policy=None):
                 os.getenv("MIRAGE_EVIDENCE_KEYRING_FILE", ""),
                 os.getenv("MIRAGE_SESSION_SECRET_FILE", ""),
                 os.getenv("MIRAGE_REVOCATIONS_FILE", ""),
+                *secrets_store.db_protected_paths(),
             ) if p and p.strip()
         ),
         "manifest_sha256": manifest_digest(tool_folder),

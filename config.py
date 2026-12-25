@@ -3,7 +3,12 @@ import os
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = Path(os.getenv("MIRAGE_DB_PATH", BASE_DIR / "data" / "mirage.db"))
+_raw_db_override = os.getenv("MIRAGE_DB_PATH", "").strip()
+if _raw_db_override:
+    from core.secrets_store import validate_db_path as _validate_db_path
+    DB_PATH = _validate_db_path(_raw_db_override)
+else:
+    DB_PATH = BASE_DIR / "data" / "mirage.db"
 # The fake home tools run in. The runner (later) sets MIRAGE_FAKE_HOME.
 FAKE_HOME = Path(os.getenv("MIRAGE_FAKE_HOME", BASE_DIR / "data" / "fake_home"))
 

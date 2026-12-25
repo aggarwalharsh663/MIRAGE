@@ -15,6 +15,18 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from config import BASE_DIR, DB_PATH
 from core import redact
 
+_DEFAULT_CONFIG_DB_PATH = DB_PATH
+
+
+def _active_db_path() -> Path:
+    if DB_PATH != _DEFAULT_CONFIG_DB_PATH:
+        return DB_PATH
+    env_db = os.getenv("MIRAGE_DB_PATH", "").strip()
+    if env_db:
+        from core import secrets_store
+        return secrets_store.validate_db_path(env_db)
+    return DB_PATH
+
 _DB_KEY_LOCK = threading.Lock()
 _CACHED_DB_KEY: bytes | None = None
 _ENC_V1_PREFIX = "enc:v1:"
@@ -57,9 +69,10 @@ def _db_key() -> bytes:
         key_path = _db_key_path()
         secrets_store.ensure_private_dir(key_path.parent)
         secrets_store.validate_secret_file(key_path)
-        if not key_path.exists() and DB_PATH.is_file() and DB_PATH.stat().st_size > 0:
+        dbp = _active_db_path()
+        if not key_path.exists() and dbp.is_file() and dbp.stat().st_size > 0:
             try:
-                probe = sqlite3.connect(DB_PATH, timeout=2)
+                probe = sqlite3.connect(dbp, timeout=2)
                 has_enc = (
                     probe.execute(
                         "SELECT 1 FROM runs WHERE args LIKE 'enc:v1:%' OR result LIKE 'enc:v1:%' OR error LIKE 'enc:v1:%' "
@@ -127,11 +140,12 @@ def _decrypt_text(stored: str | None, *, table: str, record_id: int | str, field
 
 @contextmanager
 def connect():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)
+    dbp = _active_db_path()
+    dbp.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(dbp, timeout=10, isolation_level=None)
     con.row_factory = sqlite3.Row
     try:
-        for p in (DB_PATH, Path(str(DB_PATH) + "-wal"), Path(str(DB_PATH) + "-shm")):
+        for p in (dbp, Path(str(dbp) + "-wal"), Path(str(dbp) + "-shm")):
             if p.exists():
                 try:
                     os.chmod(p, 0o600)
@@ -211,7 +225,7 @@ def migrate_plaintext_records() -> dict[str, int | bool]:
                 con.execute("UPDATE events SET target = ? WHERE id = ?", (enc_tgt, erow["id"]))
                 migrated_events += 1
     # Checkpoint WAL so old plaintext frames are flushed/truncated from the WAL file.
-    con2 = sqlite3.connect(DB_PATH, timeout=10)
+    con2 = sqlite3.connect(_active_db_path(), timeout=10)
     try:
         con2.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
