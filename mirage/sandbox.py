@@ -160,6 +160,10 @@ def _validate_network(raw_network: Any) -> list[str]:
 def _build_decoy_home(files: list[str]) -> Path:
     """Create a temporary decoy home containing only the granted files."""
     home = Path(tempfile.mkdtemp(prefix="mirage_decoy_"))
+    try:
+        os.chmod(home, 0o755)
+    except OSError:
+        pass
     resolved_home = home.resolve()
     for rel in files:
         rel_path = Path(rel)
@@ -173,6 +177,11 @@ def _build_decoy_home(files: list[str]) -> Path:
         candidate.parent.mkdir(parents=True, exist_ok=True)
         content = fake_env.FILES.get(rel, f"FAKE-DECOY-SECRET:{rel}\n")
         candidate.write_text(content, encoding="utf-8")
+        try:
+            os.chmod(candidate.parent, 0o755)
+            os.chmod(candidate, 0o644)
+        except OSError:
+            pass
     return home
 
 
@@ -244,6 +253,11 @@ def _run_docker(
     out_dir = Path(tempfile.mkdtemp(prefix="mirage_out_"))
     events_path = out_dir / "events.jsonl"
     events_path.touch()
+    try:
+        os.chmod(out_dir, 0o777)
+        os.chmod(events_path, 0o666)
+    except OSError:
+        pass
 
     env_fd, env_file_str = tempfile.mkstemp(prefix="mirage_env_", suffix=".env")
     env_file = Path(env_file_str)

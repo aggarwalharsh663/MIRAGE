@@ -121,5 +121,5 @@ compares with claims, blocks risky behaviour.
 - Concurrency-safe counters & SQLite WAL locking (`core/counter.py`, `core/db.py`), ASGI streaming request-size limits (`api/main.py`), and atomic non-overwriting uploads (`core/uploads.py`).
 - Execution state machine (`api/main.py`, `frontend/preview.html`) preventing pre-run block slider fabrication.
 - Dependency audit: `pillow 13.0.0` (transitive via `streamlit==1.68.0`) has open advisory `GHSA-rr9w-vmjp-9cg9` (`CVE-2026-137940`) with no upstream fix on PyPI yet; `ImageMath` and untrusted TIFFs are not used at runtime.
-- Latest verified local suite: `py -m unittest discover -s tests -t .` -> 114 tests discovered, 113 passed, 1 skipped (`tests/test_docker_mode.py`, Docker daemon not running).
+- Latest verified test suite: `119` tests total (`tests/test_docker_mode.py` requires a Linux Docker daemon and is marked `SKIPPED` when unavailable; `test_posix_dirfd_symlinks_and_sensitive_path_blocking` is POSIX-only).
 - Security & lifecycle hardening: FastAPI `lifespan` startup/shutdown, private user-config secret storage outside `data/` (`session_secret`, `operator_token.json`, `db_key`, `evidence_key`, `evidence_keyring.json`, `revocations.json`), monotonic token/session scopes (`MIRAGE_API_TOKEN` read-only by default), cross-process revocation/rotation, H2–H6 & M6–M8 controls.

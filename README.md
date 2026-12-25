@@ -17,7 +17,7 @@ and check that the bad behaviour is blocked.
 
 ## Quick start
 
-You need Python 3.10 or newer (the codebase uses `|` union type annotations). Verified locally on Windows 11 with Python 3.14; Linux/POSIX and Docker CI are configured in `.github/workflows/ci.yml` (Python 3.12) and require a Linux/Docker runner to execute dynamically.
+You need Python 3.12 or newer (verified on Python 3.12 in GitHub Actions `linux-test`/`windows-test` and Python 3.14 on Windows 11).
 
 ```bash
 git clone <your-repo-url> mirage && cd mirage      # or unzip the project
@@ -36,7 +36,7 @@ activating the venv (it finds `.venv` itself).
 | `python demo.py` | Start the dashboard (port 8501) and the fake attacker server (port 9999) |
 | `python demo.py --cli` | Play the whole demo in the terminal, no browser. **Use this as the backup if the dashboard fails** |
 | `python demo.py --reset` | Reset the demo state (run counter, attacker log) |
-| `python -m unittest discover -s tests -t .` | Run the unit test suite (116 tests: 114 pass in local mode on Windows; 1 Docker test skipped without Docker, 1 POSIX-only `dir_fd` test skipped on Windows) |
+| `python -m unittest discover -s tests -t .` | Run the unit test suite (`119` tests total: `117` pass on Windows with `2` skipped — Docker without Linux daemon + POSIX `dir_fd`; on Linux CI all `118` non-Docker tests + `1` Docker test run explicitly) |
 | `python -m evaluation.run_eval --check` | Re-run the 20-tool evaluation and write `docs/RESULTS.md` (about 25 seconds) |
 
 ## Run the demo (Team MOSAC · UDGAM 2027 · IIT Jammu)
@@ -360,7 +360,7 @@ tools/                   10 safe test tools
 malicious_tools/         10 deliberately malicious test tools (fake data, localhost only)
 evaluation/              cases.json + run_eval.py (caught / missed / false-alarm table)
 docs/                    RESULTS.md, DEMO_SCRIPT.md, JUDGE_QA.md
-tests/                   116 unit & security tests (local, POSIX-only, and Docker)
+tests/                   119 unit & security tests (local, POSIX-only, and Docker)
 progress.md              build log
 ```
 
