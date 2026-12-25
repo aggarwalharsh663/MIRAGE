@@ -976,10 +976,10 @@ def _cli() -> int:
     p_prov = sub.add_parser("provision", help="Provision a scoped operator token")
     p_prov.add_argument("--scopes", default="read,execute,audit,reset", help="Comma-separated scopes")
     p_prov.add_argument("--ttl", type=int, default=DEFAULT_TTL_SECONDS, help="Lifetime in seconds")
-    p_prov.add_argument("--write-file", action="store_true", help="Write token to data/.operator_token (0600)")
+    p_prov.add_argument("--write-file", action="store_true", help="Write token to user-private operator_token.json (0600, outside data/)")
     p_prov.add_argument("--show", action="store_true", help="Print the token to stdout for local copy/paste")
 
-    p_rot = sub.add_parser("rotate", help="Revoke and replace data/.operator_token")
+    p_rot = sub.add_parser("rotate", help="Revoke and replace user-private operator_token.json")
     p_rot.add_argument("--scopes", default="read,execute,audit,reset", help="Comma-separated scopes")
     p_rot.add_argument("--ttl", type=int, default=DEFAULT_TTL_SECONDS, help="Lifetime in seconds")
     p_rot.add_argument("--show", action="store_true", help="Print the new token to stdout")

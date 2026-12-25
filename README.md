@@ -17,7 +17,7 @@ and check that the bad behaviour is blocked.
 
 ## Quick start
 
-You need Python 3.9 or newer. Verified on Linux with Python 3.12; macOS and Windows are untested.
+You need Python 3.10 or newer (the codebase uses `|` union type annotations). Verified on Windows with Python 3.14; Linux and Docker require independent verification on a Linux/Docker host.
 
 ```bash
 git clone <your-repo-url> mirage && cd mirage      # or unzip the project
@@ -36,7 +36,7 @@ activating the venv (it finds `.venv` itself).
 | `python demo.py` | Start the dashboard (port 8501) and the fake attacker server (port 9999) |
 | `python demo.py --cli` | Play the whole demo in the terminal, no browser. **Use this as the backup if the dashboard fails** |
 | `python demo.py --reset` | Reset the demo state (run counter, attacker log) |
-| `python -m unittest discover -s tests -t .` | Run the unit test suite (106 tests: 105 pass in local mode, 1 Docker test skipped when Docker is not running) |
+| `python -m unittest discover -s tests -t .` | Run the unit test suite (114 tests: 113 pass in local mode on Windows, 1 Docker test skipped when Docker is not running) |
 | `python -m evaluation.run_eval --check` | Re-run the 20-tool evaluation and write `docs/RESULTS.md` (about 25 seconds) |
 
 ## Run the demo (Team MOSAC · UDGAM 2027 · IIT Jammu)
@@ -88,7 +88,7 @@ python -m core.runner malicious_tools/text_formatter text=hi       # one monitor
 python -m core.analyzer malicious_tools/calculator expression=2+2  # one run + risk report
 python -m core.hunter malicious_tools/json_prettifier "json=[1]"   # Trigger Hunter
 python -m core.claims                                              # expected access for every tool
-python -m uvicorn api.main:app --port 8000                         # API, docs at /docs
+python -m uvicorn api.main:app --port 8000                         # API (note: /docs is auth-protected; authenticate via /api/auth/session or Bearer token first)
 ```
 
 ### Docker isolation sandbox (`mirage/sandbox.py`)
@@ -360,7 +360,7 @@ tools/                   10 safe test tools
 malicious_tools/         10 deliberately malicious test tools (fake data, localhost only)
 evaluation/              cases.json + run_eval.py (caught / missed / false-alarm table)
 docs/                    RESULTS.md, DEMO_SCRIPT.md, JUDGE_QA.md
-tests/                   106 unit & security tests (105 local + 1 Docker)
+tests/                   114 unit & security tests (113 local + 1 Docker)
 progress.md              build log
 ```
 
