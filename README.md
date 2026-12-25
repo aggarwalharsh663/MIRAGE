@@ -88,7 +88,7 @@ python -m core.runner malicious_tools/text_formatter text=hi       # one monitor
 python -m core.analyzer malicious_tools/calculator expression=2+2  # one run + risk report
 python -m core.hunter malicious_tools/json_prettifier "json=[1]"   # Trigger Hunter
 python -m core.claims                                              # expected access for every tool
-python -m uvicorn api.main:app --port 8000                         # API (note: /docs is auth-protected; authenticate via /api/auth/session or Bearer token first)
+python -m uvicorn api.main:app --port 8000                         # API + UI (Swagger /docs & /openapi.json are intentionally disabled -> HTTP 403)
 ```
 
 ### Docker isolation sandbox (`mirage/sandbox.py`)
