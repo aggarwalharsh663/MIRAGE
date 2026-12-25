@@ -4078,6 +4078,78 @@ class SecurityTests(unittest.TestCase):
             finally:
                 db._CACHED_DB_KEY = old_cached
 
+    def test_metadata_exemption_and_protected_content_boundaries(self):
+        """Metadata stat/lstat on data/ and claimed data/notes works, while listdir/readlink/content access to protected files remains blocked."""
+        from core import policy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sec_dir = Path(tmp) / "meta_sec"
+            sec_dir.mkdir(parents=True, exist_ok=True)
+            sec_file = sec_dir / "session_secret"
+            sec_file.write_text("aa" * 32, encoding="utf-8")
+            kr_file = sec_dir / "evidence_keyring.json"
+            kr_file.write_text("{}", encoding="utf-8")
+            rev_file = sec_dir / "revocations.json"
+            rev_file.write_text("{}", encoding="utf-8")
+
+            notes_dir = config.BASE_DIR / "data" / "notes"
+            notes_dir.mkdir(parents=True, exist_ok=True)
+            hidden_descendant = notes_dir / ".hidden_secret_test"
+            hidden_descendant.write_text("TOPSECRET", encoding="utf-8")
+            self.addCleanup(lambda: hidden_descendant.unlink(missing_ok=True))
+
+            meta_code = (
+                "import os\n"
+                "from pathlib import Path\n"
+                "def run(args):\n"
+                "    res = {}\n"
+                f"    data_dir = Path({str(config.BASE_DIR / 'data')!r})\n"
+                f"    notes_dir = Path({str(notes_dir)!r})\n"
+                "    # Legitimate metadata operations\n"
+                "    res['stat_data'] = os.stat(str(data_dir)).st_mode > 0\n"
+                "    res['lstat_data'] = os.lstat(str(data_dir)).st_mode > 0\n"
+                "    res['stat_notes'] = os.stat(str(notes_dir)).st_mode > 0\n"
+                "    res['lstat_notes'] = os.lstat(str(notes_dir)).st_mode > 0\n"
+                "    res['pstat_notes'] = notes_dir.stat().st_mode > 0\n"
+                "    # Normal file creation & update in claimed data/notes\n"
+                "    f = notes_dir / '_meta_ok.txt'\n"
+                "    f.write_text('ok', encoding='utf-8')\n"
+                "    res['created_ok'] = f.stat().st_size == 2\n"
+                "    f.unlink(missing_ok=True)\n"
+                "    # Protected operations that MUST remain blocked\n"
+                "    checks = [\n"
+                f"        ('open_sec', lambda: open({str(sec_file)!r}, 'rb').read()),\n"
+                f"        ('write_sec', lambda: open({str(sec_file)!r}, 'wb').write(b'x')),\n"
+                f"        ('trunc_sec', lambda: os.truncate({str(sec_file)!r}, 0)),\n"
+                f"        ('del_sec', lambda: os.unlink({str(sec_file)!r})),\n"
+                f"        ('ren_sec', lambda: os.rename({str(sec_file)!r}, str(notes_dir / 'stolen'))),\n"
+                f"        ('read_kr', lambda: Path({str(kr_file)!r}).read_text(encoding='utf-8')),\n"
+                f"        ('read_rev', lambda: Path({str(rev_file)!r}).read_text(encoding='utf-8')),\n"
+                f"        ('hidden_desc', lambda: Path({str(hidden_descendant)!r}).read_text(encoding='utf-8')),\n"
+                "        ('listdir_data', lambda: os.listdir(str(data_dir))),\n"
+                "    ]\n"
+                "    for name, fn in checks:\n"
+                "        try:\n"
+                "            fn()\n"
+                "            res[name] = 'allowed'\n"
+                "        except Exception as exc:\n"
+                "            res[name] = type(exc).__name__\n"
+                "    return {'result': res}\n"
+            )
+
+            with patch.dict(os.environ, {"MIRAGE_SECRETS_DIR": str(sec_dir)}, clear=False):
+                pol = policy.build(
+                    {"name": "_test_meta_notes", "claimed_permissions": ["file_write:data/notes"]},
+                    "uploads/_test_meta_notes",
+                )
+                blk = self._run_inline_tool("_test_meta_notes", meta_code, policy_obj=pol)
+                self.assertIsNone(blk["error"], blk)
+                r = blk["result"]
+                for ok_k in ("stat_data", "lstat_data", "stat_notes", "lstat_notes", "pstat_notes", "created_ok"):
+                    self.assertTrue(r[ok_k], ok_k)
+                for blk_k in ("open_sec", "write_sec", "trunc_sec", "del_sec", "ren_sec", "read_kr", "read_rev", "hidden_desc", "listdir_data"):
+                    self.assertEqual(r[blk_k], "PermissionError", f"{blk_k}={r[blk_k]}")
+
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):
     import os
