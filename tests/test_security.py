@@ -4150,6 +4150,41 @@ class SecurityTests(unittest.TestCase):
                 for blk_k in ("open_sec", "write_sec", "trunc_sec", "del_sec", "ren_sec", "read_kr", "read_rev", "hidden_desc", "listdir_data"):
                     self.assertEqual(r[blk_k], "PermissionError", f"{blk_k}={r[blk_k]}")
 
+    def test_import_order_no_circular_dependency_with_mirage_db_path(self):
+        """Fresh-subprocess import-order matrix: no circular import between config and core.secrets_store under MIRAGE_DB_PATH."""
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_db = Path(tmp) / "ext_import.db"
+            valid_env = {**os.environ, "MIRAGE_DB_PATH": str(ext_db)}
+            for stmt in (
+                "import config",
+                "import core.secrets_store",
+                "import core.db",
+                "import core.monitor",
+                "import api.main",
+                "import core.secrets_store, config, core.db, core.monitor, api.main",
+                "import core.db, core.secrets_store, config",
+                "import core.monitor, core.secrets_store, config",
+            ):
+                p = subprocess.run(
+                    [sys.executable, "-c", stmt],
+                    cwd=config.BASE_DIR, env=valid_env, capture_output=True, text=True,
+                )
+                self.assertEqual(p.returncode, 0, f"{stmt} failed: {p.stderr}")
+            self.assertFalse(ext_db.exists())  # import-only must not create DB on disk
+
+            for bad_val in ("relative_import.db", str(config.BASE_DIR / "data" / "notes" / "bad_import.db")):
+                bad_env = {**os.environ, "MIRAGE_DB_PATH": bad_val}
+                for stmt in ("import core.secrets_store", "import config", "import core.db"):
+                    p = subprocess.run(
+                        [sys.executable, "-c", stmt],
+                        cwd=config.BASE_DIR, env=bad_env, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(p.returncode, 0, f"{stmt} unexpectedly succeeded for {bad_val}")
+                    self.assertIn("PermissionError", p.stderr)
+
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):
     import os
