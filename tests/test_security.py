@@ -1255,7 +1255,12 @@ class SecurityTests(unittest.TestCase):
             rep = self._run_inline_tool("_test_fd3_forge", probe_code)
 
         self.assertEqual(rep["result"], "False:True")
-        self.assertTrue(rep.get("evidence_verified"))
+        # Under fail-closed IPC, attempting FD 3..8 tamper/forgery must NOT produce falsely clean verified evidence.
+        if any(e.get("event") == "tamper" or e.get("op") == "tamper" for e in rep["events"]):
+            self.assertFalse(rep.get("evidence_verified"))
+            self.assertIn(rep.get("evidence_status"), ("failed", "incomplete"))
+        else:
+            self.assertTrue(rep.get("evidence_verified"))
         # Forged event must NEVER appear in verified events or persisted log
         serialized = json.dumps(rep["events"])
         self.assertNotIn(forged_target, serialized)
@@ -1266,7 +1271,10 @@ class SecurityTests(unittest.TestCase):
         # 2. Truncation, deletion, malformed, empty, and unavailable evidence detection (never crashes)
         key = evidence.get_evidence_key(None)
         with patch.dict(os.environ, {"MIRAGE_EVIDENCE_KEY": "super-secret-evidence-key"}):
-            # Legitimate completed log verifies
+            # Use a clean legitimate completed run for the baseline verified log check
+            clean_rep = self._run_inline_tool("_test_fd3_clean_baseline", "def run(args):\n    return {'result': 'ok'}\n")
+            log_path = Path(clean_rep["log"])
+            rep = clean_rep
             ok_status = evidence.verify_log_status(log_path, expected_exec_id=rep["exec_id"])
             self.assertEqual(ok_status["status"], "verified")
             self.assertTrue(ok_status["valid"])
