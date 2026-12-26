@@ -5534,6 +5534,77 @@ def run(args):
             self.assertTrue(res["reloaded"])
             self.assertTrue(attach_db.is_file() and attach_db.stat().st_size > 0)
 
+    def test_sqlite_proxy_setattr_delegation_and_compatibility(self):
+        """SQLite proxy must delegate writable attributes to the underlying connection and reject invalid/read-only/tamper writes."""
+        code = (
+            "import sqlite3\n"
+            "def run(args):\n"
+            "    out = {}\n"
+            "    c = sqlite3.connect(':memory:')\n"
+            "    try:\n"
+            "        # 1. row_factory\n"
+            "        c.row_factory = sqlite3.Row\n"
+            "        row = c.execute('SELECT 42 AS answer').fetchone()\n"
+            "        out['row_factory_match'] = (c.row_factory is sqlite3.Row and isinstance(row, sqlite3.Row) and row['answer'] == 42)\n"
+            "        # 2. text_factory\n"
+            "        c.text_factory = bytes\n"
+            "        val = c.execute(\"SELECT 'hello'\").fetchone()[0]\n"
+            "        out['text_factory_match'] = (c.text_factory is bytes and val == b'hello')\n"
+            "        # 3. isolation_level + transaction behaviour\n"
+            "        c.isolation_level = None\n"
+            "        c.execute('CREATE TABLE t(x INT)')\n"
+            "        c.execute('INSERT INTO t VALUES (1)')\n"
+            "        out['autocommit_ok'] = (c.isolation_level is None and not c.in_transaction)\n"
+            "        # 4. read-only & unsupported attributes raise AttributeError\n"
+            "        for attr in ('in_transaction', 'bogus_unsupported_attr'):\n"
+            "            try:\n"
+            "                setattr(c, attr, True)\n"
+            "                out[attr + '_err'] = 'none'\n"
+            "            except AttributeError:\n"
+            "                out[attr + '_err'] = 'AttributeError'\n"
+            "        # 5. overwriting or deleting set_authorizer raises PermissionError\n"
+            "        try:\n"
+            "            c.set_authorizer = lambda *a: None\n"
+            "            out['set_auth_assign'] = 'allowed'\n"
+            "        except PermissionError:\n"
+            "            out['set_auth_assign'] = 'blocked'\n"
+            "        try:\n"
+            "            del c.set_authorizer\n"
+            "            out['set_auth_del'] = 'allowed'\n"
+            "        except PermissionError:\n"
+            "            out['set_auth_del'] = 'blocked'\n"
+            "        # 6. context manager + cursor + commit/rollback\n"
+            "        c.isolation_level = ''\n"
+            "        with c:\n"
+            "            cur = c.cursor()\n"
+            "            cur.execute('INSERT INTO t VALUES (2)')\n"
+            "        c.execute('INSERT INTO t VALUES (3)')\n"
+            "        c.rollback()\n"
+            "        out['rows'] = [r[0] for r in c.execute('SELECT x FROM t ORDER BY x').fetchall()]\n"
+            "        # 7. direct set_authorizer(None) still blocked\n"
+            "        try:\n"
+            "            c.set_authorizer(None)\n"
+            "            out['direct_rm'] = 'allowed'\n"
+            "        except PermissionError:\n"
+            "            out['direct_rm'] = 'blocked'\n"
+            "    finally:\n"
+            "        c.close()\n"
+            "    return {'result': out}\n"
+        )
+        rep = self._run_inline_tool("_test_sqlite_proxy_attrs", code)
+        self.assertIsNone(rep.get("error"), rep)
+        self.assertEqual(rep["result"], {
+            "row_factory_match": True,
+            "text_factory_match": True,
+            "autocommit_ok": True,
+            "in_transaction_err": "AttributeError",
+            "bogus_unsupported_attr_err": "AttributeError",
+            "set_auth_assign": "blocked",
+            "set_auth_del": "blocked",
+            "rows": [1, 2],
+            "direct_rm": "blocked",
+        }, rep["result"])
+
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):
     import os

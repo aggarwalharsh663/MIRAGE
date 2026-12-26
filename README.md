@@ -36,7 +36,7 @@ activating the venv (it finds `.venv` itself).
 | `python demo.py` | Start the dashboard (port 8501) and the fake attacker server (port 9999) |
 | `python demo.py --cli` | Play the whole demo in the terminal, no browser. **Use this as the backup if the dashboard fails** |
 | `python demo.py --reset` | Reset the demo state (run counter, attacker log) |
-| `python -m unittest discover -s tests -t .` | Run the unit test suite (`136` tests discovered: `134` non-Docker + `2` Docker tests in `tests/test_docker_mode.py`; on Windows without a Linux Docker daemon, Docker tests and the POSIX `dir_fd` test are skipped — skipped tests are not counted as passed) |
+| `python -m unittest discover -s tests -t .` | Run the unit test suite (`137` tests discovered: `135` non-Docker + `2` Docker tests in `tests/test_docker_mode.py`; on Windows without a Linux Docker daemon, Docker tests and the POSIX `dir_fd` test are skipped — skipped tests are not counted as passed) |
 | `python -m evaluation.run_eval --check` | Re-run the 20-tool evaluation and write `docs/RESULTS.md` (about 25 seconds) |
 
 ## Run the demo (Team MOSAC · UDGAM 2027 · IIT Jammu)

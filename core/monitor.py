@@ -474,6 +474,8 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
             Use externally isolated Docker mode (MIRAGE_REQUIRE_DOCKER=1) for untrusted tools.
             """
             class _GuardedSQLiteConnection:
+                __slots__ = ()
+
                 def set_authorizer(self, callback):
                     return _deny_set_authorizer(callback)
 
@@ -486,6 +488,16 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
 
                 def __getattr__(self, name):
                     return getattr(raw_conn, name)
+
+                def __setattr__(self, name, value):
+                    if name == "set_authorizer":
+                        return _deny_set_authorizer(value)
+                    setattr(raw_conn, name, value)
+
+                def __delattr__(self, name):
+                    if name == "set_authorizer":
+                        return _deny_set_authorizer(None)
+                    delattr(raw_conn, name)
 
             return _GuardedSQLiteConnection()
 
