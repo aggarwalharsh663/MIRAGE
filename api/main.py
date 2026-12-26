@@ -208,6 +208,29 @@ def _client_ip(request: Request) -> str:
     return str(parsed_ips[0])
 
 
+def _peek_auth_fail_limit(request: Request, limit: int) -> None:
+    """Reject already-locked-out clients BEFORE expensive token/session verification."""
+    client = _client_ip(request)
+    key = f"auth_fail:{client}"
+    max_buckets = max(16, int(os.getenv("MIRAGE_MAX_RATE_BUCKETS", "2048")))
+    now = time.monotonic()
+    with _rate_lock:
+        if key not in _rate_buckets and len(_rate_buckets) >= max_buckets:
+            key = "auth_fail:__overflow__"
+        q = _rate_buckets.get(key)
+        if not q:
+            return
+        while q and now - q[0] >= RATE_LIMIT_WINDOW_SEC:
+            q.popleft()
+        if len(q) >= limit:
+            retry_after = max(1, int(RATE_LIMIT_WINDOW_SEC - (now - q[0])))
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded. Try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+
 def _check_rate_limit(request: Request, bucket: str, limit: int) -> None:
     """Enforce fixed-window rate limits (Redis-backed when MIRAGE_REDIS_URL is set, bounded in-memory fallback)."""
     client = _client_ip(request)
@@ -280,13 +303,20 @@ async def add_security_headers(request: Request, call_next):
 
     principal = None
     if not is_public:
+        auth_fail_limit = int(os.getenv("MIRAGE_RATE_LIMIT_AUTH_FAIL", "20"))
         auth_hdr = request.headers.get("authorization")
+        cookie_val = request.cookies.get(api_security.SESSION_COOKIE_NAME) if auth_hdr is None else None
+        if auth_hdr is not None or cookie_val:
+            try:
+                _peek_auth_fail_limit(request, auth_fail_limit)
+            except HTTPException as exc:
+                return JSONResponse(status_code=429, content={"detail": exc.detail}, headers=exc.headers)
         if auth_hdr is not None:
             scheme, _, raw_token = auth_hdr.partition(" ")
             if scheme.lower() != "bearer" or not raw_token:
                 api_security.log_security_event("invalid_bearer_format", f"path={path}")
                 try:
-                    _check_rate_limit(request, "auth_fail", int(os.getenv("MIRAGE_RATE_LIMIT_AUTH_FAIL", "20")))
+                    _check_rate_limit(request, "auth_fail", auth_fail_limit)
                 except HTTPException as exc:
                     return JSONResponse(status_code=429, content={"detail": exc.detail}, headers=exc.headers)
                 return JSONResponse(
@@ -298,7 +328,7 @@ async def add_security_headers(request: Request, call_next):
             if principal is None:
                 api_security.log_security_event("invalid_bearer_token", f"path={path}")
                 try:
-                    _check_rate_limit(request, "auth_fail", int(os.getenv("MIRAGE_RATE_LIMIT_AUTH_FAIL", "20")))
+                    _check_rate_limit(request, "auth_fail", auth_fail_limit)
                 except HTTPException as exc:
                     return JSONResponse(status_code=429, content={"detail": exc.detail}, headers=exc.headers)
                 return JSONResponse(
@@ -307,13 +337,12 @@ async def add_security_headers(request: Request, call_next):
                     headers={"WWW-Authenticate": "Bearer"},
                 )
         else:
-            cookie_val = request.cookies.get(api_security.SESSION_COOKIE_NAME)
             principal = api_security.verify_session(cookie_val, expected_host=valid_host)
             if principal is None:
                 api_security.log_security_event("unauthenticated_request", f"method={method} path={path}")
                 if cookie_val:
                     try:
-                        _check_rate_limit(request, "auth_fail", int(os.getenv("MIRAGE_RATE_LIMIT_AUTH_FAIL", "20")))
+                        _check_rate_limit(request, "auth_fail", auth_fail_limit)
                     except HTTPException as exc:
                         return JSONResponse(status_code=429, content={"detail": exc.detail}, headers=exc.headers)
                 return JSONResponse(

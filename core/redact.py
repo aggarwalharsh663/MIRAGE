@@ -144,7 +144,7 @@ def collect_runtime_secrets(
 
 
 _TEXT_KEY_GROUP = (
-    r"(?:[A-Za-z0-9_-]*(?:password(?:[_-]?hash)?|passwd|passphrase|secret|token|"
+    r"(?:[A-Za-z0-9_-]{0,32}(?:password(?:[_-]?hash)?|passwd|passphrase|secret|token|"
     r"api[_-]?key|apikey|access[_-]?key(?:[_-]?id)?|secret[_-]?access[_-]?key|"
     r"secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|"
     r"master[_-]?key|ssh[_-]?key|hmac[_-]?key|auth[_-]?token|credential(?:s)?|"

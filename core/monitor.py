@@ -150,6 +150,20 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
 
     _ipc_finalized = False
     _ipc_lock = threading.Lock()
+    _owner_pid = os.getpid()
+    _is_forked_child = False
+
+    def _on_fork_child():
+        nonlocal _ipc_lock, _is_forked_child, ipc_key
+        # Option 1 (explicitly unsupported forked monitoring): reinitialize lock to prevent
+        # deadlocks from inherited locked mutexes, and drop parent IPC signing material so
+        # the child can never collide with or impersonate the parent's sequence/identity.
+        _ipc_lock = threading.Lock()
+        _is_forked_child = True
+        ipc_key = b""
+
+    if hasattr(os, "register_at_fork"):
+        os.register_at_fork(after_in_child=_on_fork_child)
 
     def _is_ipc_fd(fd) -> bool:
         return (
@@ -168,6 +182,8 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
 
     def write(event, target, decoy=False, **extra):
         nonlocal ipc_seq
+        if _is_forked_child or os.getpid() != _owner_pid:
+            return
         entry = {
             "time": datetime.now().isoformat(),
             "event": event,
@@ -176,29 +192,38 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
             **extra,
         }
         entry["blocked"] = allow is not None and not allow(entry)
-        if not _ipc_finalized:
-            if event_sink is not None:
-                with _ipc_lock:
-                    if not _ipc_finalized:
-                        body_json = json.dumps(entry, sort_keys=True, separators=(",", ":"))
-                        msg = f"{exec_id}:{ipc_seq}:{body_json}".encode("utf-8")
-                        ipc_mac = hmac.new(ipc_key, msg, hashlib.sha256).hexdigest()
-                        frame = {"exec_id": exec_id, "seq": ipc_seq, "event": entry, "ipc_mac": ipc_mac}
+        if event_sink is not None:
+            with _ipc_lock:
+                body_json = json.dumps(entry, sort_keys=True, separators=(",", ":"))
+                msg = f"{exec_id}:{ipc_seq}:{body_json}".encode("utf-8")
+                ipc_mac = hmac.new(ipc_key, msg, hashlib.sha256).hexdigest()
+                frame = {"exec_id": exec_id, "seq": ipc_seq, "event": entry, "ipc_mac": ipc_mac}
+                if _ipc_finalized:
+                    # Never silently drop post-finalization events; transmit so the supervisor
+                    # fails closed with tamper:post_finalization_frame.
+                    try:
                         log.write(json.dumps(frame) + "\n")
                         log.flush()
                         ipc_seq += 1
-            else:
-                with _ipc_lock:
-                    log.write(json.dumps(entry) + "\n")
+                    except OSError:
+                        pass
+                else:
+                    log.write(json.dumps(frame) + "\n")
                     log.flush()
+                    ipc_seq += 1
+        else:
+            with _ipc_lock:
+                log.write(json.dumps(entry) + "\n")
+                log.flush()
         if entry["blocked"]:
             raise PermissionError(f"MIRAGE blocked {event}: {target}")
 
     def _finalize_ipc():
         nonlocal ipc_seq, _ipc_finalized
+        if _is_forked_child or os.getpid() != _owner_pid:
+            return
         with _ipc_lock:
-            if _ipc_finalized:
-                return
+            is_duplicate = _ipc_finalized
             _ipc_finalized = True
             if event_sink is not None:
                 msg = f"{exec_id}:{ipc_seq}:exec_end".encode("utf-8")
@@ -210,6 +235,16 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                     ipc_seq += 1
                 except OSError:
                     pass
+            elif is_duplicate:
+                tamper_entry = {
+                    "time": datetime.now().isoformat(),
+                    "event": "tamper",
+                    "target": "tamper:duplicate_finalization",
+                    "decoy": False,
+                    "blocked": True,
+                }
+                log.write(json.dumps(tamper_entry) + "\n")
+                log.flush()
 
     _is_sensitive_path_fn = _policy._is_sensitive_path
     _in_monitor = threading.local()
@@ -422,6 +457,29 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                 write("file_open", f"sqlite_attach:{arg1 or dbname or 'unknown'}", True, mode="write", op="sqlite3.connect")
                 return 1  # sqlite3.SQLITE_DENY
             return 0  # sqlite3.SQLITE_OK
+        class _GuardedSQLiteConnection:
+            """Proxy blocking set_authorizer(None)/replacement on sqlite3.connect() handles.
+
+            NOTE: Advisory in-process control only; same-process code using _sqlite3.Connection
+            directly or inspecting this proxy requires Docker mode for OS-level isolation.
+            """
+            def __init__(self, conn):
+                object.__setattr__(self, "_conn", conn)
+
+            def set_authorizer(self, callback):
+                write("file_open", "sqlite_authorizer_tamper", True, mode="write", op="tamper")
+                raise PermissionError("MIRAGE blocked sqlite3 authorizer removal or replacement")
+
+            def __enter__(self):
+                object.__getattribute__(self, "_conn").__enter__()
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return object.__getattribute__(self, "_conn").__exit__(exc_type, exc_val, exc_tb)
+
+            def __getattr__(self, name):
+                return getattr(object.__getattribute__(self, "_conn"), name)
+
         def _tracked_sqlite_connect(database, *a, **kw):
             db_arg = _coerce_path_once(database) if database is not None else database
             conn = _orig_sqlite_connect(db_arg, *a, **kw)
@@ -430,6 +488,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                     conn.set_authorizer(_sqlite_auth_guard)
                 except Exception:
                     pass
+                return _GuardedSQLiteConnection(conn)
             return conn
         _sqlite3_mod.connect = _tracked_sqlite_connect
     except ImportError:

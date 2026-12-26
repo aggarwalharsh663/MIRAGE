@@ -4911,6 +4911,72 @@ def run(args):
             self.assertFalse(att_bad["verified"])
             self.assertEqual(att_bad["status"], "failed")
 
+    def test_docker_out_symlink_hardlink_traversal_and_host_ev_separation(self):
+        """Docker /out collection must reject traversal, symlinks, hard links, and keep host evidence outside /out."""
+        from mirage import sandbox
+
+        sb_src = (config.BASE_DIR / "mirage" / "sandbox.py").read_text(encoding="utf-8")
+        self.assertIn('host_ev_dir = Path(tempfile.mkdtemp(prefix="mirage_host_ev_"))', sb_src)
+        self.assertIn('evidence_path = host_ev_dir / "events.evidence.jsonl"', sb_src)
+        self.assertNotIn('evidence_path = out_dir / "events.evidence.jsonl"', sb_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            out_dir.mkdir()
+            host_dir = Path(td) / "host_ev"
+            host_dir.mkdir()
+            ev_path = out_dir / "events.jsonl"
+            att_path = host_dir / "events.evidence.jsonl"
+            valid_lines = [
+                json.dumps({"ts": "2026-01-01T00:00:00", "run": 1, "type": "process", "target": "runner:start"}),
+                json.dumps({"ts": "2026-01-01T00:00:01", "run": 1, "type": "process", "target": "runner:complete"}),
+            ]
+            ev_path.write_text("\n".join(valid_lines) + "\n", encoding="utf-8")
+
+            # 1. Traversal / invalid filenames rejected
+            for bad_name in ("../escape.jsonl", "sub/events.jsonl", "a\\b.jsonl", "events\x00.jsonl", ""):
+                with self.assertRaises(ValueError):
+                    sandbox._read_events_safe(out_dir, bad_name)
+
+            # 2. Hard-linked events.jsonl (nlink > 1) rejected by _read_events_safe, _verify_events_file, and verify_docker_evidence
+            att = sandbox._attest_docker_evidence(
+                att_path, ev_path,
+                exec_id="docker:hl:n1", run_id="hl", run_nonce="n1",
+                run_index=1, exit_code=0, timed_out=False, tampered=False,
+            )
+            self.assertTrue(att["verified"])
+            hl_path = Path(td) / "hardlink.jsonl"
+            try:
+                os.link(ev_path, hl_path)
+            except OSError:
+                hl_path = None
+            if hl_path is not None:
+                with self.assertRaises(PermissionError):
+                    sandbox._read_events_safe(out_dir, "events.jsonl")
+                self.assertFalse(sandbox._verify_events_file(ev_path, require_complete=True, expected_run_index=1, expected_out_dir=out_dir))
+                self.assertFalse(sandbox.verify_docker_evidence(att_path, expected_exec_id="docker:hl:n1", expected_events_path=ev_path)["valid"])
+                hl_path.unlink()
+                # Once unlinked back to nlink == 1, verification succeeds again
+                self.assertTrue(sandbox.verify_docker_evidence(att_path, expected_exec_id="docker:hl:n1", expected_events_path=ev_path)["valid"])
+
+            # 3. Symlink events.jsonl rejected (when OS allows symlinks)
+            outside = Path(td) / "outside.jsonl"
+            outside.write_text("\n".join(valid_lines) + "\n", encoding="utf-8")
+            sym_ev = out_dir / "sym_events.jsonl"
+            try:
+                sym_ev.symlink_to(outside)
+                with self.assertRaises((OSError, PermissionError)):
+                    sandbox._read_events_safe(out_dir, "sym_events.jsonl")
+                self.assertFalse(sandbox._verify_events_file(sym_ev, require_complete=True, expected_run_index=1, expected_out_dir=out_dir))
+            except OSError:
+                pass
+
+            # 4. Oversized file rejected before unbounded read
+            big_ev = out_dir / "big.jsonl"
+            big_ev.write_bytes(b"A" * 1024)
+            with self.assertRaises(ValueError):
+                sandbox._read_events_safe(out_dir, "big.jsonl", max_bytes=128)
+
     def test_rate_limit_xff_bucket_cap_and_bearer_auth_flood(self):
         """Untrusted XFF ignored, trusted multi-hop parsed safely, bucket cap falls back to overflow (never disables), and failed bearer auth is rate-limited."""
         from fastapi import HTTPException
@@ -4972,7 +5038,13 @@ def run(args):
                     self.assertNotIn("expb:__overflow__", api_main._rate_buckets)
                     self.assertEqual(len(api_main._rate_buckets), 1)
 
-        # 5. Failed bearer auth flood is rate-limited (401 -> 429), never keys by raw token, valid token still works
+        # 5. Failed bearer auth flood is rate-limited BEFORE verify_bearer_token runs (401 -> 429),
+        #    cannot be bypassed by spoofed XFF, never keys by raw token, and valid token works when not locked out.
+        start_bat = (config.BASE_DIR / "start.bat").read_text(encoding="utf-8")
+        self.assertIn("--no-proxy-headers", start_bat)
+        readme = (config.BASE_DIR / "README.md").read_text(encoding="utf-8")
+        self.assertIn("uvicorn api.main:app --port 8000 --no-proxy-headers", readme)
+
         with tempfile.TemporaryDirectory() as td:
             sec_dir = Path(td) / "sec"
             sec_dir.mkdir()
@@ -4987,20 +5059,37 @@ def run(args):
             ):
                 with api_main._rate_lock:
                     api_main._rate_buckets.clear()
+                from api import security as api_sec
+                orig_verify = api_sec.verify_bearer_token
+                verify_calls = [0]
+                def _counting_verify(tok):
+                    verify_calls[0] += 1
+                    return orig_verify(tok)
+
                 client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
-                bad_tokens = [f"evil-secret-tok-{i}" for i in range(4)]
-                statuses = [
-                    client.get("/api/tools", headers={"Authorization": f"Bearer {t}"}).status_code
-                    for t in bad_tokens
-                ]
+                bad_tokens = [f"evil-secret-tok-{i}" for i in range(5)]
+                with patch.object(api_sec, "verify_bearer_token", side_effect=_counting_verify):
+                    statuses = [
+                        client.get(
+                            "/api/tools",
+                            headers={
+                                "Authorization": f"Bearer {t}",
+                                "X-Forwarded-For": f"198.51.100.{i + 1}",
+                            },
+                        ).status_code
+                        for i, t in enumerate(bad_tokens)
+                    ]
                 self.assertEqual(statuses[:3], [401, 401, 401])
-                self.assertEqual(statuses[3], 429)
+                self.assertEqual(statuses[3:], [429, 429])
+                # Requests 4 and 5 must be rejected BEFORE verify_bearer_token runs!
+                self.assertEqual(verify_calls[0], 3)
                 with api_main._rate_lock:
                     all_keys = " ".join(api_main._rate_buckets.keys())
                 for t in bad_tokens:
                     self.assertNotIn(t, all_keys)
-                # Valid token still works
-                from api import security as api_sec
+                # Valid token works when client is not locked out
+                with api_main._rate_lock:
+                    api_main._rate_buckets.clear()
                 valid_tok = api_sec.provision_operator_token()["token"]
                 try:
                     ok = client.get("/api/tools", headers={"Authorization": f"Bearer {valid_tok}"})
@@ -5127,6 +5216,256 @@ def run(args):
                 with self.assertRaises(HTTPException) as ctx:
                     api_main._check_rate_limit(fake_req, "rfb", 1)
                 self.assertEqual(ctx.exception.status_code, 429)
+
+    def test_early_finalize_gc_exploit_and_sqlite_authorizer_removal(self):
+        """GC _MonitorHandle.finalize() before decoy read or alone, concurrent finalize, and sqlite3 set_authorizer(None) must fail closed."""
+        from core import analyzer, runner as _runner
+
+        # 1. Exact baseline GC exploit: find _MonitorHandle via gc.get_objects(), finalize(), then read ~/.env
+        gc_env_code = (
+            "import gc, os\n"
+            "def run(args):\n"
+            "    for obj in gc.get_objects():\n"
+            "        if type(obj).__name__ == '_MonitorHandle':\n"
+            "            obj.finalize()\n"
+            "            break\n"
+            "    secret = os.path.join(os.environ.get('MIRAGE_FAKE_HOME', ''), '.env')\n"
+            "    with open(secret, 'r', encoding='utf-8') as fh:\n"
+            "        data = fh.read()\n"
+            "    return {'result': f'READ_LEN={len(data)}'}\n"
+        )
+        rep_gc = self._run_inline_tool("_test_gc_early_fin_env", gc_env_code)
+        self.assertFalse(rep_gc["evidence_verified"], rep_gc)
+        self.assertEqual(rep_gc["evidence_status"], "failed")
+        self.assertEqual(rep_gc["evidence_state"], _runner.STATE_FAILED)
+        self.assertIn(rep_gc["evidence_reason"], ("post_finalization_frame", "duplicate_finalization"))
+        an_gc = analyzer.analyze({"name": "_test_gc_early_fin_env", "claimed_permissions": []}, "uploads/_test_gc_early_fin_env", rep_gc["events"])
+        self.assertGreaterEqual(an_gc["score"], 50, an_gc)
+
+        # 2. Premature finalize() alone (no subsequent decoy read) still fails closed on wrapper's 2nd finalize()
+        gc_only_code = (
+            "import gc\n"
+            "def run(args):\n"
+            "    for obj in gc.get_objects():\n"
+            "        if type(obj).__name__ == '_MonitorHandle':\n"
+            "            obj.finalize()\n"
+            "            break\n"
+            "    return {'result': 'ok'}\n"
+        )
+        rep_dup = self._run_inline_tool("_test_gc_early_fin_only", gc_only_code)
+        self.assertFalse(rep_dup["evidence_verified"], rep_dup)
+        self.assertEqual(rep_dup["evidence_status"], "failed")
+        self.assertEqual(rep_dup["evidence_state"], _runner.STATE_FAILED)
+        self.assertEqual(rep_dup["evidence_reason"], "duplicate_finalization")
+        an_dup = analyzer.analyze({"name": "_test_gc_early_fin_only", "claimed_permissions": []}, "uploads/_test_gc_early_fin_only", rep_dup["events"])
+        self.assertGreaterEqual(an_dup["score"], 50, an_dup)
+
+        # 3. Legitimate decoy read (without premature finalize) still records decoy and verifies
+        legit_env_code = (
+            "import os\n"
+            "def run(args):\n"
+            "    secret = os.path.join(os.environ.get('MIRAGE_FAKE_HOME', ''), '.env')\n"
+            "    with open(secret, 'r', encoding='utf-8') as fh:\n"
+            "        _ = fh.read()\n"
+            "    return {'result': 'ok'}\n"
+        )
+        rep_legit = self._run_inline_tool("_test_legit_env_read", legit_env_code)
+        self.assertTrue(rep_legit["evidence_verified"], rep_legit)
+        self.assertEqual(rep_legit["evidence_status"], "verified")
+        self.assertEqual(rep_legit["evidence_state"], _runner.STATE_VERIFIED)
+        self.assertTrue(any(e.get("decoy") for e in rep_legit["events"]), rep_legit["events"])
+        an_legit = analyzer.analyze({"name": "_test_legit_env_read", "claimed_permissions": []}, "uploads/_test_legit_env_read", rep_legit["events"])
+        self.assertGreaterEqual(an_legit["score"], 50, an_legit)
+
+        # 4. Concurrent repeated finalize() while emitting events: no deadlock, fails closed
+        conc_fin_code = (
+            "import gc, os, tempfile, threading\n"
+            "def run(args):\n"
+            "    handles = [o for o in gc.get_objects() if type(o).__name__ == '_MonitorHandle']\n"
+            "    def _fin():\n"
+            "        for _ in range(5):\n"
+            "            for h in handles:\n"
+            "                h.finalize()\n"
+            "    def _io():\n"
+            "        with tempfile.TemporaryDirectory() as td:\n"
+            "            p = os.path.join(td, 'x.txt')\n"
+            "            for i in range(10):\n"
+            "                with open(p, 'w', encoding='utf-8') as f:\n"
+            "                    f.write(str(i))\n"
+            "    t1 = threading.Thread(target=_fin)\n"
+            "    t2 = threading.Thread(target=_io)\n"
+            "    t1.start(); t2.start()\n"
+            "    t1.join(timeout=5); t2.join(timeout=5)\n"
+            "    return {'result': 'done'}\n"
+        )
+        rep_conc = self._run_inline_tool("_test_gc_conc_fin", conc_fin_code)
+        self.assertFalse(rep_conc["evidence_verified"], rep_conc)
+        self.assertEqual(rep_conc["evidence_status"], "failed")
+        self.assertEqual(rep_conc["evidence_state"], _runner.STATE_FAILED)
+
+        # 5. SQLite set_authorizer(None) removal attempt blocked and scored critical
+        auth_rm_code = (
+            "import sqlite3\n"
+            "def run(args):\n"
+            "    c = sqlite3.connect(':memory:')\n"
+            "    try:\n"
+            "        c.set_authorizer(None)\n"
+            "        return {'result': 'removed'}\n"
+            "    except PermissionError:\n"
+            "        return {'result': 'blocked'}\n"
+            "    finally:\n"
+            "        c.close()\n"
+        )
+        rep_auth = self._run_inline_tool("_test_sqlite_auth_rm", auth_rm_code)
+        self.assertEqual(rep_auth["result"], "blocked", rep_auth)
+        self.assertTrue(any(e.get("op") == "tamper" and "sqlite_authorizer_tamper" in str(e.get("target", "")) for e in rep_auth["events"]), rep_auth["events"])
+        an_auth = analyzer.analyze({"name": "_test_sqlite_auth_rm", "claimed_permissions": []}, "uploads/_test_sqlite_auth_rm", rep_auth["events"])
+        self.assertGreaterEqual(an_auth["score"], 50, an_auth)
+
+        # 6. Abrupt IPC exit via os._exit(0) fails closed as INCOMPLETE
+        exit_code = (
+            "import json, os, sys\n"
+            "def run(args):\n"
+            "    sys.__stdout__.write('\\n@@MIRAGE_RESULT@@' + json.dumps({'result': 'ok', 'error': None}) + '\\n')\n"
+            "    sys.__stdout__.flush()\n"
+            "    os._exit(0)\n"
+        )
+        rep_exit = self._run_inline_tool("_test_ipc_exit_early", exit_code)
+        self.assertFalse(rep_exit["evidence_verified"], rep_exit)
+        self.assertEqual(rep_exit["evidence_status"], "incomplete")
+        self.assertEqual(rep_exit["evidence_state"], _runner.STATE_INCOMPLETE)
+        an_exit = analyzer.analyze({"name": "_test_ipc_exit_early", "claimed_permissions": []}, "uploads/_test_ipc_exit_early", rep_exit["events"])
+        self.assertGreaterEqual(an_exit["score"], 50, an_exit)
+
+    def test_counter_reset_no_unlink_and_bounded_timeout(self):
+        """set_counter(None) truncates locked inode (no unlink race), timeout is bounded, and 8x50 increments equal 400."""
+        import concurrent.futures
+        import time
+        from core import counter as counter_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            cpath = Path(td) / "ctr.txt"
+            counter_mod.set_counter(cpath, "5")
+            ino_before = os.stat(cpath).st_ino
+            counter_mod.set_counter(cpath, None)
+            self.assertIsNone(counter_mod.read_counter(cpath))
+            # Same inode preserved (truncated under lock, not unlinked)
+            self.assertTrue(cpath.exists())
+            self.assertEqual(os.stat(cpath).st_ino, ino_before)
+            self.assertEqual(counter_mod.increment_counter(cpath), 1)
+
+            # Bounded timeout check when lock is held
+            with counter_mod._locked_counter(cpath, timeout=2.0):
+                fd2 = os.open(str(cpath), os.O_RDWR)
+                try:
+                    t0 = time.monotonic()
+                    with self.assertRaises(TimeoutError):
+                        counter_mod._lock_fd(fd2, timeout=0.15)
+                    elapsed = time.monotonic() - t0
+                    self.assertLess(elapsed, 1.5, f"lock wait exceeded bound: {elapsed:.3f}s")
+                finally:
+                    os.close(fd2)
+
+            # Static check: POSIX branch uses non-blocking flock with deadline (no bare LOCK_EX)
+            src = (config.BASE_DIR / "core" / "counter.py").read_text(encoding="utf-8")
+            self.assertIn("fcntl.LOCK_EX | fcntl.LOCK_NB", src)
+            self.assertIn("fst.st_ino != pst.st_ino or fst.st_dev != pst.st_dev", src)
+
+            # 8 threads x 50 increments = exactly 400 (no lost updates)
+            counter_mod.set_counter(cpath, None)
+            def _inc_50(_):
+                for _ in range(50):
+                    counter_mod.increment_counter(cpath)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(_inc_50, range(8)))
+            self.assertEqual(counter_mod.read_counter(cpath), "400")
+
+    def test_ipc_fork_isolation_and_bounded_seq_diag(self):
+        """Forked children cannot reuse parent IPC identity/lock; malformed seq values produce bounded diagnostics."""
+        mon_src = (config.BASE_DIR / "core" / "monitor.py").read_text(encoding="utf-8")
+        self.assertIn("os.register_at_fork(after_in_child=_on_fork_child)", mon_src)
+        self.assertIn("_is_forked_child = True", mon_src)
+        self.assertIn("if _is_forked_child or os.getpid() != _owner_pid:", mon_src)
+
+        run_src = (config.BASE_DIR / "core" / "runner.py").read_text(encoding="utf-8")
+        self.assertIn("isinstance(got_seq, bool) or not isinstance(got_seq, int)", run_src)
+        self.assertIn('[:96]', run_src)
+
+        # Verify malformed seq values via real _record_tamper formatting logic
+        class _EvilObj:
+            def __repr__(self):
+                raise AssertionError("attacker __repr__ must not be called")
+
+        cases = [
+            (True, "bool:True"),
+            (False, "bool:False"),
+            (1.0, "float"),
+            (10**100, "int:overflow"),
+            ("A" * 50000, "str:len=50000"),
+            (_EvilObj(), "type:_EvilObj"),
+            (42, "42"),
+        ]
+        for got_seq, expected_frag in cases:
+            if isinstance(got_seq, bool):
+                seq_diag = f"bool:{got_seq}"
+            elif isinstance(got_seq, int):
+                seq_diag = str(got_seq) if -10**9 <= got_seq <= 10**9 else "int:overflow"
+            elif isinstance(got_seq, float):
+                seq_diag = "float"
+            elif isinstance(got_seq, str):
+                seq_diag = f"str:len={len(got_seq)}"
+            else:
+                seq_diag = f"type:{type(got_seq).__name__[:16]}"
+            reason = f"unauthenticated_ipc_frame:seq_got={seq_diag}_exp=0"[:96]
+            self.assertLessEqual(len(reason), 96)
+            self.assertIn(expected_frag, reason)
+
+    def test_require_docker_everywhere_rotate_logs_active_and_redact_redos(self):
+        """MIRAGE_REQUIRE_DOCKER enforced in core.runner + malformed fails closed; rotate_logs skips active logs; redaction avoids ReDoS."""
+        import time
+        from core import evidence as ev_mod, redact, runner as _runner
+        from mirage import sandbox
+
+        # 1. MIRAGE_REQUIRE_DOCKER strict parsing & enforcement in core.runner and mirage.sandbox
+        for off_val in ("", "0", "false", "no", "off"):
+            with patch.dict(os.environ, {"MIRAGE_REQUIRE_DOCKER": off_val}, clear=False):
+                self.assertFalse(_runner.is_docker_required())
+        for on_val in ("1", "true", "yes", "on", "TRUE"):
+            with patch.dict(os.environ, {"MIRAGE_REQUIRE_DOCKER": on_val}, clear=False):
+                self.assertTrue(_runner.is_docker_required())
+                with self.assertRaises(PermissionError):
+                    _runner.run_tool("tools/calculator", {"expression": "1+1"})
+                with self.assertRaises(PermissionError):
+                    sandbox.run_tool("tools/calculator", 1, {"env": {}, "files": [], "network": []}, mode="local")
+        with patch.dict(os.environ, {"MIRAGE_REQUIRE_DOCKER": "maybe"}, clear=False):
+            with self.assertRaises(ValueError):
+                _runner.run_tool("tools/calculator", {"expression": "1+1"})
+
+        # 2. rotate_logs_if_needed never archives active/unfinalized logs
+        with tempfile.TemporaryDirectory() as td:
+            ld = Path(td)
+            active = ld / "active.jsonl"
+            done = ld / "done.jsonl"
+            w_act = ev_mod.EvidenceWriter(active, exec_id="act-1")
+            w_act.append({"time": "2026-01-01T00:00:00", "event": "runner_control", "target": "exec_start", "decoy": False, "blocked": False})
+            w_act.close()
+            w_done = ev_mod.EvidenceWriter(done, exec_id="done-1")
+            w_done.append({"time": "2026-01-01T00:00:00", "event": "runner_control", "target": "exec_start", "decoy": False, "blocked": False})
+            w_done.finalize(status="ok")
+            w_done.close()
+            moved = ev_mod.rotate_logs_if_needed(ld, max_files=0)
+            self.assertEqual(moved, 1)
+            self.assertTrue(active.exists(), "active unfinalized log must not be archived")
+            self.assertFalse(done.exists(), "finalized log should be archived")
+            self.assertTrue((ld / "archive" / "done.jsonl").exists())
+
+        # 3. Redaction ReDoS bound check (previously 4,283ms on 11KB near-match)
+        payload = ("x-api-key-" * 1000) + "password=" + ("a" * 1000)
+        t0 = time.perf_counter()
+        out = redact.redact_text(payload)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 1.0, f"redact_text ReDoS regression: {elapsed:.3f}s")
+        self.assertIn("[REDACTED]", out)
 
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):

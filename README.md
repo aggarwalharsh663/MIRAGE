@@ -36,7 +36,7 @@ activating the venv (it finds `.venv` itself).
 | `python demo.py` | Start the dashboard (port 8501) and the fake attacker server (port 9999) |
 | `python demo.py --cli` | Play the whole demo in the terminal, no browser. **Use this as the backup if the dashboard fails** |
 | `python demo.py --reset` | Reset the demo state (run counter, attacker log) |
-| `python -m unittest discover -s tests -t .` | Run the unit test suite (`128` tests discovered: `126` pass on Windows with `2` skipped — Docker without Linux daemon + POSIX `dir_fd`; on Linux CI `127` non-Docker + `1` Docker test) |
+| `python -m unittest discover -s tests -t .` | Run the unit test suite (`135` tests discovered: `133` non-Docker + `2` Docker tests in `tests/test_docker_mode.py`; on Windows without a Linux Docker daemon, Docker tests and the POSIX `dir_fd` test are skipped — skipped tests are not counted as passed) |
 | `python -m evaluation.run_eval --check` | Re-run the 20-tool evaluation and write `docs/RESULTS.md` (about 25 seconds) |
 
 ## Run the demo (Team MOSAC · UDGAM 2027 · IIT Jammu)
@@ -54,7 +54,7 @@ event and verdict on screen comes from a real API response, and the header chip 
 pip install -r requirements.txt
 python -m api.security provision --write-file --show   # stores 0600 operator token, session_secret, and revocations.json in user private config dir (outside data/)
 python mock_server.py                                  # terminal 1: local mock server, port 9999
-python -m uvicorn api.main:app --port 8000             # terminal 2: API + UI (uses persisted session_secret across processes)
+python -m uvicorn api.main:app --port 8000 --no-proxy-headers  # terminal 2: API + UI (uses persisted session_secret; disables proxy-header trust by default)
 # open http://127.0.0.1:8000 and paste the operator token into Local Unlock
 # note: MIRAGE_API_TOKEN is read-only by default unless MIRAGE_API_SCOPES explicitly grants more
 # check status / rotate / revoke / recover across processes:
@@ -88,7 +88,7 @@ python -m core.runner malicious_tools/text_formatter text=hi       # one monitor
 python -m core.analyzer malicious_tools/calculator expression=2+2  # one run + risk report
 python -m core.hunter malicious_tools/json_prettifier "json=[1]"   # Trigger Hunter
 python -m core.claims                                              # expected access for every tool
-python -m uvicorn api.main:app --port 8000                         # API + UI (Swagger /docs & /openapi.json are intentionally disabled -> HTTP 403)
+python -m uvicorn api.main:app --port 8000 --no-proxy-headers      # API + UI (Swagger /docs & /openapi.json are intentionally disabled -> HTTP 403; set MIRAGE_TRUSTED_PROXIES to explicit proxy CIDRs only behind a reverse proxy, never '*')
 ```
 
 ### Docker isolation sandbox (`mirage/sandbox.py`)

@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 _KEY_LOCK = threading.RLock()
+_ROTATE_LOCK = threading.Lock()
 _CACHED_FILE_KEY: bytes | None = None
 GENESIS_MAC = "GENESIS"
 MAX_LOG_BYTES = 16 * 1024 * 1024
@@ -91,26 +92,48 @@ def rotate_evidence_key() -> str:
 
 
 def rotate_logs_if_needed(log_dir: Path | str, max_files: int = 200) -> int:
-    """Archive oldest finalized logs into log_dir/archive when count exceeds max_files."""
+    """Archive oldest finalized logs into log_dir/archive when count exceeds max_files.
+
+    Serialized across threads (_ROTATE_LOCK) and processes (file lock), and skips
+    unfinalized/active logs (require_complete=True) to prevent rotation races.
+    """
+    from core import secrets_store
+
     d = Path(log_dir)
     if not d.is_dir():
         return 0
-    files = sorted((p for p in d.glob("*.jsonl") if p.is_file()), key=lambda p: p.stat().st_mtime)
-    excess = len(files) - max_files
-    if excess <= 0:
-        return 0
-    arch = d / "archive"
-    arch.mkdir(parents=True, exist_ok=True)
-    moved = 0
-    for p in files[:excess]:
+    with _ROTATE_LOCK:
+        lfd = None
         try:
-            st = verify_log_status(p, require_complete=False)
-            if st["valid"]:
-                os.replace(p, arch / p.name)
-                moved += 1
-        except OSError:
-            continue
-    return moved
+            lfd = secrets_store.acquire_file_lock(d / ".rotate.lock")
+            entries: list[tuple[float, Path]] = []
+            for p in d.glob("*.jsonl"):
+                try:
+                    st_info = p.stat()
+                    if p.is_file():
+                        entries.append((st_info.st_mtime, p))
+                except OSError:
+                    continue
+            entries.sort(key=lambda item: item[0])
+            excess = len(entries) - max_files
+            if excess <= 0:
+                return 0
+            arch = d / "archive"
+            arch.mkdir(parents=True, exist_ok=True)
+            moved = 0
+            for _, p in entries[:excess]:
+                try:
+                    # Never archive an active/unfinalized log out from under a concurrent run.
+                    st = verify_log_status(p, require_complete=True)
+                    if st["valid"]:
+                        os.replace(p, arch / p.name)
+                        moved += 1
+                except OSError:
+                    continue
+            return moved
+        finally:
+            if lfd is not None:
+                secrets_store.release_file_lock(lfd)
 
 
 def get_evidence_key(key: bytes | None = None) -> bytes:

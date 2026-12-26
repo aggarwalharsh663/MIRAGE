@@ -207,9 +207,23 @@ def _policy_sensitive(policy_mod, norm_t: str, secrets_root: str | None, protect
     return policy_mod._is_sensitive_path(norm_t, sec_root=secrets_root, protected_paths=protected_paths)
 
 
+def is_docker_required() -> bool:
+    """Parse MIRAGE_REQUIRE_DOCKER strictly; fail closed on malformed values."""
+    raw = os.environ.get("MIRAGE_REQUIRE_DOCKER", "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError(f"Invalid MIRAGE_REQUIRE_DOCKER value: {raw!r} (expected 1/true/yes/on or 0/false/no/off)")
+
+
 def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
              extra_env=None, fake_date=None, home_files=None, clean_env=True):
     """on_event is called for each event. A policy (see core/policy.py) turns on blocking."""
+    if is_docker_required():
+        raise PermissionError(
+            f"MIRAGE_REQUIRE_DOCKER forbids advisory in-process execution for {tool_dir!r}; use mode='docker'."
+        )
     base_resolved = BASE_DIR.resolve()
     tool_file = (base_resolved / tool_dir / "tool.py").resolve()
     if not tool_file.is_relative_to(base_resolved):
@@ -377,8 +391,19 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                             if consecutive_bad >= MAX_TAMPER_CONSECUTIVE:
                                 break
                             continue
-                        if frame.get("seq") != expected_ipc_seq:
-                            _record_tamper(f"unauthenticated_ipc_frame:seq_got={frame.get('seq')}_exp={expected_ipc_seq}")
+                        got_seq = frame.get("seq")
+                        if isinstance(got_seq, bool) or not isinstance(got_seq, int) or got_seq != expected_ipc_seq:
+                            if isinstance(got_seq, bool):
+                                seq_diag = f"bool:{got_seq}"
+                            elif isinstance(got_seq, int):
+                                seq_diag = str(got_seq) if -10**9 <= got_seq <= 10**9 else "int:overflow"
+                            elif isinstance(got_seq, float):
+                                seq_diag = "float"
+                            elif isinstance(got_seq, str):
+                                seq_diag = f"str:len={len(got_seq)}"
+                            else:
+                                seq_diag = f"type:{type(got_seq).__name__[:16]}"
+                            _record_tamper(f"unauthenticated_ipc_frame:seq_got={seq_diag}_exp={expected_ipc_seq}"[:96])
                             consecutive_bad += 1
                             if consecutive_bad >= MAX_TAMPER_CONSECUTIVE:
                                 break

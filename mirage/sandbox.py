@@ -206,29 +206,64 @@ def _decoy_files(grants: dict[str, Any]) -> list[str]:
     return expand_files(_validate_files(grants.get("files")))
 
 
+def _read_events_safe(
+    out_dir: Path,
+    filename: str = "events.jsonl",
+    max_bytes: int = MAX_EVENTS_BYTES,
+) -> bytes:
+    """Open and read container output safely via dir_fd + O_NOFOLLOW + fstat checks.
+
+    Rejects path traversal, symlinks, hard links (nlink > 1), special files (non-regular),
+    and oversized files using the opened file descriptor to prevent TOCTOU swaps.
+    """
+    import stat as _stat
+    from core import safe_fs
+
+    if not filename or "/" in filename or "\\" in filename or filename in (".", "..") or "\x00" in filename:
+        raise ValueError(f"invalid output filename: {filename!r}")
+    fd = safe_fs.open_beneath_nofollow(out_dir, filename, os.O_RDONLY)
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"non-regular file rejected in /out: {filename}")
+        if st.st_nlink != 1:
+            raise PermissionError(f"hard-linked file rejected in /out: {filename} (nlink={st.st_nlink})")
+        if st.st_size > max_bytes:
+            raise ValueError(f"output file exceeds MAX_EVENTS_BYTES: {st.st_size}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"output file grew past MAX_EVENTS_BYTES: {total}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def _verify_events_file(
     events_path: Path,
     require_complete: bool = False,
     expected_run_index: int | None = None,
     expected_out_dir: Path | None = None,
 ) -> bool:
-    """Verify events.jsonl is a non-symlink regular NDJSON file with valid schema, run binding, start, and completion."""
+    """Verify events.jsonl is a non-symlink, single-link regular NDJSON file with valid schema, run binding, start, and completion."""
     if expected_out_dir is not None:
         try:
             resolved_dir = expected_out_dir.resolve()
-            resolved_ev = events_path.resolve()
-            if resolved_ev.parent != resolved_dir:
+            if events_path.parent.resolve() != resolved_dir:
                 return False
         except OSError:
             return False
-    if not events_path.is_file() or events_path.is_symlink():
-        return False
+    base_dir = expected_out_dir if expected_out_dir is not None else events_path.parent
     try:
-        raw_bytes = events_path.read_bytes()
-        if len(raw_bytes) > MAX_EVENTS_BYTES:
-            return False
+        raw_bytes = _read_events_safe(base_dir, events_path.name, max_bytes=MAX_EVENTS_BYTES)
         lines = [ln for ln in raw_bytes.decode("utf-8").splitlines() if ln.strip()]
-    except (OSError, UnicodeDecodeError):
+    except (OSError, UnicodeDecodeError, ValueError, PermissionError):
         return False
     if not lines:
         return False
@@ -274,16 +309,15 @@ def _attest_docker_evidence(
     try:
         events_sha256 = ""
         parsed_events: list[dict[str, Any]] = []
-        if events_path.is_file() and not events_path.is_symlink():
-            try:
-                raw_bytes = events_path.read_bytes()
-                events_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-                if not tampered:
-                    for ln in raw_bytes.decode("utf-8").splitlines():
-                        if ln.strip():
-                            parsed_events.append(json.loads(ln))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                tampered = True
+        try:
+            raw_bytes = _read_events_safe(events_path.parent, events_path.name, max_bytes=MAX_EVENTS_BYTES)
+            events_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            if not tampered:
+                for ln in raw_bytes.decode("utf-8").splitlines():
+                    if ln.strip():
+                        parsed_events.append(json.loads(ln))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, PermissionError):
+            tampered = True
         writer.append({
             "time": datetime.now().isoformat(),
             "event": "runner_control",
@@ -334,8 +368,10 @@ def verify_docker_evidence(
         return {"valid": False, "status": ver["status"], "reason": ver["reason"]}
     if expected_events_path is not None:
         ep = Path(expected_events_path)
-        if not ep.is_file() or ep.is_symlink():
-            return {"valid": False, "status": "invalid", "reason": "events.jsonl missing or symlink"}
+        try:
+            raw_bytes = _read_events_safe(ep.parent, ep.name, max_bytes=MAX_EVENTS_BYTES)
+        except (OSError, ValueError, PermissionError) as exc:
+            return {"valid": False, "status": "invalid", "reason": f"events.jsonl rejected: {type(exc).__name__}"}
         attest_evs = [
             e for e in ver["events"]
             if e.get("event") == "runner_control" and str(e.get("target", "")).startswith("docker_attest:")
@@ -349,7 +385,7 @@ def verify_docker_evidence(
                 expected_sha = part.split("=", 1)[1]
         if not expected_sha:
             return {"valid": False, "status": "invalid", "reason": "missing events_sha256 in attestation"}
-        actual_sha = hashlib.sha256(ep.read_bytes()).hexdigest()
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
         if actual_sha != expected_sha:
             return {"valid": False, "status": "invalid", "reason": "events.jsonl digest mismatch (tampered or replaced)"}
     return {"valid": True, "status": "verified", "reason": "ok", "events": ver["events"]}
@@ -372,9 +408,16 @@ def _run_docker(
 
     decoy_home = _build_decoy_home(granted_files)
     out_dir = Path(tempfile.mkdtemp(prefix="mirage_out_"))
+    # Keep host-authenticated evidence in a separate unmounted directory so the
+    # untrusted container can never overwrite, symlink, or replace it.
+    host_ev_dir = Path(tempfile.mkdtemp(prefix="mirage_host_ev_"))
     events_path = out_dir / "events.jsonl"
-    evidence_path = out_dir / "events.evidence.jsonl"
+    evidence_path = host_ev_dir / "events.evidence.jsonl"
     events_path.touch()
+    try:
+        os.chmod(host_ev_dir, 0o700)
+    except OSError:
+        pass
     # Least-privilege /out permissions (no world-writable 0o777/0o666).
     # On POSIX non-root hosts (e.g. CI runners), match container UID/GID to the host owner so
     # 0o700/0o600 works without chown; on root hosts, chown to 10001:10001.
@@ -506,8 +549,16 @@ def _run_docker(
         prev_lines = 0
         prev_size = 0
         while proc.poll() is None:
-            if events_path.exists():
-                cur_size = events_path.stat().st_size
+            if events_path.exists() or events_path.is_symlink():
+                try:
+                    raw_poll = _read_events_safe(out_dir, "events.jsonl", max_bytes=MAX_EVENTS_BYTES + 1024 * 1024)
+                except (PermissionError, ValueError):
+                    tampered = True
+                    subprocess.run(["docker", "rm", "-f", tool_name], capture_output=True, timeout=10)
+                    break
+                except OSError:
+                    raw_poll = b""
+                cur_size = len(raw_poll)
                 if cur_size > MAX_EVENTS_BYTES + 1024 * 1024:
                     subprocess.run(["docker", "rm", "-f", tool_name], capture_output=True, timeout=10)
                     break
@@ -516,7 +567,7 @@ def _run_docker(
                     subprocess.run(["docker", "rm", "-f", tool_name], capture_output=True, timeout=10)
                     break
                 if cur_size != prev_size:
-                    cur_lines = len(events_path.read_text(encoding="utf-8", errors="replace").splitlines())
+                    cur_lines = len(raw_poll.decode("utf-8", errors="replace").splitlines())
                     if cur_lines < prev_lines:
                         tampered = True
                         subprocess.run(["docker", "rm", "-f", tool_name], capture_output=True, timeout=10)
@@ -652,9 +703,10 @@ def run_tool(
     if mode == "docker":
         return _run_docker(tool_path, run_index, grants or {}, timeout)
     if mode == "local":
-        if os.environ.get("MIRAGE_REQUIRE_DOCKER") == "1":
+        from core.runner import is_docker_required
+        if is_docker_required():
             raise PermissionError(
-                f"MIRAGE_REQUIRE_DOCKER=1 forbids advisory local execution for {tool_dir!r}; use mode='docker'."
+                f"MIRAGE_REQUIRE_DOCKER forbids advisory local execution for {tool_dir!r}; use mode='docker'."
             )
         if not _is_bundled(tool_path) and not allow_local and os.environ.get("MIRAGE_ALLOW_LOCAL") != "1":
             raise PermissionError(
