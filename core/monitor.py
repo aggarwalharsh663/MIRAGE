@@ -149,6 +149,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
         log_fd = log.fileno() if hasattr(log, "fileno") else None
 
     _ipc_finalized = False
+    _ipc_lock = threading.Lock()
 
     def _is_ipc_fd(fd) -> bool:
         return (
@@ -177,33 +178,38 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
         entry["blocked"] = allow is not None and not allow(entry)
         if not _ipc_finalized:
             if event_sink is not None:
-                body_json = json.dumps(entry, sort_keys=True, separators=(",", ":"))
-                msg = f"{exec_id}:{ipc_seq}:{body_json}".encode("utf-8")
-                ipc_mac = hmac.new(ipc_key, msg, hashlib.sha256).hexdigest()
-                frame = {"exec_id": exec_id, "seq": ipc_seq, "event": entry, "ipc_mac": ipc_mac}
-                ipc_seq += 1
-                log.write(json.dumps(frame) + "\n")
+                with _ipc_lock:
+                    if not _ipc_finalized:
+                        body_json = json.dumps(entry, sort_keys=True, separators=(",", ":"))
+                        msg = f"{exec_id}:{ipc_seq}:{body_json}".encode("utf-8")
+                        ipc_mac = hmac.new(ipc_key, msg, hashlib.sha256).hexdigest()
+                        frame = {"exec_id": exec_id, "seq": ipc_seq, "event": entry, "ipc_mac": ipc_mac}
+                        log.write(json.dumps(frame) + "\n")
+                        log.flush()
+                        ipc_seq += 1
             else:
-                log.write(json.dumps(entry) + "\n")
-            log.flush()
+                with _ipc_lock:
+                    log.write(json.dumps(entry) + "\n")
+                    log.flush()
         if entry["blocked"]:
             raise PermissionError(f"MIRAGE blocked {event}: {target}")
 
     def _finalize_ipc():
         nonlocal ipc_seq, _ipc_finalized
-        if _ipc_finalized:
-            return
-        _ipc_finalized = True
-        if event_sink is not None:
-            msg = f"{exec_id}:{ipc_seq}:exec_end".encode("utf-8")
-            ipc_mac = hmac.new(ipc_key, msg, hashlib.sha256).hexdigest()
-            frame = {"exec_id": exec_id, "seq": ipc_seq, "type": "exec_end", "ipc_mac": ipc_mac}
-            ipc_seq += 1
-            try:
-                log.write(json.dumps(frame) + "\n")
-                log.flush()
-            except OSError:
-                pass
+        with _ipc_lock:
+            if _ipc_finalized:
+                return
+            _ipc_finalized = True
+            if event_sink is not None:
+                msg = f"{exec_id}:{ipc_seq}:exec_end".encode("utf-8")
+                ipc_mac = hmac.new(ipc_key, msg, hashlib.sha256).hexdigest()
+                frame = {"exec_id": exec_id, "seq": ipc_seq, "type": "exec_end", "ipc_mac": ipc_mac}
+                try:
+                    log.write(json.dumps(frame) + "\n")
+                    log.flush()
+                    ipc_seq += 1
+                except OSError:
+                    pass
 
     _is_sensitive_path_fn = _policy._is_sensitive_path
     _in_monitor = threading.local()

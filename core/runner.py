@@ -365,13 +365,26 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                             if consecutive_bad >= MAX_TAMPER_CONSECUTIVE:
                                 break
                             continue
-                        if (
-                            not isinstance(frame, dict)
-                            or frame.get("exec_id") != exec_id
-                            or frame.get("seq") != expected_ipc_seq
-                            or not isinstance(frame.get("ipc_mac"), str)
-                        ):
-                            _record_tamper("unauthenticated_ipc_frame")
+                        if not isinstance(frame, dict):
+                            _record_tamper("unauthenticated_ipc_frame:not_dict")
+                            consecutive_bad += 1
+                            if consecutive_bad >= MAX_TAMPER_CONSECUTIVE:
+                                break
+                            continue
+                        if frame.get("exec_id") != exec_id:
+                            _record_tamper("unauthenticated_ipc_frame:exec_id")
+                            consecutive_bad += 1
+                            if consecutive_bad >= MAX_TAMPER_CONSECUTIVE:
+                                break
+                            continue
+                        if frame.get("seq") != expected_ipc_seq:
+                            _record_tamper(f"unauthenticated_ipc_frame:seq_got={frame.get('seq')}_exp={expected_ipc_seq}")
+                            consecutive_bad += 1
+                            if consecutive_bad >= MAX_TAMPER_CONSECUTIVE:
+                                break
+                            continue
+                        if not isinstance(frame.get("ipc_mac"), str):
+                            _record_tamper("unauthenticated_ipc_frame:mac_type")
                             consecutive_bad += 1
                             if consecutive_bad >= MAX_TAMPER_CONSECUTIVE:
                                 break
