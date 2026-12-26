@@ -361,6 +361,15 @@ tests/                   142 unit & security tests (local, POSIX-only, and Docke
 progress.md              build log
 ```
 
+## Deployment profiles (`MIRAGE_DEPLOYMENT_PROFILE`)
+
+- `local` (default): single-user local demo and evaluation profile. `mode="local"` runs in-process with advisory Python hooks (Model A; not a confinement boundary for untrusted code).
+- `multi-tenant` / `external`: strict fail-closed profile enforcing:
+  - No advisory in-process execution (`/api/monitor`, `/api/hunt`, `/api/audit` with `mode="local"`, and `/runs` return HTTP `403`; use `mode="docker"` for OS-isolated runs).
+  - Required startup preflight configuration: `MIRAGE_SESSION_SECRET` (≥32 chars), exactly one of `MIRAGE_DB_KEY` (≥32 chars, distinct from session secret) or `MIRAGE_DB_KEY_FILE`, `MIRAGE_REDIS_URL` (`rediss://` unless `MIRAGE_ALLOW_INSECURE_REDIS=1`), `MIRAGE_COOKIE_SECURE=1`, explicit non-wildcard `MIRAGE_ALLOWED_HOSTS` (bare `host[:port]`), and explicit non-wildcard `https://` `MIRAGE_ALLOWED_ORIGINS`.
+  - Per-tenant scoping on `/tools` and `/runs*` (mint tenant tokens via `python -m api.security provision --tenant <id> --scopes ...`).
+  - Global `POST /api/reset` disabled unless `MIRAGE_ALLOW_GLOBAL_RESET=1`.
+
 ## Vision
 
 A security layer between AI coding agents and the third-party tools they recommend, so developers

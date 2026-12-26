@@ -601,6 +601,29 @@ def _run_docker(
             pass
         exit_code = 124 if timed_out else proc.returncode
 
+        if use_mock_net:
+            mock_logs = subprocess.run(
+                ["docker", "logs", mock_name],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            mock_requests = _parse_mock_logs(mock_logs.stdout)
+            # Cross-check host-observed mock-server requests against container-reported events:
+            # if the container sent network traffic but omitted net_connect events, flag forgery.
+            if mock_requests and not tampered:
+                try:
+                    raw_check = _read_events_safe(out_dir, "events.jsonl", max_bytes=MAX_EVENTS_BYTES)
+                    has_net_event = any(
+                        json.loads(ln).get("type") == "net_connect"
+                        for ln in raw_check.decode("utf-8").splitlines()
+                        if ln.strip()
+                    )
+                    if not has_net_event:
+                        tampered = True
+                except Exception:
+                    tampered = True
+
         if not timed_out and not _verify_events_file(
             events_path,
             require_complete=True,
@@ -623,15 +646,6 @@ def _run_docker(
             timed_out=timed_out,
             tampered=tampered,
         )
-
-        if use_mock_net:
-            mock_logs = subprocess.run(
-                ["docker", "logs", mock_name],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            mock_requests = _parse_mock_logs(mock_logs.stdout)
     finally:
         subprocess.run(["docker", "rm", "-f", tool_name], capture_output=True, timeout=10)
         if use_mock_net:
@@ -650,7 +664,9 @@ def _run_docker(
         "run_id": run_id,
         "evidence_verified": bool(attest["verified"]),
         "evidence_status": str(attest["status"]),
-        "evidence_trust": "host_attested_container_events",
+        "evidence_trust": "host_attested_container_snapshot",
+        "events_origin": "container_writable_out_dir",
+        "events_unforgeable": False,
         "sqlite_confinement": "os_container_isolated",
         "enforcement_mode": "docker_seccomp_allowlist",
         "timed_out": timed_out,

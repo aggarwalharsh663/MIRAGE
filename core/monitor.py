@@ -140,6 +140,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
         ipc_seq = 0
         ipc_key = sink_token.encode("utf-8")
     else:
+        sock = None
         sock_fd = None
         ipc_seq = 0
         ipc_key = b""
@@ -154,13 +155,26 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
     _is_forked_child = False
 
     def _on_fork_child():
-        nonlocal _ipc_lock, _is_forked_child, ipc_key
+        nonlocal _ipc_lock, _is_forked_child, ipc_key, sock_fd, sock
         # Option 1 (explicitly unsupported forked monitoring): reinitialize lock to prevent
-        # deadlocks from inherited locked mutexes, and drop parent IPC signing material so
-        # the child can never collide with or impersonate the parent's sequence/identity.
+        # deadlocks from inherited locked mutexes, drop parent IPC signing material, and close
+        # the inherited IPC socket so the child can never collide with or spoof the parent stream.
         _ipc_lock = threading.Lock()
         _is_forked_child = True
         ipc_key = b""
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            sock = None
+            sock_fd = None
+        elif sock_fd is not None:
+            try:
+                _orig_os_close(sock_fd)
+            except OSError:
+                pass
+            sock_fd = None
 
     if hasattr(os, "register_at_fork"):
         os.register_at_fork(after_in_child=_on_fork_child)

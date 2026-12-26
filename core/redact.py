@@ -58,7 +58,7 @@ SENSITIVE_FIELD_REGISTRY: dict[str, tuple[str, ...]] = {
         "private_api_key", "service_api_key",
     ),
     "tokens": (
-        "token", "access_token", "refresh_token", "auth_token", "bearer_token",
+        "token", "tokens", "bearer", "access_token", "refresh_token", "auth_token", "bearer_token",
         "id_token", "oauth_token", "csrf_token", "xsrf_token", "jwt_token",
         "github_token", "x_auth_token", "x_access_token", "x_csrf_token",
         "reset_token", "verification_token",
@@ -72,7 +72,7 @@ SENSITIVE_FIELD_REGISTRY: dict[str, tuple[str, ...]] = {
         "ssh_key", "hmac_key", "jwt_secret", "webhook_secret", "shared_secret",
     ),
     "client_and_session_secrets": (
-        "secret", "client_secret", "session_secret", "app_secret",
+        "secret", "client_secret", "session_secret", "session_key", "app_secret",
         "session", "session_id", "sid",
     ),
     "credentials_and_db": (
@@ -89,10 +89,10 @@ _SENSITIVE_FIELD_NAMES = frozenset(
 
 SENSITIVE_FIELD_RE = re.compile(
     r"^(?:.*_)?"
-    r"(?:password|password_hash|passwd|pwd|passphrase|secret|token|api_key|apikey|access_key|"
-    r"access_key_id|secret_access_key|secret_key|auth_key|auth_token|authorization|proxy_authorization|"
+    r"(?:password|password_hash|passwd|pwd|passphrase|secret|tokens?|bearer|api_key|apikey|access_key|"
+    r"access_key_id|secret_access_key|secret_key|auth_keys?|auth_token|authorization|proxy_authorization|"
     r"credential|credentials|creds|private_key|signing_key|encryption_key|master_key|ssh_key|"
-    r"hmac_key|session|session_id|sid|cookie|cookies|cookie_value|set_cookie|www_authenticate|"
+    r"hmac_key|session|session_id|session_key|sid|cookie|cookies|cookie_values?|set_cookie|www_authenticate|"
     r"connection_string|database_url|db_url|dsn|api_secret|pgpassword)"
     r"(?:_hash)?$"
 )
@@ -145,11 +145,11 @@ def collect_runtime_secrets(
 
 
 _TEXT_KEY_GROUP = (
-    r"(?:[A-Za-z0-9_-]{0,32}(?:password(?:[_-]?hash)?|passwd|passphrase|secret|token|"
+    r"(?:[A-Za-z0-9_-]{0,32}(?:password(?:[_-]?hash)?|passwd|passphrase|secret|tokens?|bearer|"
     r"api[_-]?key|apikey|access[_-]?key(?:[_-]?id)?|secret[_-]?access[_-]?key|"
     r"secret[_-]?key|auth[_-]?keys?|private[_-]?key|signing[_-]?key|encryption[_-]?key|"
     r"master[_-]?key|ssh[_-]?key|hmac[_-]?key|auth[_-]?token|credential(?:s)?|"
-    r"session(?:[_-]?id)?|connection[_-]?string|database[_-]?url|db[_-]?url)|"
+    r"session(?:[_-]?id|[_-]?key)?|connection[_-]?string|database[_-]?url|db[_-]?url)|"
     r"authorization|proxy[_-]?authorization|www[_-]?authenticate|x-api-key|"
     r"x-auth-token|x-access-token|x-csrf-token|set[_-]?cookie|cookie(?:[_-]?values?|s)?|"
     r"pwd|pgpassword|pg[_-]?dsn|dsn|creds|sid)"

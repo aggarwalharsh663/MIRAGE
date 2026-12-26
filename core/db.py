@@ -177,6 +177,7 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
     con.execute("PRAGMA foreign_keys = OFF")
     try:
         con.execute("BEGIN IMMEDIATE")
+        con.execute("DROP TABLE IF EXISTS tools_new")
         con.execute(
             """CREATE TABLE tools_new (
                 id INTEGER PRIMARY KEY,

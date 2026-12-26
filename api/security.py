@@ -104,7 +104,9 @@ def validate_deployment_config() -> dict[str, object]:
 
     db_key = os.getenv("MIRAGE_DB_KEY", "")
     db_key_file = os.getenv("MIRAGE_DB_KEY_FILE", "").strip()
-    if db_key:
+    if db_key and db_key_file:
+        errors.append("Configure only one of MIRAGE_DB_KEY or MIRAGE_DB_KEY_FILE, not both")
+    elif db_key:
         if len(db_key) < 32:
             errors.append("MIRAGE_DB_KEY (must be >= 32 chars)")
         elif len(set(db_key)) < 8:
@@ -142,6 +144,8 @@ def validate_deployment_config() -> dict[str, object]:
             or (redis_port is not None and not (1 <= redis_port <= 65535))
         ):
             errors.append("MIRAGE_REDIS_URL must be a valid redis:// or rediss:// URL with hostname and valid port")
+        elif parsed_redis.scheme == "redis" and os.getenv("MIRAGE_ALLOW_INSECURE_REDIS", "").strip() != "1":
+            errors.append("MIRAGE_REDIS_URL must use rediss:// (TLS) in strict profile (or set MIRAGE_ALLOW_INSECURE_REDIS=1)")
 
     if os.getenv("MIRAGE_COOKIE_SECURE", "").strip() != "1":
         errors.append("MIRAGE_COOKIE_SECURE=1 (HTTPS-only cookies required)")
@@ -153,6 +157,8 @@ def validate_deployment_config() -> dict[str, object]:
         hosts = [h.strip() for h in raw_hosts.split(",") if h.strip()]
         if not hosts or any("*" in h for h in hosts):
             errors.append("MIRAGE_ALLOWED_HOSTS must not contain wildcards ('*')")
+        elif any("://" in h or "/" in h or any(c.isspace() for c in h) for h in hosts):
+            errors.append("MIRAGE_ALLOWED_HOSTS entries must be bare host[:port] values (no scheme, path, or whitespace)")
 
     raw_origins = os.getenv("MIRAGE_ALLOWED_ORIGINS", "").strip()
     if not raw_origins:
@@ -674,13 +680,14 @@ def provision_operator_token(
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     token_file: Path | str | None = None,
     overwrite: bool = False,
+    tenant: str | None = None,
 ) -> dict:
     """Provision a scoped, expiring operator token into a 0600 file (race-safe)."""
     valid_scopes = validate_scopes(scopes)
     from core import secrets_store
     path = _operator_token_path(token_file)
     secrets_store.ensure_private_dir(path.parent)
-    tok = issue_token("operator", valid_scopes, ttl_seconds=ttl_seconds)
+    tok = issue_token("operator", valid_scopes, ttl_seconds=ttl_seconds, tenant=tenant)
     info = verify_bearer_token(tok)
     if info is None:
         raise RevocationStoreError("cannot verify newly provisioned token; revocation store may be corrupted")
@@ -691,6 +698,8 @@ def provision_operator_token(
         "jti": info["jti"],
         "exp": info["exp"],
     }
+    if tenant is not None and str(tenant).strip():
+        record["tenant"] = str(tenant).strip()
     raw = json.dumps(record, indent=2) + "\n"
 
     lock_path = path.parent / f".{path.name}.lock"
@@ -742,9 +751,16 @@ def rotate_operator_token(
     scopes: Iterable[str] = DEFAULT_UI_SCOPES,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     token_file: Path | str | None = None,
+    tenant: str | None = None,
 ) -> dict:
     """Revoke any existing file-backed operator token and atomically issue a new one."""
-    return provision_operator_token(scopes=scopes, ttl_seconds=ttl_seconds, token_file=token_file, overwrite=True)
+    return provision_operator_token(
+        scopes=scopes,
+        ttl_seconds=ttl_seconds,
+        token_file=token_file,
+        overwrite=True,
+        tenant=tenant,
+    )
 
 
 def revoke_operator_token(token_file: Path | str | None = None) -> bool:
@@ -1102,12 +1118,14 @@ def _cli() -> int:
     p_prov = sub.add_parser("provision", help="Provision a scoped operator token")
     p_prov.add_argument("--scopes", default="read,execute,audit,reset", help="Comma-separated scopes")
     p_prov.add_argument("--ttl", type=int, default=DEFAULT_TTL_SECONDS, help="Lifetime in seconds")
+    p_prov.add_argument("--tenant", default=None, help="Optional explicit tenant ID claim")
     p_prov.add_argument("--write-file", action="store_true", help="Write token to user-private operator_token.json (0600, outside data/)")
     p_prov.add_argument("--show", action="store_true", help="Print the token to stdout for local copy/paste")
 
     p_rot = sub.add_parser("rotate", help="Revoke and replace user-private operator_token.json")
     p_rot.add_argument("--scopes", default="read,execute,audit,reset", help="Comma-separated scopes")
     p_rot.add_argument("--ttl", type=int, default=DEFAULT_TTL_SECONDS, help="Lifetime in seconds")
+    p_rot.add_argument("--tenant", default=None, help="Optional explicit tenant ID claim")
     p_rot.add_argument("--show", action="store_true", help="Print the new token to stdout")
 
     sub.add_parser("revoke", help="Revoke and delete operator token")
@@ -1129,18 +1147,18 @@ def _cli() -> int:
     scopes = [s.strip() for s in ns.scopes.split(",") if s.strip()]
     if ns.cmd == "provision":
         if ns.write_file:
-            res = provision_operator_token(scopes=scopes, ttl_seconds=ns.ttl)
+            res = provision_operator_token(scopes=scopes, ttl_seconds=ns.ttl, tenant=ns.tenant)
             print(f"Provisioned file={res['path']} scopes={','.join(res['scopes'])} exp={res['exp']} jti={res['jti']}")
             if ns.show or sys.stdout.isatty():
                 print(f"Operator token (keep secret, paste in UI): {res['token']}")
         else:
-            tok = issue_token("operator", scopes, ttl_seconds=ns.ttl)
+            tok = issue_token("operator", scopes, ttl_seconds=ns.ttl, tenant=ns.tenant)
             print(f"Provisioned ephemeral token scopes={','.join(validate_scopes(scopes))} ttl={ns.ttl}s")
             if ns.show or sys.stdout.isatty():
                 print(f"Operator token (keep secret, paste in UI): {tok}")
         return 0
     if ns.cmd == "rotate":
-        res = rotate_operator_token(scopes=scopes, ttl_seconds=ns.ttl)
+        res = rotate_operator_token(scopes=scopes, ttl_seconds=ns.ttl, tenant=ns.tenant)
         print(f"Rotated file={res['path']} scopes={','.join(res['scopes'])} exp={res['exp']} jti={res['jti']}")
         if ns.show or sys.stdout.isatty():
             print(f"Operator token (keep secret, paste in UI): {res['token']}")

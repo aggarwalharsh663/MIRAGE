@@ -5753,7 +5753,7 @@ def run(args):
             "MIRAGE_DEPLOYMENT_PROFILE": "multi-tenant",
             "MIRAGE_SESSION_SECRET": "sess-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
             "MIRAGE_DB_KEY": "dbky-1f2e3d4c5b6a7980a1b2c3d4e5f60718",
-            "MIRAGE_REDIS_URL": "redis://127.0.0.1:6399/0",
+            "MIRAGE_REDIS_URL": "rediss://127.0.0.1:6399/0",
             "MIRAGE_COOKIE_SECURE": "1",
             "MIRAGE_ALLOWED_HOSTS": "testserver",
             "MIRAGE_ALLOWED_ORIGINS": "https://testserver",
@@ -5767,8 +5767,11 @@ def run(args):
         # identical/low-entropy secrets, and missing key file
         bad_cases = [
             {"MIRAGE_REDIS_URL": "not-a-url"},
-            {"MIRAGE_REDIS_URL": "redis://127.0.0.1:99999/0"},
+            {"MIRAGE_REDIS_URL": "redis://127.0.0.1:6399/0"},
+            {"MIRAGE_REDIS_URL": "rediss://127.0.0.1:99999/0"},
             {"MIRAGE_ALLOWED_HOSTS": "*"},
+            {"MIRAGE_ALLOWED_HOSTS": "https://testserver"},
+            {"MIRAGE_ALLOWED_HOSTS": "testserver/path"},
             {"MIRAGE_ALLOWED_ORIGINS": "*"},
             {"MIRAGE_ALLOWED_ORIGINS": "http://example.com"},
             {"MIRAGE_ALLOWED_ORIGINS": "https://example.com/path"},
@@ -5777,6 +5780,7 @@ def run(args):
             {"MIRAGE_SESSION_SECRET": "a" * 32},
             {"MIRAGE_DB_KEY": mt_env["MIRAGE_SESSION_SECRET"]},
             {"MIRAGE_DB_KEY": "", "MIRAGE_DB_KEY_FILE": "/nonexistent/mirage_db_key"},
+            {"MIRAGE_DB_KEY_FILE": "/some/key/file"},
         ]
         for bad_override in bad_cases:
             with mock.patch.dict(os.environ, {**mt_env, **bad_override}, clear=False):
@@ -5813,22 +5817,26 @@ def run(args):
                 with mock.patch.dict(os.environ, {"MIRAGE_SESSION_SECRET": "sess-99998888777766665555444433332222"}, clear=False):
                     self.assertEqual(_db.get_tool(tid_kf, tenant_id="t1")["manifest"]["name"], "kf-tool")
 
-        # Legacy global UNIQUE(path) tools table migrates cleanly to UNIQUE(path, tenant_id)
+        # Legacy global UNIQUE(path) tools table migrates cleanly even with a leftover tools_new table
         with tempfile.TemporaryDirectory() as td_mig:
             import sqlite3 as _sq3
             mig_db = Path(td_mig) / "legacy.db"
             c_leg = _sq3.connect(mig_db)
             c_leg.execute("CREATE TABLE tools (id INTEGER PRIMARY KEY, path TEXT UNIQUE, manifest TEXT)")
+            c_leg.execute("CREATE TABLE tools_new (id INTEGER PRIMARY KEY)")
             c_leg.close()
             with mock.patch.object(_db, "DB_PATH", mig_db), mock.patch.dict(os.environ, {"MIRAGE_DB_KEY": mt_env["MIRAGE_DB_KEY"]}, clear=False):
                 m1 = _db.save_tool("tools/calculator", {"name": "one"}, tenant_id="tenant-a")
                 m2 = _db.save_tool("tools/calculator", {"name": "two"}, tenant_id="tenant-b")
                 self.assertNotEqual(m1, m2)
 
-        # Redaction covers authKey, cookieValue, Authorization: Token, and DATABASE_URL
+        # Redaction covers authKey, cookieValue, bearer, sessionKey, tokens, Authorization: Token, and DATABASE_URL
         from core import redact as _redact
         self.assertNotIn("SUPERSECRET123", _redact.redact_value({"authKey": "SUPERSECRET123", "cookieValue": "COOKIESEC456"})["authKey"])
         self.assertNotIn("COOKIESEC456", _redact.redact_value({"cookieValue": "COOKIESEC456"})["cookieValue"])
+        self.assertNotIn("BEARERSEC111", _redact.redact_text("bearer=BEARERSEC111"))
+        self.assertNotIn("SESSKEYSEC222", _redact.redact_text("sessionKey=SESSKEYSEC222"))
+        self.assertNotIn("TOKPLURAL333", _redact.redact_text("tokens=TOKPLURAL333"))
         self.assertNotIn("tok_secret_789", _redact.redact_text("Authorization: Token tok_secret_789"))
         with mock.patch.dict(os.environ, {"DATABASE_URL": "postgres://u:dbpass999@host/db"}, clear=False):
             self.assertIn("postgres://u:dbpass999@host/db", _redact.collect_runtime_secrets())
