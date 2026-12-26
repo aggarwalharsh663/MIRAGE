@@ -470,6 +470,12 @@ def _run_docker(
     stderr = ""
 
     try:
+        seccomp_profile = Path(__file__).resolve().parent / "seccomp-profile.json"
+        if not seccomp_profile.is_file():
+            raise FileNotFoundError(
+                f"Required seccomp profile missing: {seccomp_profile} (refusing to fall back to Docker default)"
+            )
+        seccomp_args = ["--security-opt", f"seccomp={seccomp_profile}"]
         if use_mock_net:
             subprocess.run(
                 ["docker", "network", "create", "--internal", net_name],
@@ -490,6 +496,7 @@ def _run_docker(
                     "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
                     "--cap-drop", "ALL",
                     "--security-opt", "no-new-privileges",
+                    *seccomp_args,
                     "--memory", "128m",
                     "--memory-swap", "128m",
                     "--cpus", "0.5",
@@ -518,8 +525,6 @@ def _run_docker(
                     break
                 time.sleep(0.15)
 
-        seccomp_profile = Path(__file__).resolve().parent / "seccomp-profile.json"
-        seccomp_args = ["--security-opt", f"seccomp={seccomp_profile}"] if seccomp_profile.is_file() else []
         cmd = [
             "docker", "run",
             "--name", tool_name,
@@ -645,6 +650,8 @@ def _run_docker(
         "evidence_verified": bool(attest["verified"]),
         "evidence_status": str(attest["status"]),
         "evidence_trust": "host_attested_container_events",
+        "sqlite_confinement": "os_container_isolated",
+        "enforcement_mode": "docker_seccomp_allowlist",
         "timed_out": timed_out,
         "mock_requests": mock_requests,
     }

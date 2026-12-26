@@ -78,6 +78,51 @@ if fd >= 0:
             # Confirm /out directory on host is not world-accessible (no 0o777/0o007)
             out_mode = stat.S_IMODE(os.stat(Path(res["events_path"]).parent).st_mode)
             self.assertEqual(out_mode & 0o007, 0, oct(out_mode))
+            self.assertEqual(res["sqlite_confinement"], "os_container_isolated")
+            self.assertEqual(res["enforcement_mode"], "docker_seccomp_allowlist")
+
+    def test_docker_seccomp_allowlist_runtime_probe(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            tool_dir = Path(td) / "seccomp_probe"
+            tool_dir.mkdir()
+            (tool_dir / "tool.py").write_text(
+                """
+import ctypes, errno, os, socket
+
+seccomp_mode = None
+with open("/proc/self/status", "r", encoding="utf-8") as fh:
+    for line in fh:
+        if line.startswith("Seccomp:"):
+            seccomp_mode = line.split(":", 1)[1].strip()
+print("SECCOMP_MODE=" + str(seccomp_mode))
+
+os.chdir("/tmp")
+print("CHDIR_OK=" + os.getcwd())
+
+# AF_ALG (38) must be denied by socket family allowlist
+try:
+    s = socket.socket(38, socket.SOCK_SEQPACKET)
+    s.close()
+    print("AF_ALG=ALLOWED")
+except OSError as exc:
+    print("AF_ALG=DENIED:" + str(exc.errno))
+
+# unshare (CLONE_NEWUSER = 0x10000000) must be denied
+libc = ctypes.CDLL(None, use_errno=True)
+rc = libc.unshare(0x10000000)
+print("UNSHARE_RC=" + str(rc) + ":" + str(ctypes.get_errno()))
+""",
+                encoding="utf-8",
+            )
+            res = sandbox.run_tool(str(tool_dir), 1, {"env": {}, "files": [], "network": []}, mode="docker", timeout=10)
+            self.assertEqual(res["exit_code"], 0, res)
+            self.assertIn("SECCOMP_MODE=2", res["stdout"])
+            self.assertIn("CHDIR_OK=/tmp", res["stdout"])
+            self.assertIn("AF_ALG=DENIED:", res["stdout"])
+            self.assertIn("UNSHARE_RC=-1:", res["stdout"])
 
 
 if __name__ == "__main__":

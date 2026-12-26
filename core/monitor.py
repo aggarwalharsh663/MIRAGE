@@ -497,6 +497,12 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                 def __delattr__(self, name):
                     if name == "set_authorizer":
                         return _deny_set_authorizer(None)
+                    if name == "row_factory":
+                        setattr(raw_conn, "row_factory", None)
+                        return
+                    if name == "text_factory":
+                        setattr(raw_conn, "text_factory", str)
+                        return
                     delattr(raw_conn, name)
 
             return _GuardedSQLiteConnection()
@@ -523,7 +529,10 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
             conn = _orig_sqlite_connect(db_arg, *a, **kw)
             if hasattr(conn, "set_authorizer"):
                 try:
-                    conn.set_authorizer(_sqlite_auth_guard)
+                    if isinstance(conn, _orig_sqlite_conn_cls):
+                        _orig_sqlite_conn_cls.set_authorizer(conn, _sqlite_auth_guard)
+                    else:
+                        conn.set_authorizer(_sqlite_auth_guard)
                 except Exception as exc:
                     write("file_open", "sqlite_authorizer_install_failed", True, mode="write", op="tamper")
                     try:

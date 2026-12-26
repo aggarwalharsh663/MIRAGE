@@ -5819,6 +5819,86 @@ def run(args):
                             403,
                         )
 
+    def test_seccomp_arg_filters_del_row_factory_factory_no_tamper_and_ipc_buffered_expiry(self):
+        import json
+        import socket
+        import subprocess
+        import sys
+        import time
+        from core import runner as _runner
+
+        # 1. Seccomp profile enforces masked clone, ENOSYS clone3, socket family allowlist, and chdir/fchdir/restart_syscall
+        prof_path = Path(__file__).resolve().parent.parent / "mirage" / "seccomp-profile.json"
+        prof = json.loads(prof_path.read_text(encoding="utf-8"))
+        self.assertEqual(prof["defaultAction"], "SCMP_ACT_ERRNO")
+        uncond = set()
+        rules_by_name: dict[str, list[dict]] = {}
+        for rule in prof["syscalls"]:
+            for name in rule["names"]:
+                rules_by_name.setdefault(name, []).append(rule)
+                if rule["action"] == "SCMP_ACT_ALLOW" and not rule.get("args"):
+                    uncond.add(name)
+        for needed in ("chdir", "fchdir", "restart_syscall"):
+            self.assertIn(needed, uncond)
+        for restricted in ("clone", "clone3", "vfork", "socket", "socketpair"):
+            self.assertNotIn(restricted, uncond)
+        self.assertTrue(any(r["action"] == "SCMP_ACT_ERRNO" and r.get("errnoRet") == 38 for r in rules_by_name["clone3"]))
+        self.assertTrue(
+            any(
+                r["action"] == "SCMP_ACT_ALLOW"
+                and any(a.get("op") == "SCMP_CMP_MASKED_EQ" and a.get("value") == 2114060288 for a in r.get("args", []))
+                for r in rules_by_name["clone"]
+            )
+        )
+        allowed_families = {
+            a["value"]
+            for r in rules_by_name["socket"]
+            if r["action"] == "SCMP_ACT_ALLOW"
+            for a in r.get("args", [])
+            if a.get("op") == "SCMP_CMP_EQ"
+        }
+        self.assertEqual(allowed_families, {1, 2, 10})
+
+        # 2. del c.row_factory / del c.text_factory reset cleanly (no segfault) and factory= has no false tamper
+        with tempfile.TemporaryDirectory() as td:
+            log_file = Path(td) / "ev.jsonl"
+            probe = (
+                "import sqlite3\n"
+                "from pathlib import Path\n"
+                "from core import monitor\n"
+                f"monitor.install(Path({str(log_file)!r}), [], allow=None)\n"
+                "c = sqlite3.connect(':memory:')\n"
+                "c.row_factory = sqlite3.Row\n"
+                "del c.row_factory\n"
+                "assert c.row_factory is None\n"
+                "assert c.execute('SELECT 1').fetchone() == (1,)\n"
+                "c.text_factory = bytes\n"
+                "del c.text_factory\n"
+                "assert c.text_factory is str\n"
+                "c.close()\n"
+                "c2 = sqlite3.connect(':memory:', factory=sqlite3.Connection)\n"
+                "c2.execute('SELECT 2').fetchone()\n"
+                "c2.close()\n"
+            )
+            proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
+            events = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertFalse(
+                any(e.get("target") == "sqlite_authorizer_tamper" for e in events),
+                f"Unexpected false tamper event: {events!r}",
+            )
+
+        # 3. IPC auth deadline is 2.0s and already-buffered bytes survive an expired deadline
+        self.assertEqual(_runner.MAX_IPC_AUTH_TIMEOUT_SEC, 2.0)
+        a, b = socket.socketpair()
+        try:
+            b.sendall(b"valid-buffered-token\n")
+            res = list(_runner._iter_bounded_ipc_lines(a, _runner.MAX_IPC_AUTH_BYTES, auth_mode=True, deadline=time.monotonic() - 1.0))
+            self.assertEqual(res, [("valid-buffered-token", None)])
+        finally:
+            a.close()
+            b.close()
+
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):
     import os

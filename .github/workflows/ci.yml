@@ -122,7 +122,7 @@ jobs:
         env:
           MIRAGE_REDIS_URL: redis://127.0.0.1:6379/0
         run: |
-          .venv/bin/python -m pip install redis
+          .venv/bin/python -m pip install redis==5.2.1
           .venv/bin/python - <<'PY'
           import uuid
           from api import rate_limit

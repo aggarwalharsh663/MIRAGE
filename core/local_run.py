@@ -66,4 +66,6 @@ def run_local(tool_dir, run_index, grants, timeout=30, untrusted: bool = False):
             "termination_status": term_status,
             "containment_mode": report.get("containment_mode", "unknown"),
             "containment_guarantee": report.get("containment_guarantee", "none"),
+            "sqlite_confinement": report.get("sqlite_confinement", "advisory_in_process"),
+            "enforcement_mode": report.get("enforcement_mode", "advisory_in_process"),
             "mock_requests": []}

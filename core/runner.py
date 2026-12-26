@@ -39,7 +39,7 @@ _ALLOWED_OPS = frozenset({
 })
 MAX_IPC_FRAME_BYTES = 64 * 1024
 MAX_IPC_AUTH_BYTES = 256
-MAX_IPC_AUTH_TIMEOUT_SEC = 0.5
+MAX_IPC_AUTH_TIMEOUT_SEC = 2.0
 MAX_UNAUTH_IPC_CONNS = 16
 MAX_TAMPER_EVENTS = 5
 MAX_TAMPER_CONSECUTIVE = 3
@@ -74,24 +74,47 @@ def _iter_bounded_ipc_lines(
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                # Perform one non-blocking read so already-buffered valid bytes are never discarded.
+                conn.settimeout(0.0)
+                try:
+                    chunk = conn.recv(recv_size)
+                except (BlockingIOError, socket.timeout):
+                    if buf or oversized:
+                        yield None, "incomplete_ipc_frame"
+                    elif auth_mode:
+                        yield None, "ipc_auth_timeout"
+                    return
+                except OSError:
+                    if buf:
+                        yield None, "premature_eof_partial_frame"
+                    return
+            else:
+                conn.settimeout(remaining)
+                try:
+                    chunk = conn.recv(recv_size)
+                except socket.timeout:
+                    if buf or oversized:
+                        yield None, "incomplete_ipc_frame"
+                    elif auth_mode:
+                        yield None, "ipc_auth_timeout"
+                    return
+                except OSError:
+                    if buf:
+                        yield None, "premature_eof_partial_frame"
+                    return
+        else:
+            try:
+                chunk = conn.recv(recv_size)
+            except socket.timeout:
                 if buf or oversized:
                     yield None, "incomplete_ipc_frame"
                 elif auth_mode:
                     yield None, "ipc_auth_timeout"
                 return
-            conn.settimeout(remaining)
-        try:
-            chunk = conn.recv(recv_size)
-        except socket.timeout:
-            if buf or oversized:
-                yield None, "incomplete_ipc_frame"
-            elif auth_mode:
-                yield None, "ipc_auth_timeout"
-            return
-        except OSError:
-            if buf:
-                yield None, "premature_eof_partial_frame"
-            return
+            except OSError:
+                if buf:
+                    yield None, "premature_eof_partial_frame"
+                return
         if not chunk:
             if oversized:
                 yield None, "oversized_ipc_frame"

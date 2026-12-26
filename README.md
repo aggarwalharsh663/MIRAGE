@@ -357,7 +357,7 @@ tools/                   10 safe test tools
 malicious_tools/         10 deliberately malicious test tools (fake data, localhost only)
 evaluation/              cases.json + run_eval.py (caught / missed / false-alarm table)
 docs/                    RESULTS.md, DEMO_SCRIPT.md, JUDGE_QA.md
-tests/                   119 unit & security tests (local, POSIX-only, and Docker)
+tests/                   141 unit & security tests (local, POSIX-only, and Docker)
 progress.md              build log
 ```
 

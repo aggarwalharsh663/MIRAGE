@@ -16,13 +16,12 @@
         "arch_prctl",
         "bind",
         "brk",
+        "chdir",
         "clock_getres",
         "clock_gettime",
         "clock_gettime64",
         "clock_nanosleep",
         "clock_nanosleep_time64",
-        "clone",
-        "clone3",
         "close",
         "close_range",
         "connect",
@@ -44,6 +43,7 @@
         "faccessat",
         "faccessat2",
         "fadvise64",
+        "fchdir",
         "fchmod",
         "fchmodat",
         "fchmodat2",
@@ -129,6 +129,7 @@
         "rename",
         "renameat",
         "renameat2",
+        "restart_syscall",
         "rmdir",
         "rseq",
         "rt_sigaction",
@@ -151,8 +152,6 @@
         "setsockopt",
         "shutdown",
         "sigaltstack",
-        "socket",
-        "socketpair",
         "stat",
         "stat64",
         "statfs",
@@ -173,7 +172,6 @@
         "utime",
         "utimensat",
         "utimes",
-        "vfork",
         "wait4",
         "waitid",
         "write",
@@ -181,6 +179,62 @@
       ],
       "action": "SCMP_ACT_ALLOW",
       "args": []
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 2114060288,
+          "valueTwo": 0,
+          "op": "SCMP_CMP_MASKED_EQ"
+        }
+      ],
+      "comment": "Deny CLONE_NEW* namespace flags (0x7e020000); threads and normal forks remain allowed."
+    },
+    {
+      "names": ["clone3"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 38,
+      "args": [],
+      "comment": "Return ENOSYS for clone3 so glibc falls back to filterable clone."
+    },
+    {
+      "names": ["socket", "socketpair"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 1,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow AF_UNIX sockets only in this rule."
+    },
+    {
+      "names": ["socket", "socketpair"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 2,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow AF_INET sockets only in this rule."
+    },
+    {
+      "names": ["socket", "socketpair"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 10,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow AF_INET6 sockets only in this rule."
     }
   ]
 }
