@@ -507,8 +507,13 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                 super().__init__(db_arg, *a, **kw)
                 try:
                     _orig_sqlite_conn_cls.set_authorizer(self, _sqlite_auth_guard)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    write("file_open", "sqlite_authorizer_install_failed", True, mode="write", op="tamper")
+                    try:
+                        _orig_sqlite_conn_cls.close(self)
+                    except Exception:
+                        pass
+                    raise PermissionError(f"MIRAGE failed to install sqlite3 authorizer: {type(exc).__name__}") from exc
 
             def set_authorizer(self, callback):
                 return _deny_set_authorizer(callback)
@@ -519,8 +524,13 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
             if hasattr(conn, "set_authorizer"):
                 try:
                     conn.set_authorizer(_sqlite_auth_guard)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    write("file_open", "sqlite_authorizer_install_failed", True, mode="write", op="tamper")
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    raise PermissionError(f"MIRAGE failed to install sqlite3 authorizer: {type(exc).__name__}") from exc
                 return _wrap_sqlite_conn(conn)
             return conn
 

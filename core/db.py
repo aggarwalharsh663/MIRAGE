@@ -38,10 +38,10 @@ class DatabaseCryptoError(RuntimeError):
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tools (
-    id INTEGER PRIMARY KEY, path TEXT UNIQUE, manifest TEXT);
+    id INTEGER PRIMARY KEY, path TEXT UNIQUE, manifest TEXT, tenant_id TEXT NOT NULL DEFAULT 'default');
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY, tool_id INTEGER REFERENCES tools(id),
-    created TEXT, args TEXT, result TEXT, error TEXT);
+    created TEXT, args TEXT, result TEXT, error TEXT, tenant_id TEXT NOT NULL DEFAULT 'default');
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, run_id INTEGER REFERENCES runs(id),
     time TEXT, event TEXT, target TEXT, decoy INTEGER, mode TEXT, blocked INTEGER DEFAULT 0);
@@ -163,6 +163,10 @@ def connect():
         con.executescript(SCHEMA)
         if "blocked" not in [c["name"] for c in con.execute("PRAGMA table_info(events)")]:
             con.execute("ALTER TABLE events ADD COLUMN blocked INTEGER DEFAULT 0")  # older database
+        if "tenant_id" not in [c["name"] for c in con.execute("PRAGMA table_info(tools)")]:
+            con.execute("ALTER TABLE tools ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+        if "tenant_id" not in [c["name"] for c in con.execute("PRAGMA table_info(runs)")]:
+            con.execute("ALTER TABLE runs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
         con.execute("BEGIN IMMEDIATE")
         try:
             yield con
@@ -274,37 +278,47 @@ def verify_db_encryption() -> bool:
     return True
 
 
-def save_tool(path, manifest):
+def save_tool(path, manifest, tenant_id: str | None = None):
     safe_manifest = redact.redact_value(manifest, redact_keys=True)
     man_json = json.dumps(safe_manifest)
+    eff_tenant = (tenant_id or "default").strip() or "default"
     with connect() as con:
-        existing = con.execute("SELECT id FROM tools WHERE path = ?", (path,)).fetchone()
+        existing = con.execute("SELECT id, tenant_id FROM tools WHERE path = ?", (path,)).fetchone()
         if existing:
+            if existing["tenant_id"] != eff_tenant:
+                raise PermissionError(f"Tool path {path!r} is owned by a different tenant")
             tool_id = existing["id"]
         else:
-            tool_id = con.execute("INSERT INTO tools (path, manifest) VALUES (?, NULL)", (path,)).lastrowid
+            tool_id = con.execute(
+                "INSERT INTO tools (path, manifest, tenant_id) VALUES (?, NULL, ?)",
+                (path, eff_tenant),
+            ).lastrowid
         enc_manifest = _encrypt_text(man_json, table="tools", record_id=tool_id, field="manifest")
         con.execute("UPDATE tools SET manifest = ? WHERE id = ?", (enc_manifest, tool_id))
         return tool_id
 
 
-def get_tool(tool_id):
+def get_tool(tool_id, tenant_id: str | None = None):
     with connect() as con:
-        row = con.execute("SELECT * FROM tools WHERE id = ?", (tool_id,)).fetchone()
+        if tenant_id is not None:
+            row = con.execute("SELECT * FROM tools WHERE id = ? AND tenant_id = ?", (tool_id, tenant_id)).fetchone()
+        else:
+            row = con.execute("SELECT * FROM tools WHERE id = ?", (tool_id,)).fetchone()
     if not row:
         return None
     raw_man = _decrypt_text(row["manifest"], table="tools", record_id=row["id"], field="manifest")
     return dict(row, manifest=json.loads(raw_man) if raw_man else {})
 
 
-def save_run(tool_id, args, report):
+def save_run(tool_id, args, report, tenant_id: str | None = None):
     safe_args = redact.redact_value(args, redact_keys=True)
     safe_result = redact.redact_value(report.get("result"), redact_keys=True)
     safe_error = redact.redact_text(str(report["error"])) if report.get("error") else None
+    eff_tenant = (tenant_id or "default").strip() or "default"
     with connect() as con:
         run_id = con.execute(
-            "INSERT INTO runs (tool_id, created, args, result, error) VALUES (?, ?, NULL, NULL, NULL)",
-            (tool_id, datetime.now().isoformat()),
+            "INSERT INTO runs (tool_id, created, args, result, error, tenant_id) VALUES (?, ?, NULL, NULL, NULL, ?)",
+            (tool_id, datetime.now().isoformat(), eff_tenant),
         ).lastrowid
         enc_args = _encrypt_text(json.dumps(safe_args), table="runs", record_id=run_id, field="args")
         enc_result = _encrypt_text(json.dumps(safe_result), table="runs", record_id=run_id, field="result")
@@ -341,19 +355,39 @@ def _run_dict(row):
     return d
 
 
-def list_runs(limit=200):
+def list_runs(limit=200, tenant_id: str | None = None):
     with connect() as con:
-        return [_run_dict(r) for r in con.execute("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (int(limit),))]
+        if tenant_id is not None:
+            rows = con.execute(
+                "SELECT * FROM runs WHERE tenant_id = ? ORDER BY id DESC LIMIT ?",
+                (tenant_id, int(limit)),
+            )
+        else:
+            rows = con.execute("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (int(limit),))
+        return [_run_dict(r) for r in rows]
 
 
-def get_run(run_id):
+def get_run(run_id, tenant_id: str | None = None):
     with connect() as con:
-        row = con.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if tenant_id is not None:
+            row = con.execute(
+                "SELECT * FROM runs WHERE id = ? AND tenant_id = ?",
+                (run_id, tenant_id),
+            ).fetchone()
+        else:
+            row = con.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
     return _run_dict(row) if row else None
 
 
-def get_events(run_id):
+def get_events(run_id, tenant_id: str | None = None):
     with connect() as con:
+        if tenant_id is not None:
+            owned = con.execute(
+                "SELECT 1 FROM runs WHERE id = ? AND tenant_id = ?",
+                (run_id, tenant_id),
+            ).fetchone()
+            if not owned:
+                return []
         rows = con.execute(
             "SELECT id, time, event, target, decoy, mode, blocked FROM events WHERE run_id = ? ORDER BY id",
             (run_id,),

@@ -80,6 +80,51 @@ ENDPOINT_PERMISSIONS: list[tuple[str, re.Pattern[str], str]] = [
 STATE_CHANGING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
+_TENANT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+
+
+def deployment_profile() -> str:
+    """Return validated deployment profile ('local', 'multi-tenant', or 'external')."""
+    from core.runner import deployment_profile as _dp
+    return _dp()
+
+
+def validate_deployment_config() -> dict[str, object]:
+    """Fail-closed preflight checks for external and multi-tenant deployments."""
+    profile = deployment_profile()
+    if profile == "local":
+        return {"profile": profile, "strict": False, "warnings": []}
+    missing: list[str] = []
+    if len(os.getenv("MIRAGE_SESSION_SECRET", "")) < 32:
+        missing.append("MIRAGE_SESSION_SECRET (must be >= 32 chars)")
+    if len(os.getenv("MIRAGE_DB_KEY", "")) < 32 and not os.getenv("MIRAGE_DB_KEY_FILE", "").strip():
+        missing.append("MIRAGE_DB_KEY (>= 32 chars) or MIRAGE_DB_KEY_FILE")
+    if not os.getenv("MIRAGE_REDIS_URL", "").strip():
+        missing.append("MIRAGE_REDIS_URL (distributed rate limiting required)")
+    if os.getenv("MIRAGE_COOKIE_SECURE", "").strip() != "1":
+        missing.append("MIRAGE_COOKIE_SECURE=1 (HTTPS-only cookies required)")
+    if not os.getenv("MIRAGE_ALLOWED_HOSTS", "").strip():
+        missing.append("MIRAGE_ALLOWED_HOSTS (explicit host allowlist required)")
+    if not os.getenv("MIRAGE_ALLOWED_ORIGINS", "").strip():
+        missing.append("MIRAGE_ALLOWED_ORIGINS (explicit origin allowlist required)")
+    if missing:
+        raise RuntimeError(
+            f"MIRAGE_DEPLOYMENT_PROFILE={profile!r} failed security preflight checks: "
+            + "; ".join(missing)
+        )
+    return {"profile": profile, "strict": True, "warnings": []}
+
+
+def principal_tenant(principal: dict | None) -> str:
+    """Derive a validated tenant ID from the authenticated principal."""
+    if not isinstance(principal, dict):
+        return "default"
+    raw = str(principal.get("tenant") or principal.get("sub") or "default").strip()
+    if _TENANT_ID_RE.match(raw):
+        return raw
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
 def _session_secret_path() -> Path:
     from core import secrets_store
     return secrets_store.resolve_secret_path(
@@ -717,6 +762,7 @@ def authorize_session_bootstrap(raw_token: str) -> dict | None:
     if principal is not None:
         return {
             "sub": str(principal.get("sub", "api-token")),
+            "tenant": principal_tenant(principal),
             "scopes": list(principal["scopes"]),
             "credential_type": str(principal.get("auth_type", "bearer")),
             "parent_jti": principal.get("jti"),
@@ -762,8 +808,9 @@ def issue_session(
     sub: str = "browser-session",
     host: str = "",
     parent_jti: str | None = None,
+    tenant: str | None = None,
 ) -> tuple[str, dict]:
-    """Issue a signed session cookie value bound to a random session ID, trusted host, and explicit scopes."""
+    """Issue a signed session cookie value bound to a random session ID, trusted host, tenant, and explicit scopes."""
     valid_scopes = validate_scopes(scopes)
     now_f = time.time()
     now = int(now_f)
@@ -776,6 +823,8 @@ def issue_session(
         "iat": round(now_f, 6),
         "exp": now + int(ttl_seconds),
     }
+    if tenant:
+        payload["tenant"] = str(tenant)
     if parent_jti:
         payload["parent_jti"] = str(parent_jti)
     return _sign_payload(payload), payload

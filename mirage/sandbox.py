@@ -703,16 +703,9 @@ def run_tool(
     if mode == "docker":
         return _run_docker(tool_path, run_index, grants or {}, timeout)
     if mode == "local":
-        from core.runner import is_docker_required
-        if is_docker_required():
-            raise PermissionError(
-                f"MIRAGE_REQUIRE_DOCKER forbids advisory local execution for {tool_dir!r}; use mode='docker'."
-            )
-        if not _is_bundled(tool_path) and not allow_local and os.environ.get("MIRAGE_ALLOW_LOCAL") != "1":
-            raise PermissionError(
-                f"Refusing to run untrusted/uploaded tool {tool_dir!r} in local mode without explicit opt-in "
-                "(set MIRAGE_ALLOW_LOCAL=1, pass allow_local=True, or use mode='docker')."
-            )
+        from core.runner import enforce_local_allowed
+        is_untrusted = not _is_bundled(tool_path) and not allow_local and os.environ.get("MIRAGE_ALLOW_LOCAL") != "1"
+        enforce_local_allowed(str(tool_dir), untrusted=is_untrusted)
         logging.getLogger(__name__).warning(
             "Running %s in mode='local' (in-process audit hook, no container isolation).",
             tool_path,

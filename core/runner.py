@@ -228,6 +228,21 @@ def _policy_sensitive(policy_mod, norm_t: str, secrets_root: str | None, protect
     return policy_mod._is_sensitive_path(norm_t, sec_root=secrets_root, protected_paths=protected_paths)
 
 
+_VALID_PROFILES = frozenset({"local", "multi-tenant", "external"})
+
+
+def deployment_profile() -> str:
+    """Return the validated MIRAGE_DEPLOYMENT_PROFILE (default 'local')."""
+    raw = os.environ.get("MIRAGE_DEPLOYMENT_PROFILE", "").strip().lower()
+    if not raw:
+        return "local"
+    if raw in _VALID_PROFILES:
+        return raw
+    raise ValueError(
+        f"Invalid MIRAGE_DEPLOYMENT_PROFILE value: {raw!r} (expected one of: local, multi-tenant, external)"
+    )
+
+
 def is_docker_required() -> bool:
     """Parse MIRAGE_REQUIRE_DOCKER strictly; fail closed on malformed values."""
     raw = os.environ.get("MIRAGE_REQUIRE_DOCKER", "").strip().lower()
@@ -238,13 +253,30 @@ def is_docker_required() -> bool:
     raise ValueError(f"Invalid MIRAGE_REQUIRE_DOCKER value: {raw!r} (expected 1/true/yes/on or 0/false/no/off)")
 
 
-def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
-             extra_env=None, fake_date=None, home_files=None, clean_env=True):
-    """on_event is called for each event. A policy (see core/policy.py) turns on blocking."""
-    if is_docker_required():
+def is_strict_isolation() -> bool:
+    """True when advisory in-process execution is forbidden (Docker required or external/multi-tenant)."""
+    return is_docker_required() or deployment_profile() in ("multi-tenant", "external")
+
+
+def enforce_local_allowed(tool_dir: str, untrusted: bool = False) -> None:
+    """Fail closed when advisory in-process execution is disallowed for the active profile or caller."""
+    if is_strict_isolation():
         raise PermissionError(
-            f"MIRAGE_REQUIRE_DOCKER forbids advisory in-process execution for {tool_dir!r}; use mode='docker'."
+            f"MIRAGE strict isolation ({deployment_profile()}) / MIRAGE_REQUIRE_DOCKER forbids advisory "
+            f"in-process execution for {tool_dir!r}; use mode='docker'."
         )
+    if untrusted and os.environ.get("MIRAGE_ALLOW_LOCAL_UNTRUSTED", "").strip().lower() not in ("1", "true", "yes"):
+        raise PermissionError(
+            f"Refusing to run untrusted tool {tool_dir!r} in advisory mode='local'. "
+            "Use mode='docker' for OS-enforced isolation (or set MIRAGE_ALLOW_LOCAL_UNTRUSTED=1 for local dev only)."
+        )
+
+
+def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
+             extra_env=None, fake_date=None, home_files=None, clean_env=True,
+             untrusted: bool = False):
+    """on_event is called for each event. A policy (see core/policy.py) turns on blocking."""
+    enforce_local_allowed(tool_dir, untrusted=untrusted)
     base_resolved = BASE_DIR.resolve()
     tool_file = (base_resolved / tool_dir / "tool.py").resolve()
     if not tool_file.is_relative_to(base_resolved):

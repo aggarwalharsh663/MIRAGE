@@ -5672,6 +5672,153 @@ def run(args):
             a.close()
             b.close()
 
+    def test_strict_isolation_and_authorizer_install_fail_closed(self):
+        from unittest import mock
+        from core import local_run as _local_run
+        from core import runner as _runner
+        from mirage import sandbox as _sandbox
+
+        # 1. Invalid MIRAGE_DEPLOYMENT_PROFILE fails closed
+        with mock.patch.dict(os.environ, {"MIRAGE_DEPLOYMENT_PROFILE": "invalid-prof"}):
+            with self.assertRaises(ValueError):
+                _runner.deployment_profile()
+
+        # 2. untrusted=True forbids advisory mode="local" by default
+        with mock.patch.dict(os.environ, {"MIRAGE_DEPLOYMENT_PROFILE": "local"}, clear=False):
+            os.environ.pop("MIRAGE_ALLOW_LOCAL_UNTRUSTED", None)
+            os.environ.pop("MIRAGE_REQUIRE_DOCKER", None)
+            with self.assertRaises(PermissionError):
+                _runner.run_tool("tools/calculator", {"expr": "1+1"}, untrusted=True)
+            with self.assertRaises(PermissionError):
+                _local_run.run_local("tools/calculator", 0, {}, untrusted=True)
+
+        # 3. multi-tenant / external profiles forbid ALL advisory local execution
+        for prof in ("multi-tenant", "external"):
+            with mock.patch.dict(os.environ, {"MIRAGE_DEPLOYMENT_PROFILE": prof}, clear=False):
+                self.assertTrue(_runner.is_strict_isolation())
+                with self.assertRaises(PermissionError):
+                    _runner.run_tool("tools/calculator", {"expr": "1+1"})
+                with self.assertRaises(PermissionError):
+                    _local_run.run_local("tools/calculator", 0, {})
+                with self.assertRaises(PermissionError):
+                    _sandbox.run_tool("tools/calculator", 0, {}, mode="local", allow_local=True)
+
+        # 4. set_authorizer installation failure emits tamper event and raises PermissionError (no silent pass)
+        # Run in an isolated subprocess because sys.addaudithook cannot be removed once installed.
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as td:
+            log_file = Path(td) / "ev.jsonl"
+            probe = (
+                "import json, sqlite3, sys\n"
+                "from pathlib import Path\n"
+                "from core import monitor\n"
+                "orig_connect = sqlite3.connect\n"
+                "class _BadConn:\n"
+                "    def set_authorizer(self, cb): raise RuntimeError('boom')\n"
+                "    def close(self): pass\n"
+                "sqlite3.connect = lambda *a, **kw: _BadConn()\n"
+                f"monitor.install(Path({str(log_file)!r}), [], allow=None)\n"
+                "try:\n"
+                "    sqlite3.connect(':memory:')\n"
+                "    sys.exit(2)\n"
+                "except PermissionError:\n"
+                "    sys.exit(0)\n"
+            )
+            proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
+            lines = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertTrue(
+                any(e.get("target") == "sqlite_authorizer_install_failed" and e.get("op") == "tamper" for e in lines),
+                f"Expected sqlite_authorizer_install_failed tamper event, got {lines!r}",
+            )
+
+    def test_multitenant_deployment_preflight_db_isolation_and_api_hardening(self):
+        from unittest import mock
+        from api import main as api_main
+        from api import security as api_sec
+        from core import db as _db
+        from fastapi.testclient import TestClient
+
+        # 1. validate_deployment_config fails closed when required production vars are missing
+        with mock.patch.dict(os.environ, {"MIRAGE_DEPLOYMENT_PROFILE": "multi-tenant"}, clear=True):
+            with self.assertRaises(RuntimeError) as ctx:
+                api_sec.validate_deployment_config()
+            msg = str(ctx.exception)
+            for req in ("MIRAGE_SESSION_SECRET", "MIRAGE_DB_KEY", "MIRAGE_REDIS_URL", "MIRAGE_COOKIE_SECURE=1", "MIRAGE_ALLOWED_HOSTS", "MIRAGE_ALLOWED_ORIGINS"):
+                self.assertIn(req, msg)
+
+        # Passes when all required controls are present
+        mt_env = {
+            "MIRAGE_DEPLOYMENT_PROFILE": "multi-tenant",
+            "MIRAGE_SESSION_SECRET": "s" * 40,
+            "MIRAGE_DB_KEY": "k" * 40,
+            "MIRAGE_REDIS_URL": "redis://127.0.0.1:6399/0",
+            "MIRAGE_COOKIE_SECURE": "1",
+            "MIRAGE_ALLOWED_HOSTS": "testserver",
+            "MIRAGE_ALLOWED_ORIGINS": "https://testserver",
+        }
+        with mock.patch.dict(os.environ, mt_env, clear=False):
+            cfg = api_sec.validate_deployment_config()
+            self.assertEqual(cfg["profile"], "multi-tenant")
+            self.assertTrue(cfg["strict"])
+
+        # 2. Tenant isolation in core/db.py (zero cross-tenant reads/writes/IDOR)
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "mt.db"
+            with mock.patch.object(_db, "DB_PATH", db_path), mock.patch.dict(os.environ, {"MIRAGE_DB_KEY": "k" * 40}, clear=False):
+                tid_a = _db.save_tool("tools/calculator", {"name": "calc"}, tenant_id="tenant-a")
+                with self.assertRaises(PermissionError):
+                    _db.save_tool("tools/calculator", {"name": "hijack"}, tenant_id="tenant-b")
+                self.assertIsNotNone(_db.get_tool(tid_a, tenant_id="tenant-a"))
+                self.assertIsNone(_db.get_tool(tid_a, tenant_id="tenant-b"))
+                run_a = _db.save_run(
+                    tid_a, {"expr": "1+1"},
+                    {"result": 2, "error": None, "events": [{"time": "2026-01-01T00:00:00", "event": "file_open", "target": "secret_note", "decoy": False, "blocked": False}]},
+                    tenant_id="tenant-a",
+                )
+                self.assertEqual(len(_db.list_runs(tenant_id="tenant-a")), 1)
+                self.assertEqual(len(_db.list_runs(tenant_id="tenant-b")), 0)
+                self.assertIsNotNone(_db.get_run(run_a, tenant_id="tenant-a"))
+                self.assertIsNone(_db.get_run(run_a, tenant_id="tenant-b"))
+                self.assertEqual(len(_db.get_events(run_a, tenant_id="tenant-a")), 1)
+                self.assertEqual(_db.get_events(run_a, tenant_id="tenant-b"), [])
+
+                # 3. API multi-tenant enforcement: global reset -> 403, local monitor/hunt/audit -> 403,
+                #    cross-tenant GET /runs/{id} -> 404, unreachable Redis -> 503 fail-closed
+                mt_env_iso = {**mt_env, "MIRAGE_SECRETS_DIR": str(Path(td) / "secrets")}
+                with mock.patch.dict(os.environ, mt_env_iso, clear=False):
+                    api_main._rate_buckets.clear()
+                    tok_a = api_sec.issue_token(sub="tenant-a", scopes=["read", "execute", "audit", "reset", "tools:write"])
+                    tok_b = api_sec.issue_token(sub="tenant-b", scopes=["read", "execute", "audit", "reset", "tools:write"])
+                    hdr_a = {"Authorization": f"Bearer {tok_a}", "Host": "testserver"}
+                    hdr_b = {"Authorization": f"Bearer {tok_b}", "Host": "testserver"}
+                    client = TestClient(api_main.app, base_url="https://testserver")
+
+                    # Redis unreachable must fail closed with 503 in multi-tenant profile
+                    with mock.patch("api.rate_limit.check_redis_limit", return_value=None):
+                        r503 = client.get("/runs", headers=hdr_a)
+                        self.assertEqual(r503.status_code, 503)
+
+                    with mock.patch("api.rate_limit.check_redis_limit", return_value=(True, 60)):
+                        self.assertEqual(client.get(f"/runs/{run_a}", headers=hdr_a).status_code, 200)
+                        self.assertEqual(client.get(f"/runs/{run_a}", headers=hdr_b).status_code, 404)
+                        self.assertEqual(client.get(f"/runs/{run_a}/events", headers=hdr_b).status_code, 404)
+                        self.assertEqual(client.get("/runs", headers=hdr_b).json(), [])
+                        self.assertEqual(client.post("/api/reset", headers=hdr_a).status_code, 403)
+                        self.assertEqual(
+                            client.post("/api/monitor", json={"tool_dir": "tools/calculator", "args": {}}, headers=hdr_a).status_code,
+                            403,
+                        )
+                        self.assertEqual(
+                            client.post("/api/hunt", json={"tool_dir": "tools/calculator", "args": {}}, headers=hdr_a).status_code,
+                            403,
+                        )
+                        self.assertEqual(
+                            client.post("/api/audit", json={"tool_dir": "tools/calculator", "grants": {}, "mode": "local"}, headers=hdr_a).status_code,
+                            403,
+                        )
+
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):
     import os

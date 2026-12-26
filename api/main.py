@@ -24,6 +24,7 @@ from mirage.sandbox import DockerUnavailableError
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    api_security.validate_deployment_config()
     try:
         db.migrate_plaintext_records()
     except Exception as exc:
@@ -247,6 +248,11 @@ def _check_rate_limit(request: Request, bucket: str, limit: int) -> None:
                     headers={"Retry-After": str(retry_after)},
                 )
             return
+        if api_security.deployment_profile() in ("multi-tenant", "external"):
+            raise HTTPException(
+                status_code=503,
+                detail="Distributed rate limiter unavailable; failing closed.",
+            )
     max_buckets = max(16, int(os.getenv("MIRAGE_MAX_RATE_BUCKETS", "2048")))
     now = time.monotonic()
     with _rate_lock:
@@ -511,9 +517,14 @@ def api_auth_session(body: AuthSessionIn, request: Request):
         sub=auth_ctx["sub"],
         host=valid_host,
         parent_jti=auth_ctx.get("parent_jti"),
+        tenant=auth_ctx.get("tenant"),
     )
     csrf_tok = api_security.issue_csrf_token(payload["sid"])
-    is_secure = request.url.scheme == "https" or os.getenv("MIRAGE_COOKIE_SECURE") == "1"
+    is_secure = (
+        request.url.scheme == "https"
+        or os.getenv("MIRAGE_COOKIE_SECURE") == "1"
+        or api_security.deployment_profile() in ("multi-tenant", "external")
+    )
     resp = JSONResponse(content={"authenticated": True, "scopes": payload["scopes"], "csrf_token": csrf_tok})
     resp.set_cookie(
         key=api_security.SESSION_COOKIE_NAME,
@@ -565,6 +576,8 @@ def _restore_counter(value):
 def api_reset(request: Request):
     """Reset demo state: run counter, mock-server log, repeat memory."""
     _check_rate_limit(request, "runs", int(os.getenv("MIRAGE_RATE_LIMIT_RUNS", "30")))
+    if api_security.deployment_profile() in ("multi-tenant", "external") and os.getenv("MIRAGE_ALLOW_GLOBAL_RESET") != "1":
+        raise HTTPException(403, "Global state reset is disabled in multi-tenant/external deployment profiles")
     with _state_lock:
         _restore_counter(None)
         MOCK_LOG.unlink(missing_ok=True)
@@ -610,6 +623,11 @@ def api_monitor(body: MonitorIn, request: Request):
                 _restore_counter(rec["counter_before"])
         counter_before = _read_counter()
 
+    from core.runner import enforce_local_allowed
+    try:
+        enforce_local_allowed(body.tool_dir, untrusted=False)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
     run = run_tool(body.tool_dir, body.args)
     analysis = analyzer.analyze(manifest, body.tool_dir, run["events"])
 
@@ -673,6 +691,11 @@ def api_hunt(body: MonitorIn, request: Request):
         raise HTTPException(403, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    from core.runner import enforce_local_allowed
+    try:
+        enforce_local_allowed(body.tool_dir, untrusted=False)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
     return redact.sanitize_output(hunter.hunt(body.tool_dir, body.args), redact.collect_runtime_secrets(), redact_keys=True)
 
 
@@ -682,11 +705,16 @@ def api_audit(body: AuditIn, request: Request):
     _validated_tool_folder(body.tool_dir)
     env_secrets = redact.collect_runtime_secrets(body.grants.get("env"))
     try:
+        from core.runner import enforce_local_allowed
+        if body.mode == "local":
+            enforce_local_allowed(body.tool_dir, untrusted=False)
         res, rep = access_audit.audit_tool(body.tool_dir, body.grants, mode=body.mode)
         return redact.sanitize_output({"result": res, "report": rep}, env_secrets, redact_keys=True)
     except DockerUnavailableError as exc:
         raise HTTPException(503, "Docker is not running; use local mode") from exc
-    except (ValueError, PermissionError) as exc:
+    except PermissionError as exc:
+        raise HTTPException(403, redact.redact_text(str(exc), env_secrets)) from exc
+    except ValueError as exc:
         raise HTTPException(400, redact.redact_text(str(exc), env_secrets)) from exc
 
 
@@ -696,6 +724,9 @@ def api_audit_minimal(body: AuditIn, request: Request):
     _validated_tool_folder(body.tool_dir)
     env_secrets = redact.collect_runtime_secrets(body.grants.get("env"))
     try:
+        from core.runner import enforce_local_allowed
+        if body.mode == "local":
+            enforce_local_allowed(body.tool_dir, untrusted=False)
         return redact.sanitize_output(
             access_audit.verify_minimal(body.tool_dir, body.grants, mode=body.mode),
             env_secrets,
@@ -703,13 +734,21 @@ def api_audit_minimal(body: AuditIn, request: Request):
         )
     except DockerUnavailableError as exc:
         raise HTTPException(503, "Docker is not running; use local mode") from exc
-    except (ValueError, PermissionError) as exc:
+    except PermissionError as exc:
+        raise HTTPException(403, redact.redact_text(str(exc), env_secrets)) from exc
+    except ValueError as exc:
         raise HTTPException(400, redact.redact_text(str(exc), env_secrets)) from exc
 
 
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+def _request_tenant(request: Request) -> str | None:
+    if api_security.deployment_profile() == "local":
+        return None
+    return api_security.principal_tenant(getattr(request.state, "principal", None))
 
 
 @app.post("/tools")
@@ -724,7 +763,12 @@ def submit_tool(body: ToolIn, request: Request):
     except (OSError, json.JSONDecodeError) as exc:
         raise HTTPException(400, "invalid manifest.json") from exc
     path = folder.relative_to(BASE_DIR.resolve()).as_posix()
-    return redact.sanitize_output({"tool_id": db.save_tool(path, manifest), "path": path, "manifest": manifest}, redact.collect_runtime_secrets(), redact_keys=True)
+    tenant = _request_tenant(request)
+    try:
+        tool_id = db.save_tool(path, manifest, tenant_id=tenant)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    return redact.sanitize_output({"tool_id": tool_id, "path": path, "manifest": manifest}, redact.collect_runtime_secrets(), redact_keys=True)
 
 
 @app.post("/runs")
@@ -732,27 +776,34 @@ def create_run(body: RunIn, request: Request):
     _check_rate_limit(request, "runs", int(os.getenv("MIRAGE_RATE_LIMIT_RUNS", "30")))
     if len(json.dumps(body.args).encode("utf-8")) > MAX_ARGS_BYTES:
         raise HTTPException(413, "args payload too large")
-    tool = found(db.get_tool(body.tool_id))
+    tenant = _request_tenant(request)
+    tool = found(db.get_tool(body.tool_id, tenant_id=tenant))
     api_security.resolve_approved_tool(tool["path"], allow_test_fixtures=False)
-    report = run_tool(tool["path"], body.args)
-    run_id = db.save_run(tool["id"], body.args, report)
-    return redact.sanitize_output(db.get_run(run_id), redact.collect_runtime_secrets(), redact_keys=True)
+    try:
+        report = run_tool(tool["path"], body.args)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    run_id = db.save_run(tool["id"], body.args, report, tenant_id=tenant)
+    return redact.sanitize_output(db.get_run(run_id, tenant_id=tenant), redact.collect_runtime_secrets(), redact_keys=True)
 
 
 @app.get("/runs")
 def list_runs(request: Request):
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
-    return redact.sanitize_output(db.list_runs(), redact.collect_runtime_secrets(), redact_keys=True)
+    tenant = _request_tenant(request)
+    return redact.sanitize_output(db.list_runs(tenant_id=tenant), redact.collect_runtime_secrets(), redact_keys=True)
 
 
 @app.get("/runs/{run_id}")
 def get_run(request: Request, run_id: int = FPath(ge=1, le=10_000_000)):
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
-    return redact.sanitize_output(found(db.get_run(run_id)), redact.collect_runtime_secrets(), redact_keys=True)
+    tenant = _request_tenant(request)
+    return redact.sanitize_output(found(db.get_run(run_id, tenant_id=tenant)), redact.collect_runtime_secrets(), redact_keys=True)
 
 
 @app.get("/runs/{run_id}/events")
 def get_events(request: Request, run_id: int = FPath(ge=1, le=10_000_000)):
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
-    found(db.get_run(run_id))
-    return redact.sanitize_output(db.get_events(run_id), redact.collect_runtime_secrets(), redact_keys=True)
+    tenant = _request_tenant(request)
+    found(db.get_run(run_id, tenant_id=tenant))
+    return redact.sanitize_output(db.get_events(run_id, tenant_id=tenant), redact.collect_runtime_secrets(), redact_keys=True)

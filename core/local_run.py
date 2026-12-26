@@ -28,7 +28,9 @@ def to_contract(events, run_index):
     return out
 
 
-def run_local(tool_dir, run_index, grants, timeout=30):
+def run_local(tool_dir, run_index, grants, timeout=30, untrusted: bool = False):
+    from core.runner import enforce_local_allowed
+    enforce_local_allowed(tool_dir, untrusted=untrusted)
     base = BASE_DIR.resolve()
     folder = (base / tool_dir).resolve()
     if not folder.is_relative_to(base):
