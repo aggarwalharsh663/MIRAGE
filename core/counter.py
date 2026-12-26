@@ -31,15 +31,7 @@ else:
     import fcntl
 
     def _lock_fd(fd: int, timeout: float = 10.0) -> None:
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Timed out waiting for counter lock")
-                time.sleep(0.005)
+        fcntl.flock(fd, fcntl.LOCK_EX)
 
     def _unlock_fd(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -49,15 +41,28 @@ else:
 def _locked_counter(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     with _THREAD_LOCK:
-        fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            _lock_fd(fd)
+        while True:
+            fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
             try:
-                yield fd
+                _lock_fd(fd)
+                if os.name == "posix":
+                    try:
+                        if os.fstat(fd).st_ino != os.stat(str(path)).st_ino:
+                            _unlock_fd(fd)
+                            continue
+                    except FileNotFoundError:
+                        _unlock_fd(fd)
+                        continue
+                try:
+                    yield fd
+                finally:
+                    _unlock_fd(fd)
+                return
             finally:
-                _unlock_fd(fd)
-        finally:
-            os.close(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def _read_fd(fd: int) -> int:

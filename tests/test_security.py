@@ -920,6 +920,7 @@ class SecurityTests(unittest.TestCase):
         for r in results:
             if r.get("log"):
                 self.addCleanup(lambda p=r["log"]: Path(p).unlink(missing_ok=True))
+            self.assertIsNone(r.get("error"), f"concurrent worker failed: {r}")
 
         self.assertEqual(counter_mod.read_counter(counter_path), "10")
 
