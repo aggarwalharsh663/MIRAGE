@@ -155,10 +155,29 @@ def validate_deployment_config() -> dict[str, object]:
         errors.append("MIRAGE_ALLOWED_HOSTS (explicit host allowlist required)")
     else:
         hosts = [h.strip() for h in raw_hosts.split(",") if h.strip()]
+        _host_re = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*$")
         if not hosts or any("*" in h for h in hosts):
             errors.append("MIRAGE_ALLOWED_HOSTS must not contain wildcards ('*')")
-        elif any("://" in h or "/" in h or any(c.isspace() for c in h) for h in hosts):
-            errors.append("MIRAGE_ALLOWED_HOSTS entries must be bare host[:port] values (no scheme, path, or whitespace)")
+        else:
+            for h in hosts:
+                if any(ch in h for ch in ("@", "?", "#", "/", "\\")) or "://" in h or any(c.isspace() for c in h):
+                    errors.append(f"MIRAGE_ALLOWED_HOSTS contains invalid host: {h!r}")
+                    break
+                ph = urlparse(f"https://{h}")
+                try:
+                    h_port = ph.port
+                except ValueError:
+                    errors.append(f"MIRAGE_ALLOWED_HOSTS contains invalid port: {h!r}")
+                    break
+                h_name = ph.hostname or ""
+                if (
+                    not h_name
+                    or h_name.endswith(".")
+                    or (h_port is not None and not (1 <= h_port <= 65535))
+                    or (":" not in h_name and not _host_re.match(h_name))
+                ):
+                    errors.append(f"MIRAGE_ALLOWED_HOSTS contains invalid host syntax: {h!r}")
+                    break
 
     raw_origins = os.getenv("MIRAGE_ALLOWED_ORIGINS", "").strip()
     if not raw_origins:
@@ -170,9 +189,16 @@ def validate_deployment_config() -> dict[str, object]:
         else:
             for o in origins:
                 po = urlparse(o)
+                try:
+                    o_port = po.port
+                except ValueError:
+                    errors.append(f"MIRAGE_ALLOWED_ORIGINS contains invalid port: {o!r}")
+                    break
                 if (
                     po.scheme != "https"
                     or not po.hostname
+                    or po.hostname.endswith(".")
+                    or (o_port is not None and not (1 <= o_port <= 65535))
                     or po.path not in ("", "/")
                     or po.query
                     or po.fragment
@@ -188,6 +214,24 @@ def validate_deployment_config() -> dict[str, object]:
             + "; ".join(errors)
         )
     return {"profile": profile, "strict": True, "warnings": []}
+
+
+def validate_tenant_id(tenant: str) -> str:
+    """Validate an explicit tenant ID at issuance; reject malformed, empty, path-like, or reserved values."""
+    if not isinstance(tenant, str):
+        raise ValueError("tenant ID must be a string")
+    cleaned = tenant.strip()
+    if not cleaned:
+        raise ValueError("tenant ID must not be empty")
+    if cleaned != tenant:
+        raise ValueError("tenant ID must not have leading or trailing whitespace")
+    if cleaned.startswith("h-"):
+        raise ValueError("tenant ID prefix 'h-' is reserved for internal fallback identifiers")
+    if not _TENANT_ID_RE.match(cleaned):
+        raise ValueError(
+            "invalid tenant ID (allowed: 1-64 chars matching ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$)"
+        )
+    return cleaned
 
 
 def principal_tenant(principal: dict | None) -> str:
@@ -534,8 +578,8 @@ def issue_token(
         "iat": round(now_f, 6),
         "exp": now + int(ttl_seconds),
     }
-    if tenant is not None and str(tenant).strip():
-        payload["tenant"] = str(tenant).strip()
+    if tenant is not None:
+        payload["tenant"] = validate_tenant_id(tenant)
     return f"mirage_tok.{_sign_payload(payload)}"
 
 
@@ -668,6 +712,7 @@ def load_operator_token_file(token_file: Path | str | None = None) -> dict | Non
     return {
         "token": data["token"],
         "sub": principal.get("sub", "operator"),
+        "tenant": principal.get("tenant"),
         "scopes": list(principal["scopes"]),
         "jti": principal.get("jti", ""),
         "exp": principal.get("exp"),
@@ -698,8 +743,8 @@ def provision_operator_token(
         "jti": info["jti"],
         "exp": info["exp"],
     }
-    if tenant is not None and str(tenant).strip():
-        record["tenant"] = str(tenant).strip()
+    if tenant is not None:
+        record["tenant"] = validate_tenant_id(tenant)
     raw = json.dumps(record, indent=2) + "\n"
 
     lock_path = path.parent / f".{path.name}.lock"
@@ -754,12 +799,17 @@ def rotate_operator_token(
     tenant: str | None = None,
 ) -> dict:
     """Revoke any existing file-backed operator token and atomically issue a new one."""
+    eff_tenant = tenant
+    if eff_tenant is None:
+        existing = load_operator_token_file(token_file)
+        if existing and existing.get("tenant"):
+            eff_tenant = str(existing["tenant"])
     return provision_operator_token(
         scopes=scopes,
         ttl_seconds=ttl_seconds,
         token_file=token_file,
         overwrite=True,
-        tenant=tenant,
+        tenant=eff_tenant,
     )
 
 

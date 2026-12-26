@@ -550,6 +550,18 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                         with ev_lock:
                             events.append(norm_ev)
                             pending_callbacks.append(norm_ev)
+                        # Fail closed on any unblocked os.fork/os.forkpty in monitor mode:
+                        # forked children are unsupported for verified monitoring.
+                        ev_target = str(norm_ev.get("target", ""))
+                        if (
+                            (norm_ev.get("op") == "tamper" and ev_target == "process_fork_unmonitored")
+                            or (
+                                norm_ev.get("event") == "process_create"
+                                and not norm_ev.get("blocked")
+                                and ev_target.startswith(("os.fork:", "os.forkpty:"))
+                            )
+                        ):
+                            _record_tamper("unmonitored_fork_child")
                 except OSError:
                     if not ipc_finalized:
                         ipc_premature_eof = True
@@ -762,8 +774,14 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         "exec_id": exec_id,
         "evidence_verified": evidence_verified,
         "evidence_status": evidence_status,
+        "evidence_integrity_status": "chain_intact" if evidence_verified else evidence_status,
         "evidence_state": final_state,
         "evidence_reason": evidence_reason,
+        "evidence_summary": (
+            "advisory_in_process (log chain intact; not tamper-proof against hostile same-process Python)"
+            if evidence_verified
+            else f"advisory_in_process ({evidence_status}: {evidence_reason})"
+        ),
         "timed_out": timed_out,
         "tree_terminated": tree_clean,
         "termination_status": term_status,
@@ -772,8 +790,11 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         "enforcement_mode": "advisory_in_process",
         "sqlite_confinement": "advisory_in_process",
         "evidence_trust": "advisory_in_process_ipc",
+        "evidence_trust_class": "advisory_in_process",
         "ipc_in_process_secret": True,
         "events_unforgeable": False,
+        "tamper_resistant": False,
+        "hostile_code_contained": False,
         "advisory": True,
         "strong_isolation": False,
     }

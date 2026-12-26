@@ -163,7 +163,11 @@ def _harden_db_permissions(dbp: Path) -> None:
 
 
 def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
-    """Rebuild legacy tools table if it still enforces global UNIQUE(path) instead of UNIQUE(path, tenant_id)."""
+    """Rebuild legacy tools table if it still enforces global UNIQUE(path) instead of UNIQUE(path, tenant_id).
+
+    Uses a unique temporary table name (never drops any user table named ``tools_new``),
+    preserves all extra legacy columns, and recreates non-auto indexes.
+    """
     has_single_path_unique = False
     for idx in con.execute("PRAGMA index_list(tools)").fetchall():
         if not idx["unique"]:
@@ -174,25 +178,57 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
             break
     if not has_single_path_unique:
         return
+    table_info = con.execute("PRAGMA table_info(tools)").fetchall()
+    extra_defs: list[str] = []
+    extra_cols: list[str] = []
+    for col in table_info:
+        cname = col["name"]
+        if cname in ("id", "path", "manifest", "tenant_id"):
+            continue
+        ctype = col["type"] or "TEXT"
+        extra_defs.append(f'"{cname}" {ctype}')
+        extra_cols.append(f'"{cname}"')
+    saved_indexes = [
+        row["sql"]
+        for row in con.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='tools' AND sql IS NOT NULL"
+        ).fetchall()
+    ]
+    saved_triggers = [
+        row["sql"]
+        for row in con.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name='tools' AND sql IS NOT NULL"
+        ).fetchall()
+    ]
+    tmp_name = f"_mirage_tools_mig_{secrets.token_hex(8)}"
+    extra_ddl = (", " + ", ".join(extra_defs)) if extra_defs else ""
+    extra_col_sql = (", " + ", ".join(extra_cols)) if extra_cols else ""
     con.execute("PRAGMA foreign_keys = OFF")
     try:
         con.execute("BEGIN IMMEDIATE")
-        con.execute("DROP TABLE IF EXISTS tools_new")
+        before_count = con.execute("SELECT COUNT(*) FROM tools").fetchone()[0]
         con.execute(
-            """CREATE TABLE tools_new (
+            f"""CREATE TABLE "{tmp_name}" (
                 id INTEGER PRIMARY KEY,
                 path TEXT NOT NULL,
                 manifest TEXT,
-                tenant_id TEXT NOT NULL DEFAULT 'default',
+                tenant_id TEXT NOT NULL DEFAULT 'default'{extra_ddl},
                 UNIQUE(path, tenant_id)
             )"""
         )
         con.execute(
-            "INSERT INTO tools_new (id, path, manifest, tenant_id) "
-            "SELECT id, path, manifest, COALESCE(tenant_id, 'default') FROM tools"
+            f'INSERT INTO "{tmp_name}" (id, path, manifest, tenant_id{extra_col_sql}) '
+            f"SELECT id, path, manifest, COALESCE(tenant_id, 'default'){extra_col_sql} FROM tools"
         )
+        after_count = con.execute(f'SELECT COUNT(*) FROM "{tmp_name}"').fetchone()[0]
+        if after_count != before_count:
+            raise RuntimeError(f"tools migration row count mismatch: before={before_count} after={after_count}")
         con.execute("DROP TABLE tools")
-        con.execute("ALTER TABLE tools_new RENAME TO tools")
+        con.execute(f'ALTER TABLE "{tmp_name}" RENAME TO tools')
+        for idx_sql in saved_indexes:
+            con.execute(idx_sql)
+        for trg_sql in saved_triggers:
+            con.execute(trg_sql)
         con.execute("COMMIT")
     except Exception:
         con.execute("ROLLBACK")

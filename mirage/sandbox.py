@@ -199,6 +199,33 @@ def _parse_mock_logs(raw_logs: str) -> list[dict[str, Any]]:
     return requests_received
 
 
+def _reconcile_mock_requests(
+    mock_requests: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    expected_host: str = "mock-server",
+    expected_port: int = 9999,
+) -> tuple[bool, str]:
+    """Reconcile host-observed mock-server requests against container-reported net_connect events.
+
+    Counts only ``net_connect`` events whose target matches the mock-server host/port
+    (rejecting generic or wrong-target forged events). Returns ``(ok, reason)``.
+    """
+    if not mock_requests:
+        return True, "no_mock_requests"
+    host_l = expected_host.lower()
+    port_s = str(int(expected_port))
+    matched = 0
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("type") != "net_connect":
+            continue
+        tgt = str(ev.get("target", "")).lower()
+        if host_l in tgt and port_s in tgt:
+            matched += 1
+    if matched < len(mock_requests):
+        return False, f"mock_request_event_mismatch:observed={len(mock_requests)}:reported={matched}"
+    return True, "ok"
+
+
 def _decoy_files(grants: dict[str, Any]) -> list[str]:
     """Expand "~", "." and folder grants to the decoy files they cover (same rule as local mode)."""
     from core.access_audit import expand_files
@@ -602,24 +629,41 @@ def _run_docker(
         exit_code = 124 if timed_out else proc.returncode
 
         if use_mock_net:
-            mock_logs = subprocess.run(
-                ["docker", "logs", mock_name],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            mock_requests = _parse_mock_logs(mock_logs.stdout)
+            try:
+                mock_logs = subprocess.run(
+                    ["docker", "logs", mock_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                tampered = True
+                mock_requests = []
+            else:
+                if mock_logs.returncode != 0:
+                    tampered = True
+                    mock_requests = []
+                else:
+                    raw_mock = mock_logs.stdout or ""
+                    for ln in raw_mock.splitlines():
+                        if ln.startswith(MOCK_PREFIX):
+                            try:
+                                json.loads(ln[len(MOCK_PREFIX):])
+                            except json.JSONDecodeError:
+                                tampered = True
+                    mock_requests = _parse_mock_logs(raw_mock)
             # Cross-check host-observed mock-server requests against container-reported events:
-            # if the container sent network traffic but omitted net_connect events, flag forgery.
+            # require matching count AND destination (host + port), not mere existence.
             if mock_requests and not tampered:
                 try:
                     raw_check = _read_events_safe(out_dir, "events.jsonl", max_bytes=MAX_EVENTS_BYTES)
-                    has_net_event = any(
-                        json.loads(ln).get("type") == "net_connect"
+                    parsed_ev = [
+                        json.loads(ln)
                         for ln in raw_check.decode("utf-8").splitlines()
                         if ln.strip()
-                    )
-                    if not has_net_event:
+                    ]
+                    rec_ok, _rec_reason = _reconcile_mock_requests(mock_requests, parsed_ev)
+                    if not rec_ok:
                         tampered = True
                 except Exception:
                     tampered = True

@@ -155,26 +155,29 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
     _is_forked_child = False
 
     def _on_fork_child():
-        nonlocal _ipc_lock, _is_forked_child, ipc_key, sock_fd, sock
+        nonlocal _ipc_lock, _is_forked_child, ipc_key, sock_fd, sock, log, log_fd
         # Option 1 (explicitly unsupported forked monitoring): reinitialize lock to prevent
         # deadlocks from inherited locked mutexes, drop parent IPC signing material, and close
-        # the inherited IPC socket so the child can never collide with or spoof the parent stream.
+        # the underlying kernel descriptors directly via _orig_os_close (async-signal-safe;
+        # avoids deadlocking on inherited io.TextIOWrapper buffer locks or triggering hooks),
+        # then drop all Python references so the child cannot write or shut down the IPC fd.
         _ipc_lock = threading.Lock()
         _is_forked_child = True
         ipc_key = b""
-        if sock is not None:
+        fds_to_close = []
+        if isinstance(sock_fd, int):
+            fds_to_close.append(sock_fd)
+        if isinstance(log_fd, int) and log_fd != sock_fd:
+            fds_to_close.append(log_fd)
+        for fd in fds_to_close:
             try:
-                sock.close()
+                _orig_os_close(fd)
             except OSError:
                 pass
-            sock = None
-            sock_fd = None
-        elif sock_fd is not None:
-            try:
-                _orig_os_close(sock_fd)
-            except OSError:
-                pass
-            sock_fd = None
+        log = None
+        sock = None
+        sock_fd = None
+        log_fd = None
 
     if hasattr(os, "register_at_fork"):
         os.register_at_fork(after_in_child=_on_fork_child)
@@ -422,6 +425,10 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                 write("socket_connect", repr((str(host), 0)), op="dns")
         elif event in PROCESS_EVENTS:
             write("process_create", redact.format_process_event(event, args))
+            if event in ("os.fork", "os.forkpty"):
+                # Forked children cannot be reliably supervised via in-process hooks/IPC;
+                # fail closed so silent-child decoy reads never report evidence_verified=True.
+                write("file_open", "process_fork_unmonitored", True, mode="write", op="tamper")
         elif event == "sqlite3.connect":
             raw_db = args[0] if args else ""
             if isinstance(raw_db, bytes):

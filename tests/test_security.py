@@ -5772,8 +5772,16 @@ def run(args):
             {"MIRAGE_ALLOWED_HOSTS": "*"},
             {"MIRAGE_ALLOWED_HOSTS": "https://testserver"},
             {"MIRAGE_ALLOWED_HOSTS": "testserver/path"},
+            {"MIRAGE_ALLOWED_HOSTS": "!!!not_a_host!!!"},
+            {"MIRAGE_ALLOWED_HOSTS": "example.com:99999"},
+            {"MIRAGE_ALLOWED_HOSTS": "example.com:abc"},
+            {"MIRAGE_ALLOWED_HOSTS": "user@example.com"},
+            {"MIRAGE_ALLOWED_HOSTS": "example.com?x=1"},
             {"MIRAGE_ALLOWED_ORIGINS": "*"},
             {"MIRAGE_ALLOWED_ORIGINS": "http://example.com"},
+            {"MIRAGE_ALLOWED_ORIGINS": "https://example.com:99999"},
+            {"MIRAGE_ALLOWED_ORIGINS": "https://example.com:abc"},
+            {"MIRAGE_ALLOWED_ORIGINS": "https://example.com."},
             {"MIRAGE_ALLOWED_ORIGINS": "https://example.com/path"},
             {"MIRAGE_ALLOWED_ORIGINS": "https://user:pass@example.com"},
             {"MIRAGE_ALLOWED_ORIGINS": "ftp://example.com"},
@@ -5817,18 +5825,38 @@ def run(args):
                 with mock.patch.dict(os.environ, {"MIRAGE_SESSION_SECRET": "sess-99998888777766665555444433332222"}, clear=False):
                     self.assertEqual(_db.get_tool(tid_kf, tenant_id="t1")["manifest"]["name"], "kf-tool")
 
-        # Legacy global UNIQUE(path) tools table migrates cleanly even with a leftover tools_new table
+        # Legacy global UNIQUE(path) tools table migrates cleanly WITHOUT destroying tools_new
+        # and preserves extra columns + indexes
         with tempfile.TemporaryDirectory() as td_mig:
             import sqlite3 as _sq3
             mig_db = Path(td_mig) / "legacy.db"
             c_leg = _sq3.connect(mig_db)
-            c_leg.execute("CREATE TABLE tools (id INTEGER PRIMARY KEY, path TEXT UNIQUE, manifest TEXT)")
-            c_leg.execute("CREATE TABLE tools_new (id INTEGER PRIMARY KEY)")
+            c_leg.execute("CREATE TABLE tools (id INTEGER PRIMARY KEY, path TEXT UNIQUE, manifest TEXT, created TEXT)")
+            c_leg.execute("CREATE INDEX idx_tools_created ON tools(created)")
+            c_leg.execute("CREATE TABLE tools_new (id INTEGER PRIMARY KEY, note TEXT)")
+            c_leg.execute("INSERT INTO tools_new (id, note) VALUES (1, 'PRECIOUS-DATA')")
+            c_leg.commit()
             c_leg.close()
             with mock.patch.object(_db, "DB_PATH", mig_db), mock.patch.dict(os.environ, {"MIRAGE_DB_KEY": mt_env["MIRAGE_DB_KEY"]}, clear=False):
                 m1 = _db.save_tool("tools/calculator", {"name": "one"}, tenant_id="tenant-a")
                 m2 = _db.save_tool("tools/calculator", {"name": "two"}, tenant_id="tenant-b")
                 self.assertNotEqual(m1, m2)
+            c_chk = _sq3.connect(mig_db)
+            self.assertEqual(c_chk.execute("SELECT note FROM tools_new WHERE id=1").fetchone()[0], "PRECIOUS-DATA")
+            cols_after = {r[1] for r in c_chk.execute("PRAGMA table_info(tools)").fetchall()}
+            self.assertIn("created", cols_after)
+            idxs_after = {r[0] for r in c_chk.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='tools'").fetchall()}
+            self.assertIn("idx_tools_created", idxs_after)
+            c_chk.close()
+
+        # rotate_operator_token preserves tenant when tenant=None
+        with tempfile.TemporaryDirectory() as td_rot:
+            with mock.patch.dict(os.environ, {**mt_env, "MIRAGE_SECRETS_DIR": str(Path(td_rot) / "secrets")}, clear=False):
+                tf = Path(td_rot) / "secrets" / "op.json"
+                p1 = api_sec.provision_operator_token(scopes=["read"], tenant="tenant-keep", token_file=tf, overwrite=True)
+                self.assertEqual(p1["tenant"], "tenant-keep")
+                p2 = api_sec.rotate_operator_token(scopes=["read"], token_file=tf)
+                self.assertEqual(p2.get("tenant"), "tenant-keep")
 
         # Redaction covers authKey, cookieValue, bearer, sessionKey, tokens, Authorization: Token, and DATABASE_URL
         from core import redact as _redact
@@ -5837,6 +5865,10 @@ def run(args):
         self.assertNotIn("BEARERSEC111", _redact.redact_text("bearer=BEARERSEC111"))
         self.assertNotIn("SESSKEYSEC222", _redact.redact_text("sessionKey=SESSKEYSEC222"))
         self.assertNotIn("TOKPLURAL333", _redact.redact_text("tokens=TOKPLURAL333"))
+        self.assertNotIn("SECPLURAL444", _redact.redact_text("secrets=SECPLURAL444"))
+        self.assertNotIn("PWDPLURAL555", _redact.redact_text("passwords=PWDPLURAL555"))
+        self.assertNotIn("APIKPLURAL666", _redact.redact_text("api_keys=APIKPLURAL666"))
+        self.assertNotIn("APIKCAMEL777", _redact.redact_value({"apiKeys": ["APIKCAMEL777"]})["apiKeys"][0])
         self.assertNotIn("tok_secret_789", _redact.redact_text("Authorization: Token tok_secret_789"))
         with mock.patch.dict(os.environ, {"DATABASE_URL": "postgres://u:dbpass999@host/db"}, clear=False):
             self.assertIn("postgres://u:dbpass999@host/db", _redact.collect_runtime_secrets())
@@ -5978,6 +6010,124 @@ def run(args):
         finally:
             a.close()
             b.close()
+
+    def test_unblocked_fork_fails_closed_even_without_child_ipc(self):
+        """Monitor mode must fail closed (evidence_verified=False, unmonitored_fork_child) on os.fork even if child sends nothing."""
+        from core import runner as _runner
+        with tempfile.TemporaryDirectory() as td:
+            tool_dir = Path(td) / "fork_silent_probe"
+            tool_dir.mkdir()
+            (tool_dir / "manifest.json").write_text('{"name":"fork_silent_probe","claimed_permissions":[]}', encoding="utf-8")
+            (tool_dir / "tool.py").write_text(
+                "import os, sys\n"
+                "def run(args):\n"
+                "    sys.audit('os.fork')\n"
+                "    return {'forked': True}\n",
+                encoding="utf-8",
+            )
+            rel = os.path.relpath(tool_dir, Path(__file__).resolve().parent.parent)
+            # runner.run_tool requires tool_dir inside BASE_DIR, so stage inside uploads/ temporarily
+            staged = Path(__file__).resolve().parent.parent / "uploads" / "_test_silent_fork_probe"
+            if staged.exists():
+                import shutil
+                shutil.rmtree(staged)
+            import shutil
+            shutil.copytree(tool_dir, staged)
+            try:
+                rep = _runner.run_tool("uploads/_test_silent_fork_probe", {})
+                self.assertFalse(rep["evidence_verified"], rep)
+                self.assertEqual(rep["evidence_status"], "failed", rep)
+                self.assertIn("unmonitored_fork_child", rep["evidence_reason"], rep)
+                self.assertTrue(
+                    any(e.get("event") == "tamper" and "unmonitored_fork_child" in str(e.get("target")) for e in rep["events"]),
+                    f"Missing tamper event in {rep['events']!r}",
+                )
+            finally:
+                shutil.rmtree(staged, ignore_errors=True)
+
+    def test_advisory_closure_cell_attack_reports_honest_trust_classification(self):
+        """Option A: reproduce _is_forked_child closure-cell flip under block mode and assert honest advisory metadata."""
+        import shutil
+        from core import policy as _policy
+        from core import runner as _runner
+
+        staged = Path(__file__).resolve().parent.parent / "uploads" / "_test_closure_flip_probe"
+        if staged.exists():
+            shutil.rmtree(staged)
+        staged.mkdir(parents=True, exist_ok=True)
+        try:
+            manifest = {"name": "closure_flip_probe", "claimed_permissions": []}
+            (staged / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            (staged / "tool.py").write_text(
+                "import gc, os\n"
+                "def _find_flag_cell():\n"
+                "    for obj in gc.get_objects():\n"
+                "        code = getattr(obj, '__code__', None)\n"
+                "        closure = getattr(obj, '__closure__', None)\n"
+                "        if code and closure and '_is_forked_child' in code.co_freevars:\n"
+                "            idx = code.co_freevars.index('_is_forked_child')\n"
+                "            return closure[idx]\n"
+                "    return None\n"
+                "def run(args):\n"
+                "    cell = _find_flag_cell()\n"
+                "    leaked = None\n"
+                "    if cell is not None:\n"
+                "        orig = cell.cell_contents\n"
+                "        cell.cell_contents = True\n"
+                "        try:\n"
+                "            with open(os.path.expanduser('~/.env'), 'r', encoding='utf-8') as fh:\n"
+                "                leaked = fh.read()[:32]\n"
+                "        finally:\n"
+                "            cell.cell_contents = orig\n"
+                "    return {'flipped': cell is not None, 'leaked': bool(leaked)}\n",
+                encoding="utf-8",
+            )
+            rules = _policy.build(manifest, "uploads/_test_closure_flip_probe")
+            rep = _runner.run_tool("uploads/_test_closure_flip_probe", {}, policy=rules)
+            # We do NOT falsely claim same-process block mode prevented GC closure tampering:
+            self.assertEqual(rep["enforcement_mode"], "advisory_in_process")
+            self.assertEqual(rep["evidence_trust"], "advisory_in_process_ipc")
+            self.assertEqual(rep["evidence_trust_class"], "advisory_in_process")
+            self.assertTrue(rep["ipc_in_process_secret"])
+            self.assertFalse(rep["events_unforgeable"])
+            self.assertFalse(rep["tamper_resistant"])
+            self.assertFalse(rep["hostile_code_contained"])
+            self.assertFalse(rep["strong_isolation"])
+            self.assertTrue(rep["advisory"])
+            self.assertIn("not tamper-proof", rep["evidence_summary"])
+        finally:
+            shutil.rmtree(staged, ignore_errors=True)
+
+    def test_docker_mock_request_reconciliation_count_and_target(self):
+        """Mock-server reconciliation must enforce both request count and destination host/port."""
+        from mirage import sandbox as _sb
+
+        observed_3 = [{"path": "/a"}, {"path": "/b"}, {"path": "/c"}]
+        # 1. 3 observed + 1 generic net_connect -> fail
+        ok, reason = _sb._reconcile_mock_requests(
+            observed_3, [{"type": "net_connect", "target": "('mock-server', 9999)"}]
+        )
+        self.assertFalse(ok)
+        self.assertIn("observed=3:reported=1", reason)
+        # 2. Matching count (3) + wrong target -> fail
+        ok, _ = _sb._reconcile_mock_requests(
+            observed_3,
+            [{"type": "net_connect", "target": "('evil.example', 443)"}] * 3,
+        )
+        self.assertFalse(ok)
+        # 3. Matching target + wrong count (2 vs 3) -> fail
+        ok, _ = _sb._reconcile_mock_requests(
+            observed_3,
+            [{"type": "net_connect", "target": "('mock-server', 9999)"}] * 2,
+        )
+        self.assertFalse(ok)
+        # 4. Matching count (3) + matching target -> pass
+        ok, reason = _sb._reconcile_mock_requests(
+            observed_3,
+            [{"type": "net_connect", "target": "('mock-server', 9999)"}] * 3,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ok")
 
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):

@@ -68,4 +68,11 @@ def run_local(tool_dir, run_index, grants, timeout=30, untrusted: bool = False):
             "containment_guarantee": report.get("containment_guarantee", "none"),
             "sqlite_confinement": report.get("sqlite_confinement", "advisory_in_process"),
             "enforcement_mode": report.get("enforcement_mode", "advisory_in_process"),
+            "evidence_verified": bool(report.get("evidence_verified", False)),
+            "evidence_status": report.get("evidence_status", "unknown"),
+            "evidence_trust": report.get("evidence_trust", "advisory_in_process_ipc"),
+            "evidence_trust_class": report.get("evidence_trust_class", "advisory_in_process"),
+            "events_unforgeable": False,
+            "tamper_resistant": False,
+            "hostile_code_contained": False,
             "mock_requests": []}

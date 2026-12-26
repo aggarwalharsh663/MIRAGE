@@ -592,6 +592,20 @@ def api_list_tools():
     return {"tools": claims.all_tools() + ["tests/fixtures/env_probe"]}
 
 
+_ADVISORY_TRUST_BOUNDARY = {
+    "enforcement_mode": "advisory_in_process",
+    "evidence_trust_class": "advisory_in_process",
+    "tamper_resistant": False,
+    "hostile_code_contained": False,
+    "events_unforgeable": False,
+    "note": (
+        "In-process Python audit hooks and block mode are advisory (Option A) and do not "
+        "contain hostile same-process Python code. Use mode='docker' with MIRAGE_REQUIRE_DOCKER=1 "
+        "for external OS-enforced isolation."
+    ),
+}
+
+
 @app.post("/api/monitor")
 def api_monitor(body: MonitorIn, request: Request):
     _check_rate_limit(request, "runs", int(os.getenv("MIRAGE_RATE_LIMIT_RUNS", "30")))
@@ -671,6 +685,7 @@ def api_monitor(body: MonitorIn, request: Request):
     exec_status = "blocked" if any_blocked else ("error" if run.get("error") else "completed")
     return redact.sanitize_output(
         {"run_id": run_id, "execution_status": exec_status, "blocked": any_blocked,
+         "trust_boundary": dict(_ADVISORY_TRUST_BOUNDARY),
          "run": run, "analysis": analysis, "rows": rows, "blocking": blocking,
          "manifest": {"name": manifest.get("name"), "description": manifest.get("description"),
                       "claimed_permissions": manifest.get("claimed_permissions", [])}},
@@ -697,7 +712,10 @@ def api_hunt(body: MonitorIn, request: Request):
         enforce_local_allowed(body.tool_dir, untrusted=False)
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
-    return redact.sanitize_output(hunter.hunt(body.tool_dir, body.args), redact.collect_runtime_secrets(), redact_keys=True)
+    hunt_res = hunter.hunt(body.tool_dir, body.args)
+    if isinstance(hunt_res, dict):
+        hunt_res = {**hunt_res, "trust_boundary": dict(_ADVISORY_TRUST_BOUNDARY)}
+    return redact.sanitize_output(hunt_res, redact.collect_runtime_secrets(), redact_keys=True)
 
 
 @app.post("/api/audit")
