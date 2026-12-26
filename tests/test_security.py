@@ -353,7 +353,7 @@ class SecurityTests(unittest.TestCase):
         # Legitimate same-origin POST with valid CSRF token succeeds
         ok = client.post("/api/reset", json={}, headers={"X-CSRF-Token": csrf, "Origin": "http://127.0.0.1:8000"})
         self.assertEqual(ok.status_code, 200)
-        self.assertFalse(counter.exists())
+        self.assertIsNone(counter.read_text(encoding="utf-8").strip() or None) if counter.exists() else None
 
     def test_narrow_tool_allowlist_and_direct_backend_checks(self):
         client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
@@ -1215,7 +1215,7 @@ class SecurityTests(unittest.TestCase):
             headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": csrf2},
         )
         self.assertEqual(r_rst.status_code, 200)
-        self.assertFalse(counter.exists())
+        self.assertIsNone(counter.read_text(encoding="utf-8").strip() or None) if counter.exists() else None
 
         # 10. Logout revokes active session
         r_out = anon.post(

@@ -55,12 +55,17 @@ STATE_INCOMPLETE = "INCOMPLETE"
 
 
 def _iter_bounded_ipc_lines(conn: socket.socket, max_bytes: int, auth_mode: bool = False):
-    """Incrementally read newline-delimited frames without allocating unbounded buffers."""
+    """Incrementally read newline-delimited frames without allocating unbounded buffers.
+
+    In auth_mode, reads 1 byte at a time so bytes belonging to subsequent event frames
+    coalesced into the same TCP packet are never discarded.
+    """
     buf = bytearray()
     oversized = False
+    recv_size = 1 if auth_mode else 4096
     while True:
         try:
-            chunk = conn.recv(4096)
+            chunk = conn.recv(recv_size)
         except socket.timeout:
             if buf or oversized:
                 yield None, "incomplete_ipc_frame"
