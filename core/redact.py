@@ -44,11 +44,55 @@ _SENSITIVE_ENV_NAME_RE = re.compile(
     re.I,
 )
 
+SENSITIVE_FIELD_REGISTRY: dict[str, tuple[str, ...]] = {
+    "passwords": (
+        "password", "password_hash", "passwd", "pwd", "passphrase",
+        "db_password", "database_password", "mysql_password", "postgres_password",
+        "pgpassword", "redis_password", "smtp_password", "admin_password",
+        "user_password", "client_password",
+    ),
+    "api_keys": (
+        "api_key", "apikey", "x_api_key", "api_secret", "openai_api_key",
+        "anthropic_api_key", "gemini_api_key", "stripe_api_key",
+        "private_api_key", "service_api_key",
+    ),
+    "tokens": (
+        "token", "access_token", "refresh_token", "auth_token", "bearer_token",
+        "id_token", "oauth_token", "csrf_token", "xsrf_token", "jwt_token",
+        "github_token", "x_auth_token", "x_access_token", "x_csrf_token",
+        "reset_token", "verification_token",
+    ),
+    "auth_headers": (
+        "authorization", "proxy_authorization", "cookie", "cookies", "set_cookie",
+        "www_authenticate",
+    ),
+    "private_and_signing_keys": (
+        "private_key", "signing_key", "encryption_key", "master_key", "secret_key",
+        "ssh_key", "hmac_key", "jwt_secret", "webhook_secret", "shared_secret",
+    ),
+    "client_and_session_secrets": (
+        "secret", "client_secret", "session_secret", "app_secret",
+        "session", "session_id", "sid",
+    ),
+    "credentials_and_db": (
+        "credential", "credentials", "creds", "access_key", "access_key_id",
+        "secret_access_key", "aws_access_key_id", "aws_secret_access_key",
+        "aws_session_token", "connection_string", "database_url", "db_url",
+        "dsn", "pg_dsn",
+    ),
+}
+
+_SENSITIVE_FIELD_NAMES = frozenset(
+    name for group in SENSITIVE_FIELD_REGISTRY.values() for name in group
+)
+
 SENSITIVE_FIELD_RE = re.compile(
     r"^(?:.*_)?"
-    r"(?:password|password_hash|passwd|pwd|passphrase|secret|token|api_key|access_key|"
-    r"secret_access_key|auth_token|authorization|proxy_authorization|credential|credentials|"
-    r"private_key|signing_key|encryption_key|master_key|session|session_id|cookie|cookies|set_cookie)"
+    r"(?:password|password_hash|passwd|pwd|passphrase|secret|token|api_key|apikey|access_key|"
+    r"access_key_id|secret_access_key|secret_key|auth_token|authorization|proxy_authorization|"
+    r"credential|credentials|creds|private_key|signing_key|encryption_key|master_key|ssh_key|"
+    r"hmac_key|session|session_id|sid|cookie|cookies|set_cookie|www_authenticate|"
+    r"connection_string|database_url|db_url|dsn|api_secret|pgpassword)"
     r"(?:_hash)?$"
 )
 
@@ -64,7 +108,7 @@ def _is_sensitive_field(key: str) -> bool:
     norm = _normalize_field_name(key)
     if not norm:
         return False
-    return bool(SENSITIVE_FIELD_RE.match(norm))
+    return norm in _SENSITIVE_FIELD_NAMES or bool(SENSITIVE_FIELD_RE.match(norm))
 
 
 def collect_runtime_secrets(
@@ -100,22 +144,32 @@ def collect_runtime_secrets(
 
 
 _TEXT_KEY_GROUP = (
-    r"(?:[A-Za-z0-9_-]*(?:password(?:_?hash)?|passwd|passphrase|secret|token|"
-    r"api[_-]?key|access[_-]?key|secret[_-]?access[_-]?key|private[_-]?key|"
-    r"signing[_-]?key|encryption[_-]?key|master[_-]?key|auth[_-]?token|credential)|"
-    r"authorization|x-api-key|pwd)"
+    r"(?:[A-Za-z0-9_-]*(?:password(?:[_-]?hash)?|passwd|passphrase|secret|token|"
+    r"api[_-]?key|apikey|access[_-]?key(?:[_-]?id)?|secret[_-]?access[_-]?key|"
+    r"secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|"
+    r"master[_-]?key|ssh[_-]?key|hmac[_-]?key|auth[_-]?token|credential(?:s)?|"
+    r"session(?:[_-]?id)?|connection[_-]?string|database[_-]?url|db[_-]?url)|"
+    r"authorization|proxy[_-]?authorization|www[_-]?authenticate|x-api-key|"
+    r"x-auth-token|x-access-token|x-csrf-token|set[_-]?cookie|cookie(?:s)?|"
+    r"pwd|pgpassword|pg[_-]?dsn|dsn|creds|sid)"
 )
 
 _SECRET_PATTERNS = (
-    re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}"),
-    re.compile(r"(?i)(Basic\s+)[A-Za-z0-9+/=]{6,}"),
-    re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@]+:)([^@\s/]+)(@)"),
-    re.compile(rf"(?i)\b({_TEXT_KEY_GROUP}\s*[=:]\s*)([^\s,;\"']+)"),
-    re.compile(rf'(?i)(["\']{_TEXT_KEY_GROUP}["\']\s*:\s*["\'])([^"\']+)(["\'])'),
-    re.compile(r"(?i)((?:Set-)?Cookie\s*:\s*)([^\r\n]+)"),
-    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,})\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}"), rf"\1{REDACTED}"),
+    (re.compile(r"(?i)(Basic\s+)[A-Za-z0-9+/=]{6,}"), rf"\1{REDACTED}"),
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@]+:)([^@\s/]+)(@)"), rf"\1{REDACTED}\3"),
+    # Escaped JSON string: \"password\": \"my-secret\"
+    (re.compile(rf'(?i)(\\"{ _TEXT_KEY_GROUP }\\"\s*:\s*\\")((?:\\\\.|[^"\\])+)(\\")'), rf"\1{REDACTED}\3"),
+    # Double-quoted value (with optional single/double quotes around key, supports = or :, handles \" escapes)
+    (re.compile(rf'(?i)(?<![A-Za-z0-9_])(["\']?{_TEXT_KEY_GROUP}["\']?\s*[=:]\s*")((?:\\.|[^"\\])+)(")'), rf"\1{REDACTED}\3"),
+    # Single-quoted value (with optional single/double quotes around key, supports = or :, handles \' escapes)
+    (re.compile(rf"(?i)(?<![A-Za-z0-9_])([\"']?{_TEXT_KEY_GROUP}[\"']?\s*[=:]\s*')((?:\\.|[^'\\])+)(')"), rf"\1{REDACTED}\3"),
+    # Unquoted key=value or key: value fallback (never consumes quotes or surrounding punctuation)
+    (re.compile(rf"(?i)\b({_TEXT_KEY_GROUP}\s*[=:]\s*)([^\s,;\"'}}\]]+)"), rf"\1{REDACTED}"),
+    (re.compile(r"(?i)((?:Set-)?Cookie\s*:\s*)([^\r\n]+)"), rf"\1{REDACTED}"),
+    (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,})\b"), REDACTED),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), REDACTED),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), REDACTED),
 )
 
 
@@ -129,15 +183,8 @@ def redact_text(text: str, secrets: Iterable[str] = ()) -> str:
     for secret in unique:
         if secret in out:
             out = out.replace(secret, REDACTED)
-    out = _SECRET_PATTERNS[0].sub(rf"\1{REDACTED}", out)
-    out = _SECRET_PATTERNS[1].sub(rf"\1{REDACTED}", out)
-    out = _SECRET_PATTERNS[2].sub(rf"\1{REDACTED}\3", out)
-    out = _SECRET_PATTERNS[3].sub(rf"\1{REDACTED}", out)
-    out = _SECRET_PATTERNS[4].sub(rf"\1{REDACTED}\3", out)
-    out = _SECRET_PATTERNS[5].sub(rf"\1{REDACTED}", out)
-    out = _SECRET_PATTERNS[6].sub(REDACTED, out)
-    out = _SECRET_PATTERNS[7].sub(REDACTED, out)
-    out = _SECRET_PATTERNS[8].sub(REDACTED, out)
+    for pattern, repl in _SECRET_PATTERNS:
+        out = pattern.sub(repl, out)
     return out
 
 

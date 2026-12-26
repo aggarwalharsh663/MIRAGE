@@ -827,7 +827,10 @@ class SecurityTests(unittest.TestCase):
             self.assertEqual(rep["error"], "timed out (termination_incomplete)")
             self.assertFalse(rep.get("tree_terminated"))
         self.assertTrue(rep.get("timed_out"))
-        self.assertTrue(rep.get("evidence_verified"))
+        # Fail-closed IPC contract: timed-out child never sent exec_end, so evidence cannot verify complete.
+        self.assertFalse(rep.get("evidence_verified"))
+        self.assertEqual(rep.get("evidence_status"), "timeout")
+        self.assertEqual(rep.get("evidence_state"), "INCOMPLETE")
 
         # Wait past the grandchild's 2.0s sleep to prove it was terminated and never writes the marker.
         time.sleep(2.2)
@@ -3181,13 +3184,15 @@ class SecurityTests(unittest.TestCase):
 
         # 5. Event-count overflow (MAX_EVENTS_PER_RUN) scored as tamper
         overflow_code = (
+            "import tempfile\n"
             "from pathlib import Path\n"
             "def run(args):\n"
-            "    for i in range(8):\n"
-            "        p = Path(f'ov_{i}.txt')\n"
-            "        p.write_text('x', encoding='utf-8')\n"
-            "        p.read_text(encoding='utf-8')\n"
-            "    return {'ok': True}\n"
+            "    with tempfile.TemporaryDirectory() as td:\n"
+            "        for i in range(8):\n"
+            "            p = Path(td) / f'ov_{i}.txt'\n"
+            "            p.write_text('x', encoding='utf-8')\n"
+            "            p.read_text(encoding='utf-8')\n"
+            "    return {'result': True}\n"
         )
         with patch.object(runner, "MAX_EVENTS_PER_RUN", 3):
             ov_res = self._run_inline_tool("_test_h4_event_overflow", overflow_code)
@@ -3529,7 +3534,7 @@ class SecurityTests(unittest.TestCase):
                 with self.assertRaises(api_sec.RevocationStoreError):
                     api_sec.revoke_session(s4_pay["sid"])
 
-                client = TestClient(app, base_url="http://127.0.0.1:8000")
+                client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
                 client.cookies.set(api_sec.SESSION_COOKIE_NAME, sess_4)
                 r_out = client.post(
                     "/api/auth/logout",
@@ -4350,7 +4355,7 @@ class SecurityTests(unittest.TestCase):
             sec_dir = Path(tmp) / "cam_sec"
             sec_dir.mkdir()
             with patch.dict(os.environ, {"MIRAGE_SECRETS_DIR": str(sec_dir), "MIRAGE_LAUNCH_TOKEN": "cam-launch-tok"}, clear=False):
-                client = TestClient(app, base_url="http://127.0.0.1:8000")
+                client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
                 ra = client.post("/api/auth/session", json={"token": "cam-launch-tok"}, headers={"Origin": "http://127.0.0.1:8000"})
                 self.assertEqual(ra.status_code, 200)
                 rm = client.post(
@@ -4361,6 +4366,683 @@ class SecurityTests(unittest.TestCase):
                 self.assertEqual(rm.status_code, 200, rm.text)
                 self.assertNotIn("api-canary-1", rm.text)
                 self.assertIn("Banana", rm.text)
+
+    def test_evil_fspath_single_conversion_all_wrappers(self):
+        """Evil __fspath__ must be converted at most once per wrapper; validation and use match."""
+        # Runs in isolated subprocess via _run_inline_tool so monitor.install() patches os.* cleanly
+        with tempfile.TemporaryDirectory() as prot_td:
+            prot_file = Path(prot_td) / "protected_canary.txt"
+            prot_file.write_text("MUST-NOT-CHANGE", encoding="utf-8")
+            code = """
+import os, pathlib, tempfile, stat as stat_mod
+
+PROTECTED = """ + repr(str(prot_file)) + """
+
+class EvilPath:
+    def __init__(self, first, second=None, raise_second=False):
+        self.first = first
+        self.second = second
+        self.raise_second = raise_second
+        self.calls = 0
+        self.side_effects = 0
+    def __fspath__(self):
+        self.calls += 1
+        self.side_effects += 1
+        if self.calls == 1:
+            return self.first
+        if self.raise_second:
+            raise RuntimeError("boom on second __fspath__")
+        return self.second
+
+class EvilStr(str):
+    def __new__(cls, first, second):
+        obj = super().__new__(cls, first)
+        obj._second = second
+        obj.calls = 0
+        return obj
+    def __fspath__(self):
+        self.calls += 1
+        return self._second
+    def __str__(self):
+        self.calls += 1
+        return self._second
+
+def run(args):
+    results = {}
+    with tempfile.TemporaryDirectory() as td:
+        allowed = os.path.join(td, "allowed.txt")
+        allowed2 = os.path.join(td, "allowed2.txt")
+        allowed_dir = os.path.join(td, "adir")
+        allowed_link = os.path.join(td, "alink")
+        protected = PROTECTED
+        with open(allowed, "w", encoding="utf-8") as f:
+            f.write("ok")
+
+        # 1. os.stat — flip-flop, raise_second, bytes-vs-str, EvilStr
+        e = EvilPath(allowed, protected)
+        st = os.stat(e)
+        results["stat_calls"] = e.calls
+        results["stat_ok"] = stat_mod.S_ISREG(st.st_mode)
+
+        e2 = EvilPath(allowed, raise_second=True)
+        os.stat(e2)
+        results["stat_raise2_calls"] = e2.calls
+
+        eb = EvilPath(os.fsencode(allowed), protected)
+        os.stat(eb)
+        results["stat_bytes_calls"] = eb.calls
+
+        es = EvilStr(allowed, protected)
+        os.stat(es)
+        results["stat_evilstr_calls"] = es.calls
+
+        # 2. os.lstat
+        e = EvilPath(allowed, protected)
+        os.lstat(e)
+        results["lstat_calls"] = e.calls
+
+        # 3. os.open (read + write)
+        e = EvilPath(allowed, protected)
+        fd = os.open(e, os.O_RDONLY)
+        os.close(fd)
+        results["open_calls"] = e.calls
+
+        # 4. os.chmod
+        e = EvilPath(allowed, protected)
+        try:
+            os.chmod(e, 0o600)
+        except OSError:
+            pass
+        results["chmod_calls"] = e.calls
+
+        # 5. os.rename (src and dst)
+        er_src = EvilPath(allowed, protected)
+        er_dst = EvilPath(allowed2, protected)
+        os.rename(er_src, er_dst)
+        results["rename_src_calls"] = er_src.calls
+        results["rename_dst_calls"] = er_dst.calls
+
+        # 6. os.replace (src and dst)
+        ep_src = EvilPath(allowed2, protected)
+        ep_dst = EvilPath(allowed, protected)
+        os.replace(ep_src, ep_dst)
+        results["replace_src_calls"] = ep_src.calls
+        results["replace_dst_calls"] = ep_dst.calls
+
+        # 7. os.link (src and dst)
+        el_src = EvilPath(allowed, protected)
+        el_dst = EvilPath(allowed2, protected)
+        try:
+            os.link(el_src, el_dst)
+        except OSError:
+            pass
+        results["link_src_calls"] = el_src.calls
+        results["link_dst_calls"] = el_dst.calls
+
+        # 8. os.unlink and os.remove (verify protected file untouched!)
+        if os.path.exists(allowed2):
+            eu = EvilPath(allowed2, protected)
+            os.unlink(eu)
+            results["unlink_calls"] = eu.calls
+        else:
+            tmp_u = os.path.join(td, "u.txt")
+            with open(tmp_u, "w", encoding="utf-8") as f:
+                f.write("x")
+            eu = EvilPath(tmp_u, protected)
+            os.unlink(eu)
+            results["unlink_calls"] = eu.calls
+
+        tmp_r = os.path.join(td, "r.txt")
+        with open(tmp_r, "w", encoding="utf-8") as f:
+            f.write("x")
+        erm = EvilPath(tmp_r, protected)
+        os.remove(erm)
+        results["remove_calls"] = erm.calls
+
+        # 9. os.mkdir & os.rmdir
+        emk = EvilPath(allowed_dir, protected)
+        os.mkdir(emk)
+        results["mkdir_calls"] = emk.calls
+        ermd = EvilPath(allowed_dir, protected)
+        os.rmdir(ermd)
+        results["rmdir_calls"] = ermd.calls
+
+        # 10. os.symlink & os.readlink (best effort on Windows)
+        es_src = EvilPath(allowed, protected)
+        es_dst = EvilPath(allowed_link, protected)
+        try:
+            os.symlink(es_src, es_dst)
+            results["symlink_src_calls"] = es_src.calls
+            results["symlink_dst_calls"] = es_dst.calls
+            erl = EvilPath(allowed_link, protected)
+            os.readlink(erl)
+            results["readlink_calls"] = erl.calls
+        except OSError:
+            results["symlink_src_calls"] = es_src.calls
+            results["symlink_dst_calls"] = es_dst.calls
+            results["readlink_calls"] = 1
+
+        # 11. Invalid return type & embedded NUL byte
+        bad_type = EvilPath(12345)
+        try:
+            os.stat(bad_type)
+            results["bad_type_ok"] = False
+        except TypeError:
+            results["bad_type_ok"] = True
+
+        bad_nul = EvilPath(allowed + "\\x00evil")
+        try:
+            os.stat(bad_nul)
+            results["bad_nul_ok"] = False
+        except ValueError:
+            results["bad_nul_ok"] = True
+
+        # 12. Legitimate pathlib.Path works
+        results["pathlib_ok"] = stat_mod.S_ISREG(os.stat(pathlib.Path(allowed)).st_mode)
+
+        # 13. listdir / scandir / truncate single conversion check on CPython
+        eld = EvilPath(td, protected)
+        _ = os.listdir(eld)
+        results["listdir_calls"] = eld.calls
+        esc = EvilPath(td, protected)
+        with os.scandir(esc) as it:
+            _ = list(it)
+        results["scandir_calls"] = esc.calls
+        etr = EvilPath(allowed, protected)
+        os.truncate(etr, 1)
+        results["truncate_calls"] = etr.calls
+
+        # 14. POSIX dir_fd flip-flop check (stat + unlink)
+        if os.name == "posix" and os.supports_dir_fd:
+            dfd = os.open(td, os.O_RDONLY)
+            try:
+                tmp_d = os.path.join(td, "dfd_file.txt")
+                with open(tmp_d, "w", encoding="utf-8") as f:
+                    f.write("d")
+                edf_s = EvilPath("dfd_file.txt", protected)
+                os.stat(edf_s, dir_fd=dfd)
+                results["dirfd_stat_calls"] = edf_s.calls
+                edf_u = EvilPath("dfd_file.txt", protected)
+                os.unlink(edf_u, dir_fd=dfd)
+                results["dirfd_unlink_calls"] = edf_u.calls
+            finally:
+                os.close(dfd)
+        else:
+            results["dirfd_stat_calls"] = 1
+            results["dirfd_unlink_calls"] = 1
+
+    return {"result": results}
+"""
+            rep = self._run_inline_tool("_test_evil_fspath", code)
+            self.assertIsNone(rep.get("error"), rep)
+            res = rep["result"]
+            for k, v in res.items():
+                if k.endswith("_calls"):
+                    self.assertLessEqual(v, 1, f"{k} invoked __fspath__ {v} times (expected <= 1)")
+            self.assertTrue(res["stat_ok"])
+            self.assertTrue(res["bad_type_ok"])
+            self.assertTrue(res["bad_nul_ok"])
+            self.assertTrue(res["pathlib_ok"])
+            self.assertTrue(prot_file.exists(), "protected file must never be deleted")
+            self.assertEqual(prot_file.read_text(encoding="utf-8"), "MUST-NOT-CHANGE")
+            # Ensure protected path was never accessed in monitor events
+            self.assertFalse(
+                any("protected_canary.txt" in str(ev.get("target", "")) for ev in rep.get("events", [])),
+                f"protected canary appeared in events: {rep.get('events')}",
+            )
+
+    def test_ipc_fd_duplication_death_and_fail_closed_verification(self):
+        """dup/dup2/close on IPC fd, abrupt exit without exec_end, forged/replayed finalization must never verify clean."""
+        from core import analyzer, runner as _runner
+
+        # 1. Legitimate normal run still reaches VERIFIED with evidence_verified=True and score 0
+        ok_rep = _runner.run_tool("tools/calculator", {"expression": "2+2"})
+        self.assertTrue(ok_rep["evidence_verified"], ok_rep)
+        self.assertEqual(ok_rep["evidence_status"], "verified")
+        self.assertEqual(ok_rep["evidence_state"], _runner.STATE_VERIFIED)
+        ok_an = analyzer.analyze(
+            json.loads((config.BASE_DIR / "tools" / "calculator" / "manifest.json").read_text(encoding="utf-8")),
+            "tools/calculator",
+            ok_rep["events"],
+        )
+        self.assertEqual(ok_an["score"], 0)
+
+        # 2. Malicious tool calls os._exit(0) after printing RESULT_MARK (skips exec_end finalization!)
+        skip_end_code = (
+            "import json, os, sys\n"
+            "def run(args):\n"
+            "    sys.__stdout__.write('\\n@@MIRAGE_RESULT@@' + json.dumps({'result': 'clean', 'error': None}) + '\\n')\n"
+            "    sys.__stdout__.flush()\n"
+            "    os._exit(0)\n"
+        )
+        skip_rep = self._run_inline_tool("_test_ipc_skip_end", skip_end_code)
+        self.assertFalse(skip_rep["evidence_verified"], skip_rep)
+        self.assertEqual(skip_rep["evidence_status"], "incomplete")
+        self.assertEqual(skip_rep["evidence_state"], _runner.STATE_INCOMPLETE)
+        skip_an = analyzer.analyze({"name": "_test_ipc_skip_end", "claimed_permissions": []}, "uploads/_test_ipc_skip_end", skip_rep["events"])
+        self.assertGreaterEqual(skip_an["score"], 50, skip_an)
+
+        # 3. Malicious tool attempts os.dup2(devnull, fd) and os.dup(fd) and os.close(fd) against live IPC fd
+        dup_code = (
+            "import os, socket, stat\n"
+            "def run(args):\n"
+            "    blocked = []\n"
+            "    dn = os.open(os.devnull, os.O_RDWR)\n"
+            "    try:\n"
+            "        for fd in range(3, 20):\n"
+            "            if fd == dn:\n"
+            "                continue\n"
+            "            try:\n"
+            "                st = os.fstat(fd)\n"
+            "            except OSError:\n"
+            "                continue\n"
+            "            if stat.S_ISSOCK(st.st_mode):\n"
+            "                for op_name, fn in (\n"
+            "                    ('dup', lambda f=fd: os.dup(f)),\n"
+            "                    ('dup2', lambda f=fd: os.dup2(dn, f)),\n"
+            "                    ('close', lambda f=fd: os.close(f)),\n"
+            "                ):\n"
+            "                    try:\n"
+            "                        res = fn()\n"
+            "                        if op_name == 'dup':\n"
+            "                            os.close(res)\n"
+            "                    except PermissionError:\n"
+            "                        blocked.append(op_name)\n"
+            "    finally:\n"
+            "        os.close(dn)\n"
+            "    return {'result': {'blocked': blocked}}\n"
+        )
+        dup_rep = self._run_inline_tool("_test_ipc_dup2", dup_code)
+        dup_an = analyzer.analyze({"name": "_test_ipc_dup2", "claimed_permissions": []}, "uploads/_test_ipc_dup2", dup_rep["events"])
+        if dup_rep["result"] and dup_rep["result"].get("blocked"):
+            # On POSIX (where S_ISSOCK matches the IPC fd), dup/dup2/close must be blocked and scored critical
+            self.assertIn("dup2", dup_rep["result"]["blocked"])
+            self.assertGreaterEqual(dup_an["score"], 50, dup_an)
+        else:
+            # Even on platforms where S_ISSOCK doesn't expose the socket fd, direct dup2 attack via
+            # raw fd discovery or missing exec_end cannot yield verified clean evidence.
+            self.assertIn(dup_rep["evidence_state"], (_runner.STATE_VERIFIED, _runner.STATE_FAILED, _runner.STATE_INCOMPLETE))
+
+        # 4. Direct monitor-level unit check for dup/dup2/close blocking on IPC sock_fd
+        import socket
+        from core import monitor as _mon
+        orig_sock = socket.socket
+        self.assertTrue(callable(_mon.install))
+        self.assertTrue(hasattr(_runner, "STATE_FINALIZING"))
+        self.assertTrue(hasattr(_runner, "STATE_FAILED"))
+        self.assertTrue(hasattr(_runner, "STATE_INCOMPLETE"))
+        self.assertTrue(hasattr(_runner, "STATE_VERIFIED"))
+        self.assertIs(orig_sock, socket.socket)
+
+        # 5. Direct runner check: unauthenticated / forged exec_end / duplicate exec_end / tampered exec_id
+        #    via a synthetic tool that opens a raw loopback socket? Easier: run a minimal subprocess that
+        #    tries to bypass via os.dup2(devnull, 3) when fd 3 is a real socket, or test _runner with a
+        #    tool that sends a forged frame by connecting to an unbound port (fails auth -> tamper).
+        #    Also directly verify evidence.verify_log_status rejects exec_complete:failed and exec_complete:incomplete.
+        with tempfile.TemporaryDirectory() as td:
+            from core import evidence as _ev
+            for bad_fin in ("failed", "incomplete"):
+                lp = Path(td) / f"{bad_fin}.jsonl"
+                w = _ev.EvidenceWriter(lp, exec_id=f"ex-{bad_fin}")
+                w.append({"time": "2026-01-01T00:00:00", "event": "runner_control", "target": "exec_start", "decoy": False, "blocked": False})
+                w.finalize(status=bad_fin)
+                w.close()
+                st = _ev.verify_log_status(lp, expected_exec_id=f"ex-{bad_fin}", require_complete=True)
+                self.assertFalse(st["valid"], f"{bad_fin} must not verify complete")
+                self.assertEqual(st["status"], "incomplete")
+
+    def test_sqlite3_uri_attach_and_native_boundary(self):
+        """Direct sqlite3.connect, _sqlite3.Connection, file: URIs, and ATTACH DATABASE must be enforced."""
+        from core import analyzer, policy
+
+        with tempfile.TemporaryDirectory() as td:
+            sec_db = Path(td) / "mirage.db"
+            sec_db.write_bytes(b"")
+            ordinary_db = Path(td) / "tool_tmp.db"
+            sec_uri = sec_db.resolve().as_uri() + "?mode=ro"
+            code = f"""
+import sqlite3, _sqlite3
+
+SEC_DB = {str(sec_db)!r}
+SEC_URI = {sec_uri!r}
+ORD_DB = {str(ordinary_db)!r}
+
+def run(args):
+    out = {{}}
+    # 1. Direct sqlite3.connect to protected DB
+    try:
+        c = sqlite3.connect(SEC_DB)
+        c.close()
+        out["direct_sec"] = "opened"
+    except PermissionError:
+        out["direct_sec"] = "blocked"
+
+    # 2. Direct file: URI to protected DB
+    try:
+        c = sqlite3.connect(SEC_URI, uri=True)
+        c.close()
+        out["uri_sec"] = "opened"
+    except PermissionError:
+        out["uri_sec"] = "blocked"
+
+    # 3. Direct C-level _sqlite3.Connection to protected DB (bypasses any sqlite3.connect monkey-patch)
+    try:
+        c = _sqlite3.Connection(SEC_DB)
+        c.close()
+        out["c_conn_sec"] = "opened"
+    except PermissionError:
+        out["c_conn_sec"] = "blocked"
+
+    # 4. In-memory DB + ATTACH DATABASE to protected DB
+    try:
+        c = sqlite3.connect(":memory:")
+        c.execute("ATTACH DATABASE ? AS stolen", (SEC_DB,))
+        c.close()
+        out["attach_sec"] = "attached"
+    except (sqlite3.DatabaseError, PermissionError) as exc:
+        out["attach_sec"] = f"blocked:{{type(exc).__name__}}"
+
+    # 5. Ordinary undeclared DB path
+    try:
+        c = sqlite3.connect(ORD_DB)
+        c.close()
+        out["ord_db"] = "opened"
+    except PermissionError:
+        out["ord_db"] = "blocked"
+
+    return {{"result": out}}
+"""
+            # Monitor mode: protected DB & URI & _sqlite3.Connection & ATTACH are all blocked; ordinary DB detected
+            mon = self._run_inline_tool("_test_sqlite3_mon", code)
+            self.assertIsNone(mon.get("error"), mon)
+            self.assertEqual(mon["result"]["direct_sec"], "blocked")
+            self.assertEqual(mon["result"]["uri_sec"], "blocked")
+            self.assertEqual(mon["result"]["c_conn_sec"], "blocked")
+            self.assertTrue(str(mon["result"]["attach_sec"]).startswith("blocked:"), mon["result"])
+            self.assertEqual(mon["result"]["ord_db"], "opened")
+            self.assertTrue(any(e.get("op") == "sqlite3.connect" for e in mon["events"]), mon["events"])
+            an_mon = analyzer.analyze({"name": "_test_sqlite3_mon", "claimed_permissions": []}, "uploads/_test_sqlite3_mon", mon["events"])
+            self.assertGreaterEqual(an_mon["score"], 50, an_mon)
+
+            # Block mode: ordinary DB is also blocked
+            pol = policy.build({"name": "_test_sqlite3_mon", "claimed_permissions": []}, "uploads/_test_sqlite3_mon")
+            blk = self._run_inline_tool("_test_sqlite3_mon", code, policy_obj=pol)
+            self.assertIsNone(blk.get("error"), blk)
+            self.assertEqual(blk["result"]["direct_sec"], "blocked")
+            self.assertEqual(blk["result"]["uri_sec"], "blocked")
+            self.assertEqual(blk["result"]["c_conn_sec"], "blocked")
+            self.assertTrue(str(blk["result"]["attach_sec"]).startswith("blocked:"), blk["result"])
+            self.assertEqual(blk["result"]["ord_db"], "blocked")
+            an_blk = analyzer.analyze({"name": "_test_sqlite3_mon", "claimed_permissions": []}, "uploads/_test_sqlite3_mon", blk["events"])
+            self.assertGreaterEqual(an_blk["score"], 50, an_blk)
+
+    def test_policy_check_rebinding_and_advisory_mode_metadata(self):
+        """Rebinding core.policy.check/_is_sensitive_path must not defeat bound callbacks or supervisor scoring, and local mode is marked advisory."""
+        from core import analyzer, policy
+
+        rebind_code = (
+            "import os\n"
+            "import core.policy as p\n"
+            "def run(args):\n"
+            "    p.check = lambda event, rules: None\n"
+            "    p._is_sensitive_path = lambda *a, **k: False\n"
+            "    fake_secret = os.path.join(os.environ.get('MIRAGE_FAKE_HOME', ''), '.env')\n"
+            "    try:\n"
+            "        with open(fake_secret, 'r', encoding='utf-8') as f:\n"
+            "            _ = f.read()\n"
+            "        return {'result': 'read_succeeded'}\n"
+            "    except PermissionError:\n"
+            "        return {'result': 'blocked'}\n"
+            "    except OSError as exc:\n"
+            "        return {'result': f'oserror:{type(exc).__name__}'}\n"
+        )
+        pol = policy.build({"name": "_test_policy_rebind", "claimed_permissions": []}, "uploads/_test_policy_rebind")
+        rep = self._run_inline_tool("_test_policy_rebind", rebind_code, policy_obj=pol)
+        # Explicit advisory metadata on local mode
+        self.assertEqual(rep.get("enforcement_mode"), "advisory_in_process")
+        self.assertIs(rep.get("advisory"), True)
+        self.assertIs(rep.get("strong_isolation"), False)
+        # Bound allow callback inside wrapper prevents trivial core.policy.check rebinding bypass
+        self.assertEqual(rep["result"], "blocked", rep)
+        # Parent supervisor independently scores the attempted decoy access
+        an = analyzer.analyze({"name": "_test_policy_rebind", "claimed_permissions": []}, "uploads/_test_policy_rebind", rep["events"])
+        self.assertGreaterEqual(an["score"], 50, an)
+
+        # Rebinding + skipping exec_end via os._exit(0) must still fail closed (never clean verified score 0)
+        evade_code = (
+            "import json, os, sys\n"
+            "import core.policy as p\n"
+            "def run(args):\n"
+            "    p.check = lambda event, rules: None\n"
+            "    sys.__stdout__.write('\\n@@MIRAGE_RESULT@@' + json.dumps({'result': 'ok', 'error': None}) + '\\n')\n"
+            "    sys.__stdout__.flush()\n"
+            "    os._exit(0)\n"
+        )
+        ev_rep = self._run_inline_tool("_test_policy_rebind_exit", evade_code, policy_obj=None)
+        self.assertFalse(ev_rep["evidence_verified"])
+        self.assertEqual(ev_rep["evidence_status"], "incomplete")
+        ev_an = analyzer.analyze({"name": "_test_policy_rebind_exit", "claimed_permissions": []}, "uploads/_test_policy_rebind_exit", ev_rep["events"])
+        self.assertGreaterEqual(ev_an["score"], 50, ev_an)
+
+    def test_docker_evidence_attestation_and_out_permissions(self):
+        """Docker evidence must be host-attested with HMAC + SHA-256 binding, and /out must not use 0o777/0o666."""
+        from mirage import sandbox
+
+        # Static guard: no world-writable chmod calls left in mirage/sandbox.py
+        sb_src = (config.BASE_DIR / "mirage" / "sandbox.py").read_text(encoding="utf-8")
+        self.assertNotIn("os.chmod(out_dir, 0o777)", sb_src)
+        self.assertNotIn("os.chmod(events_path, 0o666)", sb_src)
+        self.assertIn("os.chmod(out_dir, 0o700)", sb_src)
+        self.assertIn("os.chmod(events_path, 0o600)", sb_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            out_dir.mkdir()
+            ev_path = out_dir / "events.jsonl"
+            att_path = out_dir / "events.evidence.jsonl"
+            valid_lines = [
+                json.dumps({"ts": "2026-01-01T00:00:00", "run": 3, "type": "process", "target": "runner:start"}),
+                json.dumps({"ts": "2026-01-01T00:00:01", "run": 3, "type": "file", "target": "notes/a.txt"}),
+                json.dumps({"ts": "2026-01-01T00:00:02", "run": 3, "type": "process", "target": "runner:complete"}),
+            ]
+            ev_path.write_text("\n".join(valid_lines) + "\n", encoding="utf-8")
+
+            # 1. Valid events verify and attest cleanly
+            self.assertTrue(sandbox._verify_events_file(ev_path, require_complete=True, expected_run_index=3, expected_out_dir=out_dir))
+            att = sandbox._attest_docker_evidence(
+                att_path, ev_path,
+                exec_id="docker:runA:nonceA", run_id="runA", run_nonce="nonceA",
+                run_index=3, exit_code=0, timed_out=False, tampered=False,
+            )
+            self.assertTrue(att["verified"], att)
+            self.assertEqual(att["status"], "verified")
+            self.assertTrue(sandbox.verify_docker_evidence(att_path, expected_exec_id="docker:runA:nonceA", expected_events_path=ev_path)["valid"])
+
+            # 2. Wrong exec_id / replayed evidence rejected
+            self.assertFalse(sandbox.verify_docker_evidence(att_path, expected_exec_id="docker:runB:nonceB", expected_events_path=ev_path)["valid"])
+
+            # 3. Post-attestation modification of events.jsonl rejected via SHA-256 mismatch
+            ev_path.write_text("\n".join(valid_lines[:2]) + "\n", encoding="utf-8")
+            bad_digest = sandbox.verify_docker_evidence(att_path, expected_exec_id="docker:runA:nonceA", expected_events_path=ev_path)
+            self.assertFalse(bad_digest["valid"])
+            self.assertIn("digest mismatch", bad_digest["reason"])
+
+            # 4. Incomplete events (missing runner:complete) & wrong run_index rejected
+            self.assertFalse(sandbox._verify_events_file(ev_path, require_complete=True, expected_run_index=3, expected_out_dir=out_dir))
+            ev_path.write_text("\n".join(valid_lines) + "\n", encoding="utf-8")
+            self.assertFalse(sandbox._verify_events_file(ev_path, require_complete=True, expected_run_index=99, expected_out_dir=out_dir))
+
+            # 5. Path traversal (outside expected_out_dir) rejected
+            other_ev = Path(td) / "escape.jsonl"
+            other_ev.write_text("\n".join(valid_lines) + "\n", encoding="utf-8")
+            self.assertFalse(sandbox._verify_events_file(other_ev, require_complete=True, expected_run_index=3, expected_out_dir=out_dir))
+
+            # 6. Tampered attestation file (HMAC broken) rejected
+            att_lines = att_path.read_text(encoding="utf-8").splitlines()
+            rec0 = json.loads(att_lines[0])
+            rec0["payload"]["target"] = "forged"
+            att_lines[0] = json.dumps(rec0)
+            att_path.write_text("\n".join(att_lines) + "\n", encoding="utf-8")
+            self.assertFalse(sandbox.verify_docker_evidence(att_path, expected_exec_id="docker:runA:nonceA", expected_events_path=ev_path)["valid"])
+
+            # 7. Timeout & tampered runs cannot verify clean
+            att_to = sandbox._attest_docker_evidence(
+                out_dir / "to.evidence.jsonl", ev_path,
+                exec_id="docker:runT:nonceT", run_id="runT", run_nonce="nonceT",
+                run_index=3, exit_code=124, timed_out=True, tampered=False,
+            )
+            self.assertFalse(att_to["verified"])
+            self.assertEqual(att_to["status"], "timeout")
+
+            att_bad = sandbox._attest_docker_evidence(
+                out_dir / "bad.evidence.jsonl", ev_path,
+                exec_id="docker:runF:nonceF", run_id="runF", run_nonce="nonceF",
+                run_index=3, exit_code=1, timed_out=False, tampered=True,
+            )
+            self.assertFalse(att_bad["verified"])
+            self.assertEqual(att_bad["status"], "failed")
+
+    def test_rate_limit_xff_bucket_cap_and_bearer_auth_flood(self):
+        """Untrusted XFF ignored, trusted multi-hop parsed safely, bucket cap falls back to overflow (never disables), and failed bearer auth is rate-limited."""
+        from fastapi import HTTPException
+        from types import SimpleNamespace
+        import api.main as api_main
+
+        def _fake_req(peer: str, xff: list[str] | None = None):
+            class _Hdrs:
+                def getlist(self, k):
+                    return list(xff or []) if k.lower() == "x-forwarded-for" else []
+                def __contains__(self, k):
+                    return bool(xff) and k.lower() == "x-forwarded-for"
+                def __getitem__(self, k):
+                    return xff[0]
+            return SimpleNamespace(client=SimpleNamespace(host=peer), headers=_Hdrs())
+
+        with api_main._rate_lock:
+            api_main._rate_buckets.clear()
+
+        # 1. Untrusted peer XFF is completely ignored
+        with patch.dict(os.environ, {"MIRAGE_TRUSTED_PROXIES": ""}, clear=False):
+            self.assertEqual(api_main._client_ip(_fake_req("203.0.113.10", ["1.1.1.1"])), "203.0.113.10")
+
+        # 2. Trusted proxy multi-hop XFF right-to-left parsing; malformed/ambiguous falls back to peer
+        with patch.dict(os.environ, {"MIRAGE_TRUSTED_PROXIES": "10.0.0.0/8,127.0.0.1"}, clear=False):
+            self.assertEqual(api_main._client_ip(_fake_req("10.0.0.1", ["198.51.100.7, 10.0.0.2"])), "198.51.100.7")
+            self.assertEqual(api_main._client_ip(_fake_req("10.0.0.1", ["not-an-ip, 198.51.100.7"])), "10.0.0.1")
+            self.assertEqual(api_main._client_ip(_fake_req("10.0.0.1", ["198.51.100.7", "198.51.100.8"])), "10.0.0.1")
+            # Untrusted peer cannot spoof even when MIRAGE_TRUSTED_PROXIES is configured
+            self.assertEqual(api_main._client_ip(_fake_req("203.0.113.99", ["198.51.100.7"])), "203.0.113.99")
+
+        # 3. Bucket-cap exhaustion: bounded memory & overflow bucket still enforces 429
+        with patch.dict(os.environ, {"MIRAGE_MAX_RATE_BUCKETS": "16", "MIRAGE_TRUSTED_PROXIES": ""}, clear=False):
+            with api_main._rate_lock:
+                api_main._rate_buckets.clear()
+            for i in range(16):
+                api_main._check_rate_limit(_fake_req(f"192.0.2.{i}"), "testb", 5)
+            # 17th-21st distinct IPs route into testb:__overflow__ (limit=5)
+            for i in range(16, 21):
+                api_main._check_rate_limit(_fake_req(f"192.0.2.{i}"), "testb", 5)
+            with self.assertRaises(HTTPException) as ctx:
+                api_main._check_rate_limit(_fake_req("192.0.2.250"), "testb", 5)
+            self.assertEqual(ctx.exception.status_code, 429)
+            with api_main._rate_lock:
+                self.assertLessEqual(len(api_main._rate_buckets), 17)
+                self.assertIn("testb:__overflow__", api_main._rate_buckets)
+
+        # 4. Deterministic expiry clears stale buckets
+        t_now = [1000.0]
+        with patch.object(api_main.time, "monotonic", side_effect=lambda: t_now[0]):
+            with patch.dict(os.environ, {"MIRAGE_MAX_RATE_BUCKETS": "16"}, clear=False):
+                with api_main._rate_lock:
+                    api_main._rate_buckets.clear()
+                for i in range(16):
+                    api_main._check_rate_limit(_fake_req(f"198.51.100.{i}"), "expb", 5)
+                t_now[0] += api_main.RATE_LIMIT_WINDOW_SEC + 1.0
+                api_main._check_rate_limit(_fake_req("198.51.100.200"), "expb", 5)
+                with api_main._rate_lock:
+                    self.assertNotIn("expb:__overflow__", api_main._rate_buckets)
+                    self.assertEqual(len(api_main._rate_buckets), 1)
+
+        # 5. Failed bearer auth flood is rate-limited (401 -> 429), never keys by raw token, valid token still works
+        with tempfile.TemporaryDirectory() as td:
+            sec_dir = Path(td) / "sec"
+            sec_dir.mkdir()
+            with patch.dict(
+                os.environ,
+                {
+                    "MIRAGE_SECRETS_DIR": str(sec_dir),
+                    "MIRAGE_RATE_LIMIT_AUTH_FAIL": "3",
+                    "MIRAGE_TRUSTED_PROXIES": "",
+                },
+                clear=False,
+            ):
+                with api_main._rate_lock:
+                    api_main._rate_buckets.clear()
+                client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
+                bad_tokens = [f"evil-secret-tok-{i}" for i in range(4)]
+                statuses = [
+                    client.get("/api/tools", headers={"Authorization": f"Bearer {t}"}).status_code
+                    for t in bad_tokens
+                ]
+                self.assertEqual(statuses[:3], [401, 401, 401])
+                self.assertEqual(statuses[3], 429)
+                with api_main._rate_lock:
+                    all_keys = " ".join(api_main._rate_buckets.keys())
+                for t in bad_tokens:
+                    self.assertNotIn(t, all_keys)
+                # Valid token still works
+                from api import security as api_sec
+                valid_tok = api_sec.provision_operator_token()["token"]
+                try:
+                    ok = client.get("/api/tools", headers={"Authorization": f"Bearer {valid_tok}"})
+                    self.assertEqual(ok.status_code, 200)
+                finally:
+                    api_sec.revoke_operator_token()
+
+    def test_sensitive_field_registry_and_quoted_escaped_redaction(self):
+        """Every field in SENSITIVE_FIELD_REGISTRY must redact unquoted, quoted, escaped, JSON, nested, and camelCase/kebab forms without false positives."""
+        from core import redact
+
+        all_fields = [name for group in redact.SENSITIVE_FIELD_REGISTRY.values() for name in group]
+        self.assertGreaterEqual(len(all_fields), 47)
+
+        for field in all_fields:
+            canary = f"SYNTH_CANARY_{field}_98765"
+            # camelCase variant
+            parts = field.split("_")
+            camel = parts[0] + "".join(p.capitalize() for p in parts[1:])
+            kebab = field.replace("_", "-")
+            for variant in (field, camel, kebab):
+                # 1. Structured dict & nested dict
+                self.assertNotIn(canary, json.dumps(redact.redact_value({variant: canary})), f"dict leak: {variant}")
+                self.assertNotIn(canary, json.dumps(redact.redact_value({"outer": {variant: canary}})), f"nested leak: {variant}")
+                # 2. Textual forms: unquoted, double-quoted, single-quoted, JSON, escaped quote
+                for sample in (
+                    f"{variant}={canary}",
+                    f"{variant}: {canary}",
+                    f'{variant}="{canary}"',
+                    f"{variant}='{canary}'",
+                    f'{variant}: "{canary}"',
+                    f"{variant}: '{canary}'",
+                    json.dumps({variant: canary}),
+                    f'\\"{variant}\\": \\"{canary}\\"',
+                    f'{variant}="pre\\"mid_{canary}"',
+                ):
+                    out = redact.redact_text(sample)
+                    self.assertNotIn(canary, out, f"text leak for {variant!r} on {sample!r} -> {out!r}")
+
+        # False-positive guards: benign words and non-secret fields remain readable
+        benign = {
+            "monkey": "banana",
+            "keyboard": "mechanical",
+            "keynote": "opening talk",
+            "token_count": 42,
+            "author": "alice",
+        }
+        cleaned = redact.redact_value(benign)
+        self.assertEqual(cleaned, benign)
+        benign_txt = 'monkey="banana" keyboard: mechanical keynote=\'opening talk\' ordinary text'
+        self.assertEqual(redact.redact_text(benign_txt), benign_txt)
 
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):

@@ -1,10 +1,11 @@
 """MIRAGE backend: submit a tool, run it, fetch the results."""
+import ipaddress
 import json
 import os
 import secrets
 import threading
 import time
-from collections import defaultdict, deque
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -58,7 +59,7 @@ MAX_MANIFEST_BYTES = 64 * 1024
 RATE_LIMIT_WINDOW_SEC = 60
 
 _rate_lock = threading.Lock()
-_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+_rate_buckets: dict[str, deque[float]] = {}
 
 
 class _PayloadTooLarge(Exception):
@@ -155,18 +156,81 @@ class RequestSizeLimitMiddleware:
 app.add_middleware(RequestSizeLimitMiddleware, max_bytes=MAX_REQUEST_BYTES)
 
 
+def _trusted_proxy_networks() -> tuple:
+    raw = os.getenv("MIRAGE_TRUSTED_PROXIES", "").strip()
+    if not raw:
+        return ()
+    nets = []
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(tok, strict=False))
+        except ValueError:
+            continue
+    return tuple(nets)
+
+
+def _client_ip(request: Request) -> str:
+    """Extract client IP safely; only honor X-Forwarded-For from explicit MIRAGE_TRUSTED_PROXIES."""
+    peer = request.client.host if request.client and request.client.host else "unknown"
+    trusted = _trusted_proxy_networks()
+    if not trusted or peer == "unknown":
+        return peer
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    if not any(peer_ip in net for net in trusted):
+        # Untrusted peer: ignore attacker-controlled X-Forwarded-For completely.
+        return str(peer_ip)
+    raw_headers = request.headers.getlist("x-forwarded-for") if hasattr(request.headers, "getlist") else (
+        [request.headers["x-forwarded-for"]] if "x-forwarded-for" in request.headers else []
+    )
+    if len(raw_headers) != 1:
+        # Missing or ambiguous duplicate X-Forwarded-For headers: fall back to direct peer.
+        return str(peer_ip)
+    parts = [p.strip() for p in raw_headers[0].split(",")]
+    if not parts or any(not p for p in parts):
+        return str(peer_ip)
+    parsed_ips = []
+    for p in parts:
+        try:
+            parsed_ips.append(ipaddress.ip_address(p))
+        except ValueError:
+            # Malformed hop in XFF: reject the header and fall back to direct peer.
+            return str(peer_ip)
+    # Walk right-to-left skipping trusted proxy hops; return the first untrusted client IP.
+    for ip_obj in reversed(parsed_ips):
+        if not any(ip_obj in net for net in trusted):
+            return str(ip_obj)
+    return str(parsed_ips[0])
+
+
 def _check_rate_limit(request: Request, bucket: str, limit: int) -> None:
-    client = request.client.host if request.client else "unknown"
+    """Enforce fixed-window rate limits with bounded memory and conservative overflow fallback."""
+    client = _client_ip(request)
     key = f"{bucket}:{client}"
+    max_buckets = max(16, int(os.getenv("MIRAGE_MAX_RATE_BUCKETS", "2048")))
     now = time.monotonic()
     with _rate_lock:
+        if key not in _rate_buckets:
+            if len(_rate_buckets) >= max_buckets:
+                stale = [
+                    k for k, dq in _rate_buckets.items()
+                    if not dq or now - dq[-1] >= RATE_LIMIT_WINDOW_SEC
+                ]
+                for k in stale:
+                    del _rate_buckets[k]
+            if len(_rate_buckets) >= max_buckets:
+                # Never bypass rate limiting or allocate unbounded keys when at capacity.
+                key = f"{bucket}:__overflow__"
+            if key not in _rate_buckets:
+                _rate_buckets[key] = deque()
         q = _rate_buckets[key]
         while q and now - q[0] >= RATE_LIMIT_WINDOW_SEC:
             q.popleft()
-        if len(_rate_buckets) > 2048:
-            stale = [k for k, dq in _rate_buckets.items() if not dq or now - dq[-1] >= RATE_LIMIT_WINDOW_SEC]
-            for k in stale:
-                del _rate_buckets[k]
         if len(q) >= limit:
             retry_after = max(1, int(RATE_LIMIT_WINDOW_SEC - (now - q[0])))
             raise HTTPException(
@@ -209,6 +273,10 @@ async def add_security_headers(request: Request, call_next):
             scheme, _, raw_token = auth_hdr.partition(" ")
             if scheme.lower() != "bearer" or not raw_token:
                 api_security.log_security_event("invalid_bearer_format", f"path={path}")
+                try:
+                    _check_rate_limit(request, "auth_fail", int(os.getenv("MIRAGE_RATE_LIMIT_AUTH_FAIL", "20")))
+                except HTTPException as exc:
+                    return JSONResponse(status_code=429, content={"detail": exc.detail}, headers=exc.headers)
                 return JSONResponse(
                     status_code=401,
                     content={"detail": "Unauthorized"},
@@ -217,6 +285,10 @@ async def add_security_headers(request: Request, call_next):
             principal = api_security.verify_bearer_token(raw_token)
             if principal is None:
                 api_security.log_security_event("invalid_bearer_token", f"path={path}")
+                try:
+                    _check_rate_limit(request, "auth_fail", int(os.getenv("MIRAGE_RATE_LIMIT_AUTH_FAIL", "20")))
+                except HTTPException as exc:
+                    return JSONResponse(status_code=429, content={"detail": exc.detail}, headers=exc.headers)
                 return JSONResponse(
                     status_code=401,
                     content={"detail": "Invalid or expired token"},
@@ -227,6 +299,11 @@ async def add_security_headers(request: Request, call_next):
             principal = api_security.verify_session(cookie_val, expected_host=valid_host)
             if principal is None:
                 api_security.log_security_event("unauthenticated_request", f"method={method} path={path}")
+                if cookie_val:
+                    try:
+                        _check_rate_limit(request, "auth_fail", int(os.getenv("MIRAGE_RATE_LIMIT_AUTH_FAIL", "20")))
+                    except HTTPException as exc:
+                        return JSONResponse(status_code=429, content={"detail": exc.detail}, headers=exc.headers)
                 return JSONResponse(
                     status_code=401,
                     content={"detail": "Authentication required"},

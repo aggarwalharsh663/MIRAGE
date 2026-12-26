@@ -6,9 +6,11 @@ Implements the MIRAGE interface contract:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -204,13 +206,29 @@ def _decoy_files(grants: dict[str, Any]) -> list[str]:
     return expand_files(_validate_files(grants.get("files")))
 
 
-def _verify_events_file(events_path: Path, require_complete: bool = False) -> bool:
-    """Verify events.jsonl is valid NDJSON with valid schema, runner:start, and optional completion."""
+def _verify_events_file(
+    events_path: Path,
+    require_complete: bool = False,
+    expected_run_index: int | None = None,
+    expected_out_dir: Path | None = None,
+) -> bool:
+    """Verify events.jsonl is a non-symlink regular NDJSON file with valid schema, run binding, start, and completion."""
+    if expected_out_dir is not None:
+        try:
+            resolved_dir = expected_out_dir.resolve()
+            resolved_ev = events_path.resolve()
+            if resolved_ev.parent != resolved_dir:
+                return False
+        except OSError:
+            return False
     if not events_path.is_file() or events_path.is_symlink():
         return False
     try:
-        lines = [ln for ln in events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    except OSError:
+        raw_bytes = events_path.read_bytes()
+        if len(raw_bytes) > MAX_EVENTS_BYTES:
+            return False
+        lines = [ln for ln in raw_bytes.decode("utf-8").splitlines() if ln.strip()]
+    except (OSError, UnicodeDecodeError):
         return False
     if not lines:
         return False
@@ -225,6 +243,8 @@ def _verify_events_file(events_path: Path, require_complete: bool = False) -> bo
             for field in ("ts", "run", "type", "target"):
                 if field not in rec:
                     return False
+            if expected_run_index is not None and rec.get("run") != expected_run_index:
+                return False
         if require_complete:
             last = parsed[-1]
             if not (last.get("type") == "process" and last.get("target") in ("runner:complete", "events truncated")):
@@ -232,6 +252,107 @@ def _verify_events_file(events_path: Path, require_complete: bool = False) -> bo
     except (json.JSONDecodeError, AttributeError, TypeError):
         return False
     return True
+
+
+def _attest_docker_evidence(
+    evidence_path: Path,
+    events_path: Path,
+    *,
+    exec_id: str,
+    run_id: str,
+    run_nonce: str,
+    run_index: int,
+    exit_code: int,
+    timed_out: bool,
+    tampered: bool,
+) -> dict[str, Any]:
+    """Host-side HMAC-SHA256 attestation of container output; host key never enters the container."""
+    from datetime import datetime
+    from core import evidence
+
+    writer = evidence.EvidenceWriter(evidence_path, exec_id=exec_id)
+    try:
+        events_sha256 = ""
+        parsed_events: list[dict[str, Any]] = []
+        if events_path.is_file() and not events_path.is_symlink():
+            try:
+                raw_bytes = events_path.read_bytes()
+                events_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+                if not tampered:
+                    for ln in raw_bytes.decode("utf-8").splitlines():
+                        if ln.strip():
+                            parsed_events.append(json.loads(ln))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                tampered = True
+        writer.append({
+            "time": datetime.now().isoformat(),
+            "event": "runner_control",
+            "target": f"docker_attest:run_id={run_id}:nonce={run_nonce}:run_index={run_index}:exit_code={exit_code}:events_sha256={events_sha256}",
+            "decoy": False,
+            "blocked": False,
+        })
+        for ev in parsed_events:
+            writer.append({
+                "time": str(ev.get("ts") or datetime.now().isoformat()),
+                "event": "docker_event",
+                "target": str(ev.get("target", ""))[:4096],
+                "decoy": False,
+                "blocked": False,
+            })
+        if tampered:
+            fin_status = "failed"
+        elif timed_out:
+            fin_status = "timeout"
+        else:
+            fin_status = "ok"
+        writer.finalize(status=fin_status)
+    finally:
+        writer.close()
+
+    ver = evidence.verify_log_status(evidence_path, expected_exec_id=exec_id, require_complete=True)
+    return {
+        "verified": bool(fin_status == "ok" and ver["valid"]),
+        "status": "verified" if (fin_status == "ok" and ver["valid"]) else fin_status,
+        "exec_id": exec_id,
+        "events_sha256": events_sha256,
+        "reason": ver["reason"],
+    }
+
+
+def verify_docker_evidence(
+    evidence_path: str | Path,
+    *,
+    expected_exec_id: str,
+    expected_events_path: str | Path | None = None,
+    require_complete: bool = True,
+) -> dict[str, Any]:
+    """Independently verify a host-attested Docker evidence file and cross-check events_sha256."""
+    from core import evidence
+
+    ver = evidence.verify_log_status(evidence_path, expected_exec_id=expected_exec_id, require_complete=require_complete)
+    if not ver["valid"]:
+        return {"valid": False, "status": ver["status"], "reason": ver["reason"]}
+    if expected_events_path is not None:
+        ep = Path(expected_events_path)
+        if not ep.is_file() or ep.is_symlink():
+            return {"valid": False, "status": "invalid", "reason": "events.jsonl missing or symlink"}
+        attest_evs = [
+            e for e in ver["events"]
+            if e.get("event") == "runner_control" and str(e.get("target", "")).startswith("docker_attest:")
+        ]
+        if len(attest_evs) != 1:
+            return {"valid": False, "status": "invalid", "reason": "missing or duplicate docker_attest record"}
+        target = str(attest_evs[0]["target"])
+        expected_sha = ""
+        for part in target.split(":"):
+            if part.startswith("events_sha256="):
+                expected_sha = part.split("=", 1)[1]
+        if not expected_sha:
+            return {"valid": False, "status": "invalid", "reason": "missing events_sha256 in attestation"}
+        actual_sha = hashlib.sha256(ep.read_bytes()).hexdigest()
+        if actual_sha != expected_sha:
+            return {"valid": False, "status": "invalid", "reason": "events.jsonl digest mismatch (tampered or replaced)"}
+    return {"valid": True, "status": "verified", "reason": "ok", "events": ver["events"]}
 
 
 def _run_docker(
@@ -252,10 +373,24 @@ def _run_docker(
     decoy_home = _build_decoy_home(granted_files)
     out_dir = Path(tempfile.mkdtemp(prefix="mirage_out_"))
     events_path = out_dir / "events.jsonl"
+    evidence_path = out_dir / "events.evidence.jsonl"
     events_path.touch()
+    # Least-privilege /out permissions (no world-writable 0o777/0o666).
+    # On POSIX non-root hosts (e.g. CI runners), match container UID/GID to the host owner so
+    # 0o700/0o600 works without chown; on root hosts, chown to 10001:10001.
+    if os.name == "posix" and hasattr(os, "getuid") and os.getuid() != 0:
+        container_user = f"{os.getuid()}:{os.getgid()}"
+    else:
+        container_user = "10001:10001"
+        if os.name == "posix" and hasattr(os, "chown"):
+            try:
+                os.chown(out_dir, 10001, 10001)
+                os.chown(events_path, 10001, 10001)
+            except OSError:
+                pass
     try:
-        os.chmod(out_dir, 0o777)
-        os.chmod(events_path, 0o666)
+        os.chmod(out_dir, 0o700)
+        os.chmod(events_path, 0o600)
     except OSError:
         pass
 
@@ -278,6 +413,8 @@ def _run_docker(
         raise
 
     run_id = uuid.uuid4().hex[:10]
+    run_nonce = secrets.token_hex(16)
+    exec_id = f"docker:{run_id}:{run_nonce}"
     net_name = f"mirage-net-{run_id}"
     mock_name = f"mirage-mock-{run_id}"
     tool_name = f"mirage-tool-{run_id}"
@@ -341,7 +478,7 @@ def _run_docker(
         cmd = [
             "docker", "run",
             "--name", tool_name,
-            "--user", "10001:10001",
+            "--user", container_user,
             "--init",
             "--read-only",
             "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
@@ -404,11 +541,28 @@ def _run_docker(
             pass
         exit_code = 124 if timed_out else proc.returncode
 
-        if not timed_out and not _verify_events_file(events_path, require_complete=True):
+        if not timed_out and not _verify_events_file(
+            events_path,
+            require_complete=True,
+            expected_run_index=run_index,
+            expected_out_dir=out_dir,
+        ):
             tampered = True
         if tampered:
             exit_code = 1
             stdout = (stdout + "\nevents file tampered").strip()
+
+        attest = _attest_docker_evidence(
+            evidence_path,
+            events_path,
+            exec_id=exec_id,
+            run_id=run_id,
+            run_nonce=run_nonce,
+            run_index=run_index,
+            exit_code=exit_code,
+            timed_out=timed_out,
+            tampered=tampered,
+        )
 
         if use_mock_net:
             mock_logs = subprocess.run(
@@ -431,6 +585,12 @@ def _run_docker(
         "stdout": stdout,
         "stderr": stderr,
         "events_path": str(events_path),
+        "evidence_path": str(evidence_path),
+        "exec_id": exec_id,
+        "run_id": run_id,
+        "evidence_verified": bool(attest["verified"]),
+        "evidence_status": str(attest["status"]),
+        "evidence_trust": "host_attested_container_events",
         "timed_out": timed_out,
         "mock_requests": mock_requests,
     }

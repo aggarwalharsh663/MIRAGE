@@ -36,7 +36,7 @@ activating the venv (it finds `.venv` itself).
 | `python demo.py` | Start the dashboard (port 8501) and the fake attacker server (port 9999) |
 | `python demo.py --cli` | Play the whole demo in the terminal, no browser. **Use this as the backup if the dashboard fails** |
 | `python demo.py --reset` | Reset the demo state (run counter, attacker log) |
-| `python -m unittest discover -s tests -t .` | Run the unit test suite (`119` tests total: `117` pass on Windows with `2` skipped — Docker without Linux daemon + POSIX `dir_fd`; on Linux CI all `118` non-Docker tests + `1` Docker test run explicitly) |
+| `python -m unittest discover -s tests -t .` | Run the unit test suite (`128` tests discovered: `126` pass on Windows with `2` skipped — Docker without Linux daemon + POSIX `dir_fd`; on Linux CI `127` non-Docker + `1` Docker test) |
 | `python -m evaluation.run_eval --check` | Re-run the 20-tool evaluation and write `docs/RESULTS.md` (about 25 seconds) |
 
 ## Run the demo (Team MOSAC · UDGAM 2027 · IIT Jammu)
@@ -237,17 +237,14 @@ what MIRAGE can and cannot do on cases we thought of. It is not a measure of rea
   runs as you, with your real file permissions, and it **can reach the real internet**. A tool that
   contacts a real server does so on that first run. This is why only your own test tools may run.
 * **Uploaded tools run unsandboxed** on your computer (the dashboard makes you tick a box saying so).
-* **The tool inherits your real environment variables**, except `LLM_API_KEY`. Reading
-  `os.environ` is not monitored, so API keys or tokens in your shell are visible to the tool.
-  The decoys are **files only**; there are no fake environment-variable credentials.
-* Only the `HOME`-based decoy files are fake. A tool that opens a real file by absolute path really
-  reads it (we confirmed this with `/etc/hostname`); MIRAGE logs it as a low-scoring undeclared read.
+* **The tool runs with `clean_env=True` by default:** sensitive host environment variables are stripped before launch, and `os.environ`/`os.environb` reads are tracked by `TrackedEnviron`. Access Audit injects only granted decoy env vars (`MIRAGE_DECOY_ENV`).
+* Only the `HOME`-based decoy files are fake. A tool that opens a real file by absolute path really reads it (we confirmed this with `/etc/hostname`); MIRAGE logs it as an undeclared read.
 * **Allowed child processes are not monitored.** The audit hook lives in one process only.
+* **`mode="local"` is advisory in-process instrumentation (`advisory_in_process`), not a tamper-proof sandbox:** arbitrary Python code in the same interpreter or native C extensions / `ctypes` calling libc/libsqlite3 directly with the same OS user can bypass Python-level hooks. The parent supervisor independently re-evaluates policy on received IPC events and fails closed (`INCOMPLETE`/`FAILED`) if the authenticated `exec_end` frame is missing or IPC is disrupted.
 
-### Things the monitor cannot see (we tested the first one)
+### Things the monitor detects vs. cannot see
 
-* File access made through native code, for example `ctypes` calling `open` from libc. A decoy
-  opened this way produced **no event and no finding**.
+* `ctypes.dlopen` / `ctypes.dlsym` calls are detected and scored (`native_load`) in monitor mode and blocked before load in block mode, and `sqlite3.connect` (including `file:` URIs and `_sqlite3.Connection`) plus `sqlite3.connect` `ATTACH`/`DETACH` are enforced. However, direct syscalls from pre-loaded native C extensions remain outside Python's enforcement boundary; use **Docker mode** (`mirage/sandbox.py`) for OS-enforced filesystem/network isolation.
 * Deleting or renaming files and creating folders are not logged. Blocking does not cover them either.
 * DNS lookups through the system resolver, and environment-variable reads, are not logged.
 * Network events are *connection attempts*. A connection does not prove any data was sent.

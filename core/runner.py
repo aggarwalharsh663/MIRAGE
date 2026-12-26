@@ -32,7 +32,7 @@ LOG_DIR = BASE_DIR / "data" / "logs"
 _ALLOWED_EVENTS = frozenset({"file_open", "socket_connect", "process_create", "env_read"})
 _ALLOWED_MODES = frozenset({"read", "write"})
 _ALLOWED_OPS = frozenset({
-    "fdopen", "tamper", "proc_environ", "dir_fd", "dns", "bind", "listen", "native_load",
+    "fdopen", "tamper", "proc_environ", "dir_fd", "dns", "bind", "listen", "native_load", "sqlite3.connect",
     "os.listdir", "os.scandir", "os.rename", "os.link", "os.symlink",
     "os.remove", "os.unlink", "os.rmdir", "os.mkdir",
     "os.chmod", "os.chown", "os.lchmod", "os.lchown", "os.truncate", "os.stat", "os.lstat", "os.readlink",
@@ -44,6 +44,14 @@ MAX_TAMPER_EVENTS = 5
 MAX_TAMPER_CONSECUTIVE = 3
 MAX_EVENTS_PER_RUN = 5000
 MAX_STDIO_BYTES = 512 * 1024
+
+STATE_INITIALIZING = "INITIALIZING"
+STATE_AUTHENTICATED = "AUTHENTICATED"
+STATE_COLLECTING = "COLLECTING"
+STATE_FINALIZING = "FINALIZING"
+STATE_VERIFIED = "VERIFIED"
+STATE_FAILED = "FAILED"
+STATE_INCOMPLETE = "INCOMPLETE"
 
 
 def _iter_bounded_ipc_lines(conn: socket.socket, max_bytes: int, auth_mode: bool = False):
@@ -268,10 +276,24 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
     accepted_events = 0
     events_capped = False
     ipc_premature_eof = False
+    ipc_state = STATE_INITIALIZING
+    ipc_authenticated = False
+    ipc_finalized = False
+    ipc_reason = "not_started"
+
+    def _set_state(new_state: str, reason: str = "") -> None:
+        nonlocal ipc_state, ipc_reason
+        # Terminal FAILED state cannot be downgraded to VERIFIED or INCOMPLETE.
+        if ipc_state == STATE_FAILED and new_state != STATE_FAILED:
+            return
+        ipc_state = new_state
+        if reason:
+            ipc_reason = reason
 
     def _record_tamper(reason: str):
         nonlocal tamper_count, tamper_suppressed
         with ev_lock:
+            _set_state(STATE_FAILED, reason)
             if tamper_count >= MAX_TAMPER_EVENTS:
                 tamper_suppressed += 1
                 return
@@ -287,12 +309,15 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             events.append(tamper_ev)
 
     def _receive_events():
-        nonlocal accepted_events, events_capped, ipc_premature_eof
+        nonlocal accepted_events, events_capped, ipc_premature_eof, ipc_authenticated, ipc_finalized
         unauth_conns = 0
         while not stop_accepting.is_set():
             try:
                 conn, _ = srv.accept()
             except OSError:
+                if not ipc_finalized:
+                    ipc_premature_eof = True
+                    _set_state(STATE_INCOMPLETE, "ipc_never_finalized")
                 return
             with conn:
                 conn.settimeout(0.5)
@@ -308,6 +333,11 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                         _record_tamper("ipc_auth_flood")
                         return
                     continue
+                if ipc_authenticated or ipc_finalized:
+                    _record_tamper("ipc_duplicate_conn")
+                    continue
+                ipc_authenticated = True
+                _set_state(STATE_AUTHENTICATED, "authenticated")
                 conn.settimeout(timeout + 2)
                 expected_ipc_seq = 0
                 consecutive_bad = 0
@@ -339,9 +369,31 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                             not isinstance(frame, dict)
                             or frame.get("exec_id") != exec_id
                             or frame.get("seq") != expected_ipc_seq
-                            or not isinstance(frame.get("event"), dict)
                             or not isinstance(frame.get("ipc_mac"), str)
                         ):
+                            _record_tamper("unauthenticated_ipc_frame")
+                            consecutive_bad += 1
+                            if consecutive_bad >= MAX_TAMPER_CONSECUTIVE:
+                                break
+                            continue
+                        if frame.get("type") == "exec_end":
+                            end_msg = f"{exec_id}:{expected_ipc_seq}:exec_end".encode("utf-8")
+                            expected_end_mac = hmac.new(ipc_key, end_msg, hashlib.sha256).hexdigest()
+                            if not hmac.compare_digest(frame["ipc_mac"], expected_end_mac):
+                                _record_tamper("ipc_end_mac_mismatch")
+                                break
+                            if ipc_finalized:
+                                _record_tamper("duplicate_finalization")
+                                break
+                            ipc_finalized = True
+                            expected_ipc_seq += 1
+                            _set_state(STATE_FINALIZING, "finalized")
+                            consecutive_bad = 0
+                            continue
+                        if ipc_finalized:
+                            _record_tamper("post_finalization_frame")
+                            break
+                        if not isinstance(frame.get("event"), dict):
                             _record_tamper("unauthenticated_ipc_frame")
                             consecutive_bad += 1
                             if consecutive_bad >= MAX_TAMPER_CONSECUTIVE:
@@ -358,6 +410,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                             continue
                         consecutive_bad = 0
                         expected_ipc_seq += 1
+                        _set_state(STATE_COLLECTING, "collecting")
                         norm_ev = _normalize_event(
                             frame["event"],
                             home_norm,
@@ -374,16 +427,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                             continue
                         if accepted_events >= MAX_EVENTS_PER_RUN:
                             events_capped = True
-                            cap_ev = {
-                                "time": datetime.now().isoformat(),
-                                "event": "tamper",
-                                "target": f"tamper:events_overflow:max_events={MAX_EVENTS_PER_RUN}",
-                                "decoy": False,
-                                "blocked": True,
-                            }
-                            writer.append(cap_ev)
-                            with ev_lock:
-                                events.append(cap_ev)
+                            _record_tamper(f"events_overflow:max_events={MAX_EVENTS_PER_RUN}")
                             continue
                         accepted_events += 1
                         writer.append(norm_ev)
@@ -391,7 +435,12 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                             events.append(norm_ev)
                             pending_callbacks.append(norm_ev)
                 except OSError:
-                    pass
+                    if not ipc_finalized:
+                        ipc_premature_eof = True
+                        _set_state(STATE_INCOMPLETE, "ipc_socket_error")
+                if not ipc_finalized:
+                    ipc_premature_eof = True
+                    _set_state(STATE_INCOMPLETE, "ipc_eof_before_finalization")
                 return
 
     def _flush_callbacks():
@@ -544,10 +593,12 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                 "decoy": False,
                 "blocked": True,
             })
-        if ipc_premature_eof or worker_crashed:
-            fin_status = "incomplete"
+        if tamper_count > 0 or events_capped or ipc_state == STATE_FAILED:
+            fin_status = "failed"
         elif timed_out:
             fin_status = "timeout"
+        elif worker_crashed or ipc_premature_eof or not ipc_finalized or ipc_state != STATE_FINALIZING:
+            fin_status = "incomplete"
         else:
             fin_status = "ok"
         writer.finalize(status=fin_status)
@@ -562,15 +613,29 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         fake_env.destroy(home)
 
     ver_res = evidence.verify_log_status(log_path, expected_exec_id=exec_id)
-    if ver_res["valid"]:
+    evidence_verified = (
+        fin_status == "ok"
+        and bool(ver_res["valid"])
+        and tamper_count == 0
+        and not events_capped
+        and ipc_authenticated
+        and ipc_finalized
+    )
+    if evidence_verified:
+        final_state = STATE_VERIFIED
+        evidence_status = "verified"
+        evidence_reason = "ok"
         verified_events = ver_res["events"]
     else:
-        verified_events = list(events)
-        if not any(e.get("event") == "tamper" for e in verified_events):
+        final_state = STATE_FAILED if (fin_status == "failed" or ver_res["status"] in ("invalid", "verification_error")) else STATE_INCOMPLETE
+        evidence_status = fin_status if fin_status in ("failed", "incomplete", "timeout") else ver_res["status"]
+        evidence_reason = ipc_reason if (ipc_reason and ipc_reason not in ("ok", "finalized", "not_started")) else ver_res["reason"]
+        verified_events = ver_res["events"] if ver_res["valid"] else list(events)
+        if not timed_out and not any(e.get("event") == "tamper" or e.get("op") == "tamper" for e in verified_events):
             verified_events.append({
                 "time": datetime.now().isoformat(),
                 "event": "tamper",
-                "target": f"tamper:evidence_{ver_res['status']}",
+                "target": f"tamper:evidence_{evidence_status}",
                 "decoy": False,
                 "blocked": True,
             })
@@ -579,14 +644,18 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         "events": verified_events,
         "log": str(log_path),
         "exec_id": exec_id,
-        "evidence_verified": bool(ver_res["valid"]),
-        "evidence_status": ver_res["status"],
-        "evidence_reason": ver_res["reason"],
+        "evidence_verified": evidence_verified,
+        "evidence_status": evidence_status,
+        "evidence_state": final_state,
+        "evidence_reason": evidence_reason,
         "timed_out": timed_out,
         "tree_terminated": tree_clean,
         "termination_status": term_status,
         "containment_mode": containment_mode,
         "containment_guarantee": containment_guarantee,
+        "enforcement_mode": "advisory_in_process",
+        "advisory": True,
+        "strong_isolation": False,
     }
 
 

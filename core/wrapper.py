@@ -19,7 +19,8 @@ def main():
     rules = json.loads(policy_json)  # null means only watch
     if isinstance(rules, dict) and rules.get("manifest_sha256"):
         policy.verify_manifest_integrity(Path(tool_file).resolve().parent, rules["manifest_sha256"])
-    allow = (lambda event: policy.check(event, rules) is None) if rules else None
+    _bound_policy_check = policy.check
+    allow = (lambda event, _chk=_bound_policy_check, _r=rules: _chk(event, _r) is None) if rules else None
     # The runner lists fake env var names in MIRAGE_DECOY_ENV; remove it so the tool never sees it.
     decoy_env = [n for n in os.environ.pop("MIRAGE_DECOY_ENV", "").split(",") if n]
     # Read IPC bootstrap from stdin pipe first so sink_token never enters /proc/self/environ.
@@ -62,7 +63,7 @@ def main():
     if sink_addr and sink_tok:
         host, _, port = sink_addr.rpartition(":")
         event_sink = (host, int(port), sink_tok, exec_id)
-    monitor.install(
+    mon_handle = monitor.install(
         log_path,
         [FAKE_HOME / name for name in fake_env.FILES],
         allow,
@@ -86,6 +87,9 @@ def main():
             sys.stdout = orig_stdout
     except Exception as exc:
         output = {"result": None, "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        if mon_handle is not None and hasattr(mon_handle, "finalize"):
+            mon_handle.finalize()
     print("\n" + RESULT_MARK + json.dumps(output))
 
 
