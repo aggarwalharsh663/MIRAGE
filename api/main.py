@@ -728,7 +728,10 @@ def api_audit(body: AuditIn, request: Request):
         if body.mode == "local":
             enforce_local_allowed(body.tool_dir, untrusted=False)
         res, rep = access_audit.audit_tool(body.tool_dir, body.grants, mode=body.mode)
-        return redact.sanitize_output({"result": res, "report": rep}, env_secrets, redact_keys=True)
+        out = {"result": res, "report": rep}
+        if body.mode == "local":
+            out["trust_boundary"] = dict(_ADVISORY_TRUST_BOUNDARY)
+        return redact.sanitize_output(out, env_secrets, redact_keys=True)
     except DockerUnavailableError as exc:
         raise HTTPException(503, "Docker is not running; use local mode") from exc
     except PermissionError as exc:
@@ -746,8 +749,11 @@ def api_audit_minimal(body: AuditIn, request: Request):
         from core.runner import enforce_local_allowed
         if body.mode == "local":
             enforce_local_allowed(body.tool_dir, untrusted=False)
+        min_res = access_audit.verify_minimal(body.tool_dir, body.grants, mode=body.mode)
+        if body.mode == "local" and isinstance(min_res, dict):
+            min_res = {**min_res, "trust_boundary": dict(_ADVISORY_TRUST_BOUNDARY)}
         return redact.sanitize_output(
-            access_audit.verify_minimal(body.tool_dir, body.grants, mode=body.mode),
+            min_res,
             env_secrets,
             redact_keys=True,
         )
@@ -813,21 +819,31 @@ def create_run(body: RunIn, request: Request):
         raise HTTPException(404, str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
-    return redact.sanitize_output(db.get_run(run_id, tenant_id=tenant), redact.collect_runtime_secrets(), redact_keys=True)
+    run_row = db.get_run(run_id, tenant_id=tenant)
+    if isinstance(run_row, dict):
+        run_row = {**run_row, "trust_boundary": dict(_ADVISORY_TRUST_BOUNDARY)}
+    return redact.sanitize_output(run_row, redact.collect_runtime_secrets(), redact_keys=True)
 
 
 @app.get("/runs")
 def list_runs(request: Request):
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
     tenant = _request_tenant(request)
-    return redact.sanitize_output(db.list_runs(tenant_id=tenant), redact.collect_runtime_secrets(), redact_keys=True)
+    rows = [
+        {**r, "trust_boundary": dict(_ADVISORY_TRUST_BOUNDARY)} if isinstance(r, dict) else r
+        for r in db.list_runs(tenant_id=tenant)
+    ]
+    return redact.sanitize_output(rows, redact.collect_runtime_secrets(), redact_keys=True)
 
 
 @app.get("/runs/{run_id}")
 def get_run(request: Request, run_id: int = FPath(ge=1, le=10_000_000)):
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
     tenant = _request_tenant(request)
-    return redact.sanitize_output(found(db.get_run(run_id, tenant_id=tenant)), redact.collect_runtime_secrets(), redact_keys=True)
+    row = found(db.get_run(run_id, tenant_id=tenant))
+    if isinstance(row, dict):
+        row = {**row, "trust_boundary": dict(_ADVISORY_TRUST_BOUNDARY)}
+    return redact.sanitize_output(row, redact.collect_runtime_secrets(), redact_keys=True)
 
 
 @app.get("/runs/{run_id}/events")

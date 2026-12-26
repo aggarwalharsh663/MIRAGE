@@ -166,8 +166,11 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
     """Rebuild legacy tools table if it still enforces global UNIQUE(path) instead of UNIQUE(path, tenant_id).
 
     Uses a unique temporary table name (never drops any user table named ``tools_new``),
-    preserves all extra legacy columns, and recreates non-auto indexes.
+    skips explicit unique indexes on exactly ``(path)``, preserves extra legacy columns
+    including NOT NULL and DEFAULT clauses, recreates non-conflicting indexes/triggers,
+    and verifies row count before committing.
     """
+    skip_index_names: set[str] = set()
     has_single_path_unique = False
     for idx in con.execute("PRAGMA index_list(tools)").fetchall():
         if not idx["unique"]:
@@ -175,7 +178,7 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
         cols = [c["name"] for c in con.execute(f"PRAGMA index_info('{idx['name']}')").fetchall()]
         if cols == ["path"]:
             has_single_path_unique = True
-            break
+            skip_index_names.add(str(idx["name"]))
     if not has_single_path_unique:
         return
     table_info = con.execute("PRAGMA table_info(tools)").fetchall()
@@ -186,13 +189,19 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
         if cname in ("id", "path", "manifest", "tenant_id"):
             continue
         ctype = col["type"] or "TEXT"
-        extra_defs.append(f'"{cname}" {ctype}')
+        parts = [f'"{cname}" {ctype}']
+        if col["notnull"]:
+            parts.append("NOT NULL")
+        if col["dflt_value"] is not None:
+            parts.append(f"DEFAULT {col['dflt_value']}")
+        extra_defs.append(" ".join(parts))
         extra_cols.append(f'"{cname}"')
     saved_indexes = [
         row["sql"]
         for row in con.execute(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='tools' AND sql IS NOT NULL"
+            "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='tools' AND sql IS NOT NULL"
         ).fetchall()
+        if str(row["name"]) not in skip_index_names
     ]
     saved_triggers = [
         row["sql"]

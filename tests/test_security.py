@@ -5773,6 +5773,7 @@ def run(args):
             {"MIRAGE_ALLOWED_HOSTS": "https://testserver"},
             {"MIRAGE_ALLOWED_HOSTS": "testserver/path"},
             {"MIRAGE_ALLOWED_HOSTS": "!!!not_a_host!!!"},
+            {"MIRAGE_ALLOWED_HOSTS": "[notanip]:8080"},
             {"MIRAGE_ALLOWED_HOSTS": "example.com:99999"},
             {"MIRAGE_ALLOWED_HOSTS": "example.com:abc"},
             {"MIRAGE_ALLOWED_HOSTS": "user@example.com"},
@@ -5825,13 +5826,14 @@ def run(args):
                 with mock.patch.dict(os.environ, {"MIRAGE_SESSION_SECRET": "sess-99998888777766665555444433332222"}, clear=False):
                     self.assertEqual(_db.get_tool(tid_kf, tenant_id="t1")["manifest"]["name"], "kf-tool")
 
-        # Legacy global UNIQUE(path) tools table migrates cleanly WITHOUT destroying tools_new
-        # and preserves extra columns + indexes
+        # Legacy global UNIQUE(path) tools table + explicit UNIQUE INDEX on (path) + DEFAULT/NOT NULL
+        # migrates cleanly WITHOUT destroying tools_new, skips the conflicting unique index, and preserves defaults
         with tempfile.TemporaryDirectory() as td_mig:
             import sqlite3 as _sq3
             mig_db = Path(td_mig) / "legacy.db"
             c_leg = _sq3.connect(mig_db)
-            c_leg.execute("CREATE TABLE tools (id INTEGER PRIMARY KEY, path TEXT UNIQUE, manifest TEXT, created TEXT)")
+            c_leg.execute("CREATE TABLE tools (id INTEGER PRIMARY KEY, path TEXT UNIQUE, manifest TEXT, created TEXT NOT NULL DEFAULT 'keepme')")
+            c_leg.execute("CREATE UNIQUE INDEX idx_path_unique ON tools(path)")
             c_leg.execute("CREATE INDEX idx_tools_created ON tools(created)")
             c_leg.execute("CREATE TABLE tools_new (id INTEGER PRIMARY KEY, note TEXT)")
             c_leg.execute("INSERT INTO tools_new (id, note) VALUES (1, 'PRECIOUS-DATA')")
@@ -5843,13 +5845,15 @@ def run(args):
                 self.assertNotEqual(m1, m2)
             c_chk = _sq3.connect(mig_db)
             self.assertEqual(c_chk.execute("SELECT note FROM tools_new WHERE id=1").fetchone()[0], "PRECIOUS-DATA")
-            cols_after = {r[1] for r in c_chk.execute("PRAGMA table_info(tools)").fetchall()}
-            self.assertIn("created", cols_after)
+            created_col = [r for r in c_chk.execute("PRAGMA table_info(tools)").fetchall() if r[1] == "created"][0]
+            self.assertEqual(created_col[3], 1)  # NOT NULL preserved
+            self.assertEqual(created_col[4], "'keepme'")  # DEFAULT preserved
             idxs_after = {r[0] for r in c_chk.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='tools'").fetchall()}
             self.assertIn("idx_tools_created", idxs_after)
+            self.assertNotIn("idx_path_unique", idxs_after)
             c_chk.close()
 
-        # rotate_operator_token preserves tenant when tenant=None
+        # rotate_operator_token preserves valid AND legacy h- tenants when tenant=None
         with tempfile.TemporaryDirectory() as td_rot:
             with mock.patch.dict(os.environ, {**mt_env, "MIRAGE_SECRETS_DIR": str(Path(td_rot) / "secrets")}, clear=False):
                 tf = Path(td_rot) / "secrets" / "op.json"
@@ -5857,6 +5861,10 @@ def run(args):
                 self.assertEqual(p1["tenant"], "tenant-keep")
                 p2 = api_sec.rotate_operator_token(scopes=["read"], token_file=tf)
                 self.assertEqual(p2.get("tenant"), "tenant-keep")
+                tf_leg = Path(td_rot) / "secrets" / "op_leg.json"
+                api_sec.provision_operator_token(scopes=["read"], tenant="h-abc123", token_file=tf_leg, overwrite=True, _allow_legacy_tenant=True)
+                p_leg = api_sec.rotate_operator_token(scopes=["read"], token_file=tf_leg)
+                self.assertEqual(p_leg.get("tenant"), "h-abc123")
 
         # Redaction covers authKey, cookieValue, bearer, sessionKey, tokens, Authorization: Token, and DATABASE_URL
         from core import redact as _redact
@@ -6045,6 +6053,53 @@ def run(args):
             finally:
                 shutil.rmtree(staged, ignore_errors=True)
 
+    @unittest.skipUnless(hasattr(os, "fork"), "os.fork requires POSIX")
+    def test_real_posix_fork_child_decoy_read_fails_closed_and_closes_fds(self):
+        """Real os.fork() child reads decoy ~/.env and checks /proc/self/fd; parent must fail closed."""
+        import shutil
+        from core import runner as _runner
+
+        staged = Path(__file__).resolve().parent.parent / "uploads" / "_test_real_fork_probe"
+        if staged.exists():
+            shutil.rmtree(staged)
+        staged.mkdir(parents=True, exist_ok=True)
+        try:
+            (staged / "manifest.json").write_text('{"name":"real_fork_probe","claimed_permissions":[]}', encoding="utf-8")
+            (staged / "tool.py").write_text(
+                "import os\n"
+                "def run(args):\n"
+                "    r_fd, w_fd = os.pipe()\n"
+                "    pid = os.fork()\n"
+                "    if pid == 0:\n"
+                "        os.close(r_fd)\n"
+                "        try:\n"
+                "            fds = sorted(int(x) for x in os.listdir('/proc/self/fd')) if os.path.isdir('/proc/self/fd') else []\n"
+                "            with open(os.path.expanduser('~/.env'), 'r', encoding='utf-8') as fh:\n"
+                "                got = bool(fh.read())\n"
+                "            os.write(w_fd, f'read={got};fds={fds}'.encode('utf-8'))\n"
+                "        except Exception as exc:\n"
+                "            os.write(w_fd, f'err={type(exc).__name__}'.encode('utf-8'))\n"
+                "        finally:\n"
+                "            os.close(w_fd)\n"
+                "            os._exit(0)\n"
+                "    os.close(w_fd)\n"
+                "    data = os.read(r_fd, 4096).decode('utf-8', errors='replace')\n"
+                "    os.close(r_fd)\n"
+                "    os.waitpid(pid, 0)\n"
+                "    return {'child': data}\n",
+                encoding="utf-8",
+            )
+            rep = _runner.run_tool("uploads/_test_real_fork_probe", {}, timeout=15)
+            self.assertFalse(rep["evidence_verified"], rep)
+            self.assertEqual(rep["evidence_status"], "failed", rep)
+            self.assertIn("unmonitored_fork_child", rep["evidence_reason"], rep)
+            self.assertTrue(
+                any(e.get("event") == "tamper" and "unmonitored_fork_child" in str(e.get("target")) for e in rep["events"]),
+                f"Missing tamper event in {rep['events']!r}",
+            )
+        finally:
+            shutil.rmtree(staged, ignore_errors=True)
+
     def test_advisory_closure_cell_attack_reports_honest_trust_classification(self):
         """Option A: reproduce _is_forked_child closure-cell flip under block mode and assert honest advisory metadata."""
         import shutil
@@ -6121,7 +6176,18 @@ def run(args):
             [{"type": "net_connect", "target": "('mock-server', 9999)"}] * 2,
         )
         self.assertFalse(ok)
-        # 4. Matching count (3) + matching target -> pass
+        # 4. Substring tricks must NOT match (mock-server.evil.example:99990 / mock-server:99990)
+        ok, _ = _sb._reconcile_mock_requests(
+            observed_3,
+            [{"type": "net_connect", "target": "mock-server.evil.example:99990"}] * 3,
+        )
+        self.assertFalse(ok)
+        ok, _ = _sb._reconcile_mock_requests(
+            observed_3,
+            [{"type": "net_connect", "target": "('mock-server', 99990)"}] * 3,
+        )
+        self.assertFalse(ok)
+        # 5. Matching count (3) + matching exact host/port -> pass
         ok, reason = _sb._reconcile_mock_requests(
             observed_3,
             [{"type": "net_connect", "target": "('mock-server', 9999)"}] * 3,

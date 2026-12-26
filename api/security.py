@@ -163,13 +163,13 @@ def validate_deployment_config() -> dict[str, object]:
                 if any(ch in h for ch in ("@", "?", "#", "/", "\\")) or "://" in h or any(c.isspace() for c in h):
                     errors.append(f"MIRAGE_ALLOWED_HOSTS contains invalid host: {h!r}")
                     break
-                ph = urlparse(f"https://{h}")
                 try:
+                    ph = urlparse(f"https://{h}")
                     h_port = ph.port
+                    h_name = ph.hostname or ""
                 except ValueError:
-                    errors.append(f"MIRAGE_ALLOWED_HOSTS contains invalid port: {h!r}")
+                    errors.append(f"MIRAGE_ALLOWED_HOSTS contains invalid host or port: {h!r}")
                     break
-                h_name = ph.hostname or ""
                 if (
                     not h_name
                     or h_name.endswith(".")
@@ -565,6 +565,7 @@ def issue_token(
     scopes: Iterable[str],
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     tenant: str | None = None,
+    _allow_legacy_tenant: bool = False,
 ) -> str:
     """Issue a signed, expiring scoped bearer token with optional explicit tenant claim."""
     valid_scopes = validate_scopes(scopes)
@@ -579,7 +580,7 @@ def issue_token(
         "exp": now + int(ttl_seconds),
     }
     if tenant is not None:
-        payload["tenant"] = validate_tenant_id(tenant)
+        payload["tenant"] = str(tenant) if _allow_legacy_tenant else validate_tenant_id(tenant)
     return f"mirage_tok.{_sign_payload(payload)}"
 
 
@@ -726,13 +727,20 @@ def provision_operator_token(
     token_file: Path | str | None = None,
     overwrite: bool = False,
     tenant: str | None = None,
+    _allow_legacy_tenant: bool = False,
 ) -> dict:
     """Provision a scoped, expiring operator token into a 0600 file (race-safe)."""
     valid_scopes = validate_scopes(scopes)
     from core import secrets_store
     path = _operator_token_path(token_file)
     secrets_store.ensure_private_dir(path.parent)
-    tok = issue_token("operator", valid_scopes, ttl_seconds=ttl_seconds, tenant=tenant)
+    tok = issue_token(
+        "operator",
+        valid_scopes,
+        ttl_seconds=ttl_seconds,
+        tenant=tenant,
+        _allow_legacy_tenant=_allow_legacy_tenant,
+    )
     info = verify_bearer_token(tok)
     if info is None:
         raise RevocationStoreError("cannot verify newly provisioned token; revocation store may be corrupted")
@@ -744,7 +752,7 @@ def provision_operator_token(
         "exp": info["exp"],
     }
     if tenant is not None:
-        record["tenant"] = validate_tenant_id(tenant)
+        record["tenant"] = str(tenant) if _allow_legacy_tenant else validate_tenant_id(tenant)
     raw = json.dumps(record, indent=2) + "\n"
 
     lock_path = path.parent / f".{path.name}.lock"
@@ -800,16 +808,20 @@ def rotate_operator_token(
 ) -> dict:
     """Revoke any existing file-backed operator token and atomically issue a new one."""
     eff_tenant = tenant
+    legacy_preserve = False
     if eff_tenant is None:
         existing = load_operator_token_file(token_file)
         if existing and existing.get("tenant"):
             eff_tenant = str(existing["tenant"])
+            # Grandfather pre-validation legacy tenant IDs (e.g., 'h-abc123') during rotate.
+            legacy_preserve = True
     return provision_operator_token(
         scopes=scopes,
         ttl_seconds=ttl_seconds,
         token_file=token_file,
         overwrite=True,
         tenant=eff_tenant,
+        _allow_legacy_tenant=legacy_preserve,
     )
 
 

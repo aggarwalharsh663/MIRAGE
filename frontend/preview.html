@@ -180,7 +180,7 @@ h1.hd,h2.hd{font-size:clamp(20px,3.2vw,36px);line-height:1.12;margin:10px 0 0;le
 <div class="ba"><div><span class="lbl mu">BEFORE</span><b class="ro" id="bN">—</b></div><span class="ar">→</span><div id="after" style="opacity:.3"><span class="lbl mu">AFTER</span><b class="tl" id="aN">—</b></div></div></div></div></div>
 </section>
 <footer class="foot rv" style="--d:.3s"><span>TEAM MOSAC · MIRAGE · UDGAM 2027 · IIT JAMMU</span></footer>
-<p class="note">Live prototype with fake credentials only. First run is monitor-only — MIRAGE is not an OS-level sandbox, and a zero score does not prove safety. Blocking runs in local mode; Docker mode isolates and logs. Score rule: 70 × over-granted ÷ granted, plus 30 if the tool touched anything it did not need.</p>
+<p class="note" id="trustNote">Live prototype with fake credentials only. First run is monitor-only — MIRAGE is not an OS-level sandbox, and a zero score does not prove safety. Blocking runs in local mode (advisory_in_process: not tamper-proof against hostile same-process Python); Docker mode isolates and logs. Score rule: 70 × over-granted ÷ granted, plus 30 if the tool touched anything it did not need.</p>
 </div></main>
 <script>
 const $=id=>document.getElementById(id),reduce=matchMedia("(prefers-reduced-motion: reduce)").matches;

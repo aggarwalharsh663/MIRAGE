@@ -199,6 +199,40 @@ def _parse_mock_logs(raw_logs: str) -> list[dict[str, Any]]:
     return requests_received
 
 
+def _parse_net_target(raw_target: str) -> tuple[str | None, int | None]:
+    """Extract an exact (host, port) from common net_connect target representations."""
+    import ast
+    import re as _re
+    from urllib.parse import urlparse as _urlparse
+
+    s = str(raw_target or "").strip()
+    if not s:
+        return None, None
+    # Tuple repr: ('mock-server', 9999) or ('127.0.0.1', 9999, ...)
+    if s.startswith("(") and s.endswith(")"):
+        try:
+            val = ast.literal_eval(s)
+            if isinstance(val, tuple) and len(val) >= 2 and isinstance(val[0], str) and isinstance(val[1], int):
+                return val[0].lower(), int(val[1])
+        except (ValueError, SyntaxError):
+            pass
+    # URL form: http://mock-server:9999/path
+    if "://" in s:
+        try:
+            pu = _urlparse(s)
+            return (pu.hostname.lower() if pu.hostname else None), pu.port
+        except ValueError:
+            return None, None
+    # Exact host:port form (rejects trailing digits like mock-server:99990)
+    m = _re.fullmatch(r"(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+):(\d{1,5})", s)
+    if m:
+        h = m.group(1).strip("[]").lower()
+        p = int(m.group(2))
+        if 1 <= p <= 65535:
+            return h, p
+    return None, None
+
+
 def _reconcile_mock_requests(
     mock_requests: list[dict[str, Any]],
     events: list[dict[str, Any]],
@@ -207,19 +241,19 @@ def _reconcile_mock_requests(
 ) -> tuple[bool, str]:
     """Reconcile host-observed mock-server requests against container-reported net_connect events.
 
-    Counts only ``net_connect`` events whose target matches the mock-server host/port
-    (rejecting generic or wrong-target forged events). Returns ``(ok, reason)``.
+    Uses exact parsed (host, port) equality so substring tricks like
+    ``mock-server.evil.example:99990`` never match. Returns ``(ok, reason)``.
     """
     if not mock_requests:
         return True, "no_mock_requests"
     host_l = expected_host.lower()
-    port_s = str(int(expected_port))
+    port_i = int(expected_port)
     matched = 0
     for ev in events:
         if not isinstance(ev, dict) or ev.get("type") != "net_connect":
             continue
-        tgt = str(ev.get("target", "")).lower()
-        if host_l in tgt and port_s in tgt:
+        ev_host, ev_port = _parse_net_target(ev.get("target", ""))
+        if ev_host == host_l and ev_port == port_i:
             matched += 1
     if matched < len(mock_requests):
         return False, f"mock_request_event_mismatch:observed={len(mock_requests)}:reported={matched}"
