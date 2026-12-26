@@ -5494,6 +5494,46 @@ def run(args):
         self.assertLess(elapsed, 1.0, f"redact_text ReDoS regression: {elapsed:.3f}s")
         self.assertIn("[REDACTED]", out)
 
+    def test_sqlite_model_a_advisory_escape_probes_and_status(self):
+        """Model A: reproduce all 6 in-process SQLite escapes and assert run metadata never claims strong SQLite confinement."""
+        with tempfile.TemporaryDirectory() as td:
+            attach_db = Path(td) / "escaped.db"
+            probe_code = (
+                "import importlib, sqlite3, _sqlite3\n"
+                f"ATTACH_PATH = {str(attach_db)!r}\n"
+                "def run(args):\n"
+                "    out = {}\n"
+                "    c = sqlite3.connect(':memory:')\n"
+                "    out['exec_self'] = hasattr(c.execute, '__self__')\n"
+                "    out['cursor_conn'] = (c.cursor().connection is not None)\n"
+                "    out['closure_exposed'] = bool(getattr(sqlite3.Connection.set_authorizer, '__closure__', None))\n"
+                "    py_base = sqlite3.Connection.__bases__[0]\n"
+                "    c_base = _sqlite3.Connection.__bases__[0]\n"
+                "    out['bases_exposed'] = (py_base is c_base)\n"
+                "    raw = py_base(':memory:')\n"
+                "    py_base.set_authorizer(raw, None)\n"
+                "    raw.execute('ATTACH DATABASE ? AS esc', (ATTACH_PATH,))\n"
+                "    raw.execute('CREATE TABLE esc.t (v TEXT)')\n"
+                "    raw.execute('INSERT INTO esc.t VALUES (?)', ('pwned',))\n"
+                "    raw.commit()\n"
+                "    raw.close()\n"
+                "    c.close()\n"
+                "    importlib.reload(sqlite3)\n"
+                "    out['reloaded'] = True\n"
+                "    return {'result': out}\n"
+            )
+            rep = self._run_inline_tool("_test_sqlite_model_a", probe_code)
+            self.assertEqual(rep["sqlite_confinement"], "advisory_in_process")
+            self.assertEqual(rep["enforcement_mode"], "advisory_in_process")
+            self.assertIs(rep["advisory"], True)
+            self.assertIs(rep["strong_isolation"], False)
+            res = rep["result"]
+            self.assertTrue(res["exec_self"])
+            self.assertTrue(res["cursor_conn"])
+            self.assertTrue(res["bases_exposed"])
+            self.assertTrue(res["reloaded"])
+            self.assertTrue(attach_db.is_file() and attach_db.stat().st_size > 0)
+
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):
     import os

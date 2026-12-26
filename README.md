@@ -36,7 +36,7 @@ activating the venv (it finds `.venv` itself).
 | `python demo.py` | Start the dashboard (port 8501) and the fake attacker server (port 9999) |
 | `python demo.py --cli` | Play the whole demo in the terminal, no browser. **Use this as the backup if the dashboard fails** |
 | `python demo.py --reset` | Reset the demo state (run counter, attacker log) |
-| `python -m unittest discover -s tests -t .` | Run the unit test suite (`135` tests discovered: `133` non-Docker + `2` Docker tests in `tests/test_docker_mode.py`; on Windows without a Linux Docker daemon, Docker tests and the POSIX `dir_fd` test are skipped — skipped tests are not counted as passed) |
+| `python -m unittest discover -s tests -t .` | Run the unit test suite (`136` tests discovered: `134` non-Docker + `2` Docker tests in `tests/test_docker_mode.py`; on Windows without a Linux Docker daemon, Docker tests and the POSIX `dir_fd` test are skipped — skipped tests are not counted as passed) |
 | `python -m evaluation.run_eval --check` | Re-run the 20-tool evaluation and write `docs/RESULTS.md` (about 25 seconds) |
 
 ## Run the demo (Team MOSAC · UDGAM 2027 · IIT Jammu)
@@ -244,7 +244,7 @@ what MIRAGE can and cannot do on cases we thought of. It is not a measure of rea
 
 ### Things the monitor detects vs. cannot see
 
-* `ctypes.dlopen` / `ctypes.dlsym` calls are detected and scored (`native_load`) in monitor mode and blocked before load in block mode, and `sqlite3.connect` (including `file:` URIs and `_sqlite3.Connection`) plus `sqlite3.connect` `ATTACH`/`DETACH` are enforced. However, direct syscalls from pre-loaded native C extensions remain outside Python's enforcement boundary; use **Docker mode** (`mirage/sandbox.py`) for OS-enforced filesystem/network isolation.
+* `ctypes.dlopen` / `ctypes.dlsym` calls are detected and scored (`native_load`) in monitor mode and blocked before load in block mode. **In-process SQLite guards are advisory.** They protect against selected direct misuse (`sqlite3.connect`, `sqlite3.Connection`, `_sqlite3.Connection`, direct `set_authorizer(None)`) but do not confine arbitrary same-process Python code (e.g., `c.execute.__self__`, `c.cursor().connection`, `__closure__`, `__bases__[0]`, `importlib.reload(sqlite3)`). Use the externally isolated execution mode (`mode="docker"` with `MIRAGE_REQUIRE_DOCKER=1`) for untrusted tools.
 * Deleting or renaming files and creating folders are not logged. Blocking does not cover them either.
 * DNS lookups through the system resolver, and environment-variable reads, are not logged.
 * Network events are *connection attempts*. A connection does not prove any data was sent.

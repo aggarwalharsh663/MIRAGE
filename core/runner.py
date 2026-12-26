@@ -697,6 +697,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         "containment_mode": containment_mode,
         "containment_guarantee": containment_guarantee,
         "enforcement_mode": "advisory_in_process",
+        "sqlite_confinement": "advisory_in_process",
         "advisory": True,
         "strong_isolation": False,
     }

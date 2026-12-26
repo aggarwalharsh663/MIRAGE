@@ -466,10 +466,12 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
             raise PermissionError("MIRAGE blocked sqlite3 authorizer removal or replacement")
 
         def _wrap_sqlite_conn(raw_conn):
-            """Closure-backed proxy (no `_conn` attribute exposed on self).
+            """Model A (advisory): closure-backed proxy blocking direct set_authorizer(None).
 
-            NOTE: Advisory in-process control only; same-process code using gc/closures or
-            native ctypes/C extensions requires Docker mode for OS-level isolation.
+            In-process SQLite guards are advisory. They protect against selected direct misuse
+            but do not confine arbitrary same-process Python code (e.g., execute.__self__,
+            cursor().connection, __closure__, __bases__[0], or importlib.reload(sqlite3)).
+            Use externally isolated Docker mode (MIRAGE_REQUIRE_DOCKER=1) for untrusted tools.
             """
             class _GuardedSQLiteConnection:
                 def set_authorizer(self, callback):
