@@ -94,35 +94,85 @@ def validate_deployment_config() -> dict[str, object]:
     profile = deployment_profile()
     if profile == "local":
         return {"profile": profile, "strict": False, "warnings": []}
-    missing: list[str] = []
-    if len(os.getenv("MIRAGE_SESSION_SECRET", "")) < 32:
-        missing.append("MIRAGE_SESSION_SECRET (must be >= 32 chars)")
-    if len(os.getenv("MIRAGE_DB_KEY", "")) < 32 and not os.getenv("MIRAGE_DB_KEY_FILE", "").strip():
-        missing.append("MIRAGE_DB_KEY (>= 32 chars) or MIRAGE_DB_KEY_FILE")
-    if not os.getenv("MIRAGE_REDIS_URL", "").strip():
-        missing.append("MIRAGE_REDIS_URL (distributed rate limiting required)")
+    errors: list[str] = []
+
+    sess_secret = os.getenv("MIRAGE_SESSION_SECRET", "")
+    if len(sess_secret) < 32:
+        errors.append("MIRAGE_SESSION_SECRET (must be >= 32 chars)")
+    elif len(set(sess_secret)) < 8:
+        errors.append("MIRAGE_SESSION_SECRET (too low entropy / repeated characters)")
+
+    db_key = os.getenv("MIRAGE_DB_KEY", "")
+    db_key_file = os.getenv("MIRAGE_DB_KEY_FILE", "").strip()
+    if db_key:
+        if len(db_key) < 32:
+            errors.append("MIRAGE_DB_KEY (must be >= 32 chars)")
+        elif len(set(db_key)) < 8:
+            errors.append("MIRAGE_DB_KEY (too low entropy / repeated characters)")
+        if sess_secret and hmac.compare_digest(sess_secret, db_key):
+            errors.append("MIRAGE_DB_KEY must differ from MIRAGE_SESSION_SECRET")
+    elif db_key_file:
+        from core import secrets_store
+        kp = Path(db_key_file)
+        if not kp.is_file():
+            errors.append(f"MIRAGE_DB_KEY_FILE does not exist: {db_key_file!r}")
+        else:
+            try:
+                secrets_store.validate_secret_file(kp)
+            except Exception as exc:
+                errors.append(f"MIRAGE_DB_KEY_FILE invalid: {type(exc).__name__}")
+    else:
+        errors.append("MIRAGE_DB_KEY (>= 32 chars) or MIRAGE_DB_KEY_FILE")
+
+    redis_url = os.getenv("MIRAGE_REDIS_URL", "").strip()
+    if not redis_url:
+        errors.append("MIRAGE_REDIS_URL (distributed rate limiting required)")
+    else:
+        parsed_redis = urlparse(redis_url)
+        if parsed_redis.scheme not in ("redis", "rediss") or not parsed_redis.hostname:
+            errors.append("MIRAGE_REDIS_URL must be a valid redis:// or rediss:// URL with hostname")
+
     if os.getenv("MIRAGE_COOKIE_SECURE", "").strip() != "1":
-        missing.append("MIRAGE_COOKIE_SECURE=1 (HTTPS-only cookies required)")
-    if not os.getenv("MIRAGE_ALLOWED_HOSTS", "").strip():
-        missing.append("MIRAGE_ALLOWED_HOSTS (explicit host allowlist required)")
-    if not os.getenv("MIRAGE_ALLOWED_ORIGINS", "").strip():
-        missing.append("MIRAGE_ALLOWED_ORIGINS (explicit origin allowlist required)")
-    if missing:
+        errors.append("MIRAGE_COOKIE_SECURE=1 (HTTPS-only cookies required)")
+
+    raw_hosts = os.getenv("MIRAGE_ALLOWED_HOSTS", "").strip()
+    if not raw_hosts:
+        errors.append("MIRAGE_ALLOWED_HOSTS (explicit host allowlist required)")
+    else:
+        hosts = [h.strip() for h in raw_hosts.split(",") if h.strip()]
+        if not hosts or any("*" in h for h in hosts):
+            errors.append("MIRAGE_ALLOWED_HOSTS must not contain wildcards ('*')")
+
+    raw_origins = os.getenv("MIRAGE_ALLOWED_ORIGINS", "").strip()
+    if not raw_origins:
+        errors.append("MIRAGE_ALLOWED_ORIGINS (explicit origin allowlist required)")
+    else:
+        origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
+        if not origins or any("*" in o for o in origins):
+            errors.append("MIRAGE_ALLOWED_ORIGINS must not contain wildcards ('*')")
+        else:
+            for o in origins:
+                po = urlparse(o)
+                if po.scheme not in ("http", "https") or not po.hostname:
+                    errors.append(f"MIRAGE_ALLOWED_ORIGINS contains invalid origin: {o!r}")
+                    break
+
+    if errors:
         raise RuntimeError(
             f"MIRAGE_DEPLOYMENT_PROFILE={profile!r} failed security preflight checks: "
-            + "; ".join(missing)
+            + "; ".join(errors)
         )
     return {"profile": profile, "strict": True, "warnings": []}
 
 
 def principal_tenant(principal: dict | None) -> str:
-    """Derive a validated tenant ID from the authenticated principal."""
+    """Derive a collision-free validated tenant ID from the authenticated principal."""
     if not isinstance(principal, dict):
         return "default"
     raw = str(principal.get("tenant") or principal.get("sub") or "default").strip()
-    if _TENANT_ID_RE.match(raw):
+    if _TENANT_ID_RE.match(raw) and not raw.startswith("h-"):
         return raw
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    return "h-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:22]
 
 
 def _session_secret_path() -> Path:
@@ -441,8 +491,13 @@ def revoke_token(jti: str | None, exp: float | None = None) -> None:
     _mutate_revocations("jti", jti, exp=ttl_exp)
 
 
-def issue_token(sub: str, scopes: Iterable[str], ttl_seconds: int = DEFAULT_TTL_SECONDS) -> str:
-    """Issue a signed, expiring scoped bearer token."""
+def issue_token(
+    sub: str,
+    scopes: Iterable[str],
+    ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    tenant: str | None = None,
+) -> str:
+    """Issue a signed, expiring scoped bearer token with optional explicit tenant claim."""
     valid_scopes = validate_scopes(scopes)
     now_f = time.time()
     now = int(now_f)
@@ -454,6 +509,8 @@ def issue_token(sub: str, scopes: Iterable[str], ttl_seconds: int = DEFAULT_TTL_
         "iat": round(now_f, 6),
         "exp": now + int(ttl_seconds),
     }
+    if tenant is not None and str(tenant).strip():
+        payload["tenant"] = str(tenant).strip()
     return f"mirage_tok.{_sign_payload(payload)}"
 
 

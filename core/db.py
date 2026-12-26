@@ -38,7 +38,12 @@ class DatabaseCryptoError(RuntimeError):
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tools (
-    id INTEGER PRIMARY KEY, path TEXT UNIQUE, manifest TEXT, tenant_id TEXT NOT NULL DEFAULT 'default');
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL,
+    manifest TEXT,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    UNIQUE(path, tenant_id)
+);
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY, tool_id INTEGER REFERENCES tools(id),
     created TEXT, args TEXT, result TEXT, error TEXT, tenant_id TEXT NOT NULL DEFAULT 'default');
@@ -283,10 +288,11 @@ def save_tool(path, manifest, tenant_id: str | None = None):
     man_json = json.dumps(safe_manifest)
     eff_tenant = (tenant_id or "default").strip() or "default"
     with connect() as con:
-        existing = con.execute("SELECT id, tenant_id FROM tools WHERE path = ?", (path,)).fetchone()
+        existing = con.execute(
+            "SELECT id FROM tools WHERE path = ? AND tenant_id = ?",
+            (path, eff_tenant),
+        ).fetchone()
         if existing:
-            if existing["tenant_id"] != eff_tenant:
-                raise PermissionError(f"Tool path {path!r} is owned by a different tenant")
             tool_id = existing["id"]
         else:
             tool_id = con.execute(
@@ -316,6 +322,11 @@ def save_run(tool_id, args, report, tenant_id: str | None = None):
     safe_error = redact.redact_text(str(report["error"])) if report.get("error") else None
     eff_tenant = (tenant_id or "default").strip() or "default"
     with connect() as con:
+        tool_row = con.execute("SELECT tenant_id FROM tools WHERE id = ?", (tool_id,)).fetchone()
+        if not tool_row:
+            raise LookupError(f"Unknown tool_id: {tool_id}")
+        if tool_row["tenant_id"] != eff_tenant:
+            raise PermissionError(f"tool_id {tool_id} is owned by a different tenant")
         run_id = con.execute(
             "INSERT INTO runs (tool_id, created, args, result, error, tenant_id) VALUES (?, ?, NULL, NULL, NULL, ?)",
             (tool_id, datetime.now().isoformat(), eff_tenant),

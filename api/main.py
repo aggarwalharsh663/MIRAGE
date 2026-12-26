@@ -608,6 +608,12 @@ def api_monitor(body: MonitorIn, request: Request):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
+    from core.runner import enforce_local_allowed
+    try:
+        enforce_local_allowed(body.tool_dir, untrusted=False)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+
     target_run_id = None
     with _state_lock:
         if body.block:
@@ -623,11 +629,6 @@ def api_monitor(body: MonitorIn, request: Request):
                 _restore_counter(rec["counter_before"])
         counter_before = _read_counter()
 
-    from core.runner import enforce_local_allowed
-    try:
-        enforce_local_allowed(body.tool_dir, untrusted=False)
-    except PermissionError as exc:
-        raise HTTPException(403, str(exc)) from exc
     run = run_tool(body.tool_dir, body.args)
     analysis = analyzer.analyze(manifest, body.tool_dir, run["events"])
 

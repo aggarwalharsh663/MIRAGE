@@ -221,7 +221,8 @@ def _read_events_safe(
 
     if not filename or "/" in filename or "\\" in filename or filename in (".", "..") or "\x00" in filename:
         raise ValueError(f"invalid output filename: {filename!r}")
-    fd = safe_fs.open_beneath_nofollow(out_dir, filename, os.O_RDONLY)
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = safe_fs.open_beneath_nofollow(out_dir, filename, open_flags)
     try:
         st = os.fstat(fd)
         if not _stat.S_ISREG(st.st_mode):

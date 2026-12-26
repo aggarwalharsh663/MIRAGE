@@ -16,6 +16,7 @@ _SYSTEM_SECRET_ENV_VARS = (
     "MIRAGE_EVIDENCE_KEY",
     "MIRAGE_DB_KEY",
     "MIRAGE_LAUNCH_TOKEN",
+    "DATABASE_URL",
 )
 
 _NON_SECRET_ENV_KEYS = frozenset({
@@ -40,7 +41,7 @@ _NON_SECRET_ENV_KEYS = frozenset({
 })
 
 _SENSITIVE_ENV_NAME_RE = re.compile(
-    r"(?:KEY|SECRET|TOKEN|PASS|PWD|AUTH|CRED|PRIVATE|COOKIE|SESSION|DSN)",
+    r"(?:KEY|SECRET|TOKEN|PASS|PWD|AUTH|CRED|PRIVATE|COOKIE|SESSION|DSN|DATABASE_URL|DB_URL)",
     re.I,
 )
 
@@ -63,11 +64,11 @@ SENSITIVE_FIELD_REGISTRY: dict[str, tuple[str, ...]] = {
         "reset_token", "verification_token",
     ),
     "auth_headers": (
-        "authorization", "proxy_authorization", "cookie", "cookies", "set_cookie",
+        "authorization", "proxy_authorization", "cookie", "cookies", "cookie_value", "set_cookie",
         "www_authenticate",
     ),
     "private_and_signing_keys": (
-        "private_key", "signing_key", "encryption_key", "master_key", "secret_key",
+        "private_key", "signing_key", "encryption_key", "master_key", "secret_key", "auth_key",
         "ssh_key", "hmac_key", "jwt_secret", "webhook_secret", "shared_secret",
     ),
     "client_and_session_secrets": (
@@ -89,9 +90,9 @@ _SENSITIVE_FIELD_NAMES = frozenset(
 SENSITIVE_FIELD_RE = re.compile(
     r"^(?:.*_)?"
     r"(?:password|password_hash|passwd|pwd|passphrase|secret|token|api_key|apikey|access_key|"
-    r"access_key_id|secret_access_key|secret_key|auth_token|authorization|proxy_authorization|"
+    r"access_key_id|secret_access_key|secret_key|auth_key|auth_token|authorization|proxy_authorization|"
     r"credential|credentials|creds|private_key|signing_key|encryption_key|master_key|ssh_key|"
-    r"hmac_key|session|session_id|sid|cookie|cookies|set_cookie|www_authenticate|"
+    r"hmac_key|session|session_id|sid|cookie|cookies|cookie_value|set_cookie|www_authenticate|"
     r"connection_string|database_url|db_url|dsn|api_secret|pgpassword)"
     r"(?:_hash)?$"
 )
@@ -146,16 +147,17 @@ def collect_runtime_secrets(
 _TEXT_KEY_GROUP = (
     r"(?:[A-Za-z0-9_-]{0,32}(?:password(?:[_-]?hash)?|passwd|passphrase|secret|token|"
     r"api[_-]?key|apikey|access[_-]?key(?:[_-]?id)?|secret[_-]?access[_-]?key|"
-    r"secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|"
+    r"secret[_-]?key|auth[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|"
     r"master[_-]?key|ssh[_-]?key|hmac[_-]?key|auth[_-]?token|credential(?:s)?|"
     r"session(?:[_-]?id)?|connection[_-]?string|database[_-]?url|db[_-]?url)|"
     r"authorization|proxy[_-]?authorization|www[_-]?authenticate|x-api-key|"
-    r"x-auth-token|x-access-token|x-csrf-token|set[_-]?cookie|cookie(?:s)?|"
+    r"x-auth-token|x-access-token|x-csrf-token|set[_-]?cookie|cookie(?:_?value|s)?|"
     r"pwd|pgpassword|pg[_-]?dsn|dsn|creds|sid)"
 )
 
 _SECRET_PATTERNS = (
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}"), rf"\1{REDACTED}"),
+    (re.compile(r"(?i)(Token\s+)[A-Za-z0-9._~+/=-]{6,}"), rf"\1{REDACTED}"),
     (re.compile(r"(?i)(Basic\s+)[A-Za-z0-9+/=]{6,}"), rf"\1{REDACTED}"),
     (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@]+:)([^@\s/]+)(@)"), rf"\1{REDACTED}\3"),
     # Escaped JSON string: \"password\": \"my-secret\"

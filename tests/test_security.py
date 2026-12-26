@@ -5748,11 +5748,11 @@ def run(args):
             for req in ("MIRAGE_SESSION_SECRET", "MIRAGE_DB_KEY", "MIRAGE_REDIS_URL", "MIRAGE_COOKIE_SECURE=1", "MIRAGE_ALLOWED_HOSTS", "MIRAGE_ALLOWED_ORIGINS"):
                 self.assertIn(req, msg)
 
-        # Passes when all required controls are present
+        # Passes when all required controls are present and valid
         mt_env = {
             "MIRAGE_DEPLOYMENT_PROFILE": "multi-tenant",
-            "MIRAGE_SESSION_SECRET": "s" * 40,
-            "MIRAGE_DB_KEY": "k" * 40,
+            "MIRAGE_SESSION_SECRET": "sess-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+            "MIRAGE_DB_KEY": "dbky-1f2e3d4c5b6a7980a1b2c3d4e5f60718",
             "MIRAGE_REDIS_URL": "redis://127.0.0.1:6399/0",
             "MIRAGE_COOKIE_SECURE": "1",
             "MIRAGE_ALLOWED_HOSTS": "testserver",
@@ -5763,15 +5763,49 @@ def run(args):
             self.assertEqual(cfg["profile"], "multi-tenant")
             self.assertTrue(cfg["strict"])
 
-        # 2. Tenant isolation in core/db.py (zero cross-tenant reads/writes/IDOR)
+        # Preflight rejects garbage URL, wildcards, identical/low-entropy secrets, and missing key file
+        bad_cases = [
+            {"MIRAGE_REDIS_URL": "not-a-url"},
+            {"MIRAGE_ALLOWED_HOSTS": "*"},
+            {"MIRAGE_ALLOWED_ORIGINS": "*"},
+            {"MIRAGE_ALLOWED_ORIGINS": "ftp://example.com"},
+            {"MIRAGE_SESSION_SECRET": "a" * 32},
+            {"MIRAGE_DB_KEY": mt_env["MIRAGE_SESSION_SECRET"]},
+            {"MIRAGE_DB_KEY": "", "MIRAGE_DB_KEY_FILE": "/nonexistent/mirage_db_key"},
+        ]
+        for bad_override in bad_cases:
+            with mock.patch.dict(os.environ, {**mt_env, **bad_override}, clear=False):
+                with self.assertRaises(RuntimeError, msg=f"Should reject {bad_override!r}"):
+                    api_sec.validate_deployment_config()
+
+        # Collision-free principal_tenant and explicit tenant claim in issue_token
+        import hashlib
+        h_ab = hashlib.sha256(b"a b").hexdigest()[:22]
+        self.assertNotEqual(api_sec.principal_tenant({"sub": "a b"}), api_sec.principal_tenant({"sub": f"h-{h_ab}"}))
+        with tempfile.TemporaryDirectory() as td_tok:
+            with mock.patch.dict(os.environ, {**mt_env, "MIRAGE_SECRETS_DIR": str(Path(td_tok) / "secrets")}, clear=False):
+                tok_t = api_sec.issue_token(sub="shared-svc", scopes=["read"], tenant="acme-corp")
+                self.assertEqual(api_sec.verify_bearer_token(tok_t)["tenant"], "acme-corp")
+
+        # Redaction covers authKey, cookieValue, Authorization: Token, and DATABASE_URL
+        from core import redact as _redact
+        self.assertNotIn("SUPERSECRET123", _redact.redact_value({"authKey": "SUPERSECRET123", "cookieValue": "COOKIESEC456"})["authKey"])
+        self.assertNotIn("COOKIESEC456", _redact.redact_value({"cookieValue": "COOKIESEC456"})["cookieValue"])
+        self.assertNotIn("tok_secret_789", _redact.redact_text("Authorization: Token tok_secret_789"))
+        with mock.patch.dict(os.environ, {"DATABASE_URL": "postgres://u:dbpass999@host/db"}, clear=False):
+            self.assertIn("postgres://u:dbpass999@host/db", _redact.collect_runtime_secrets())
+
+        # 2. Tenant isolation in core/db.py (per-tenant path uniqueness + zero cross-tenant reads/writes/IDOR)
         with tempfile.TemporaryDirectory() as td:
             db_path = Path(td) / "mt.db"
-            with mock.patch.object(_db, "DB_PATH", db_path), mock.patch.dict(os.environ, {"MIRAGE_DB_KEY": "k" * 40}, clear=False):
+            with mock.patch.object(_db, "DB_PATH", db_path), mock.patch.dict(os.environ, {"MIRAGE_DB_KEY": mt_env["MIRAGE_DB_KEY"]}, clear=False):
                 tid_a = _db.save_tool("tools/calculator", {"name": "calc"}, tenant_id="tenant-a")
-                with self.assertRaises(PermissionError):
-                    _db.save_tool("tools/calculator", {"name": "hijack"}, tenant_id="tenant-b")
+                tid_b = _db.save_tool("tools/calculator", {"name": "calc-b"}, tenant_id="tenant-b")
+                self.assertNotEqual(tid_a, tid_b)
                 self.assertIsNotNone(_db.get_tool(tid_a, tenant_id="tenant-a"))
                 self.assertIsNone(_db.get_tool(tid_a, tenant_id="tenant-b"))
+                with self.assertRaises(PermissionError):
+                    _db.save_run(tid_a, {}, {"result": 1, "error": None, "events": []}, tenant_id="tenant-b")
                 run_a = _db.save_run(
                     tid_a, {"expr": "1+1"},
                     {"result": 2, "error": None, "events": [{"time": "2026-01-01T00:00:00", "event": "file_open", "target": "secret_note", "decoy": False, "blocked": False}]},
