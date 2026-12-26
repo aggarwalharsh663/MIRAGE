@@ -353,7 +353,7 @@ class SecurityTests(unittest.TestCase):
         # Legitimate same-origin POST with valid CSRF token succeeds
         ok = client.post("/api/reset", json={}, headers={"X-CSRF-Token": csrf, "Origin": "http://127.0.0.1:8000"})
         self.assertEqual(ok.status_code, 200)
-        self.assertIsNone(counter.read_text(encoding="utf-8").strip() or None) if counter.exists() else None
+        self._assert_counter_reset(counter)
 
     def test_narrow_tool_allowlist_and_direct_backend_checks(self):
         client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
@@ -385,6 +385,13 @@ class SecurityTests(unittest.TestCase):
             access_audit.audit_tool("../../outside", {}, mode="local")
         with self.assertRaises(ValueError):
             hunter.hunt("../../outside", {})
+
+    def _assert_counter_reset(self, counter_path: Path) -> None:
+        """Assert a counter file is reset: either absent or empty (truncated in place)."""
+        if not counter_path.exists():
+            return
+        raw = counter_path.read_text(encoding="utf-8")
+        self.assertEqual(raw, "", f"Expected reset counter file to be empty, got {raw!r}")
 
     def _run_inline_tool(self, name, code, *, policy_obj=None, extra_env=None, clean_env=True):
         folder = config.BASE_DIR / "uploads" / name
@@ -1215,7 +1222,7 @@ class SecurityTests(unittest.TestCase):
             headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": csrf2},
         )
         self.assertEqual(r_rst.status_code, 200)
-        self.assertIsNone(counter.read_text(encoding="utf-8").strip() or None) if counter.exists() else None
+        self._assert_counter_reset(counter)
 
         # 10. Logout revokes active session
         r_out = anon.post(
