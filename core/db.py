@@ -29,6 +29,7 @@ def _active_db_path() -> Path:
 
 _DB_KEY_LOCK = threading.Lock()
 _CACHED_DB_KEY: bytes | None = None
+_CACHED_DB_KEY_PATH: str = ""
 _ENC_V1_PREFIX = "enc:v1:"
 _ENC_PREFIX = "enc:v2:"
 
@@ -63,15 +64,21 @@ def _db_key_path() -> Path:
 
 
 def _db_key() -> bytes:
-    global _CACHED_DB_KEY
-    raw = os.getenv("MIRAGE_DB_KEY", "") or os.getenv("MIRAGE_SESSION_SECRET", "")
-    if raw:
-        return hashlib.sha256(raw.encode("utf-8")).digest()
+    global _CACHED_DB_KEY, _CACHED_DB_KEY_PATH
+    env_db_key = os.getenv("MIRAGE_DB_KEY", "")
+    if env_db_key:
+        return hashlib.sha256(env_db_key.encode("utf-8")).digest()
+    env_key_file = os.getenv("MIRAGE_DB_KEY_FILE", "").strip()
+    if not env_key_file:
+        env_sess = os.getenv("MIRAGE_SESSION_SECRET", "")
+        if env_sess:
+            return hashlib.sha256(env_sess.encode("utf-8")).digest()
     with _DB_KEY_LOCK:
-        if _CACHED_DB_KEY is not None:
-            return _CACHED_DB_KEY
         from core import secrets_store
         key_path = _db_key_path()
+        kp_str = str(key_path)
+        if _CACHED_DB_KEY is not None and (not _CACHED_DB_KEY_PATH or _CACHED_DB_KEY_PATH == kp_str):
+            return _CACHED_DB_KEY
         secrets_store.ensure_private_dir(key_path.parent)
         secrets_store.validate_secret_file(key_path)
         dbp = _active_db_path()
@@ -97,9 +104,10 @@ def _db_key() -> bytes:
                 pass
         try:
             _CACHED_DB_KEY = secrets_store.load_or_create_hex_key(key_path, min_bytes=32)
+            _CACHED_DB_KEY_PATH = kp_str
+            return _CACHED_DB_KEY
         except Exception as exc:
             raise DatabaseCryptoError(str(exc)) from exc
-        return _CACHED_DB_KEY
 
 
 def _aad(table: str, record_id: int | str, field: str) -> bytes:
@@ -154,6 +162,44 @@ def _harden_db_permissions(dbp: Path) -> None:
                 pass
 
 
+def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
+    """Rebuild legacy tools table if it still enforces global UNIQUE(path) instead of UNIQUE(path, tenant_id)."""
+    has_single_path_unique = False
+    for idx in con.execute("PRAGMA index_list(tools)").fetchall():
+        if not idx["unique"]:
+            continue
+        cols = [c["name"] for c in con.execute(f"PRAGMA index_info('{idx['name']}')").fetchall()]
+        if cols == ["path"]:
+            has_single_path_unique = True
+            break
+    if not has_single_path_unique:
+        return
+    con.execute("PRAGMA foreign_keys = OFF")
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute(
+            """CREATE TABLE tools_new (
+                id INTEGER PRIMARY KEY,
+                path TEXT NOT NULL,
+                manifest TEXT,
+                tenant_id TEXT NOT NULL DEFAULT 'default',
+                UNIQUE(path, tenant_id)
+            )"""
+        )
+        con.execute(
+            "INSERT INTO tools_new (id, path, manifest, tenant_id) "
+            "SELECT id, path, manifest, COALESCE(tenant_id, 'default') FROM tools"
+        )
+        con.execute("DROP TABLE tools")
+        con.execute("ALTER TABLE tools_new RENAME TO tools")
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    finally:
+        con.execute("PRAGMA foreign_keys = ON")
+
+
 @contextmanager
 def connect():
     dbp = _active_db_path()
@@ -172,6 +218,7 @@ def connect():
             con.execute("ALTER TABLE tools ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
         if "tenant_id" not in [c["name"] for c in con.execute("PRAGMA table_info(runs)")]:
             con.execute("ALTER TABLE runs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+        _migrate_tools_unique_constraint(con)
         con.execute("BEGIN IMMEDIATE")
         try:
             yield con

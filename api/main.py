@@ -769,6 +769,11 @@ def submit_tool(body: ToolIn, request: Request):
         tool_id = db.save_tool(path, manifest, tenant_id=tenant)
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
+    except Exception as exc:
+        import sqlite3 as _sqlite3
+        if isinstance(exc, _sqlite3.IntegrityError):
+            raise HTTPException(409, "Tool path conflict for tenant") from exc
+        raise
     return redact.sanitize_output({"tool_id": tool_id, "path": path, "manifest": manifest}, redact.collect_runtime_secrets(), redact_keys=True)
 
 
@@ -784,7 +789,12 @@ def create_run(body: RunIn, request: Request):
         report = run_tool(tool["path"], body.args)
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
-    run_id = db.save_run(tool["id"], body.args, report, tenant_id=tenant)
+    try:
+        run_id = db.save_run(tool["id"], body.args, report, tenant_id=tenant)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
     return redact.sanitize_output(db.get_run(run_id, tenant_id=tenant), redact.collect_runtime_secrets(), redact_keys=True)
 
 

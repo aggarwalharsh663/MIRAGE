@@ -119,6 +119,9 @@ def validate_deployment_config() -> dict[str, object]:
         else:
             try:
                 secrets_store.validate_secret_file(kp)
+                raw_file_key = secrets_store.load_or_create_hex_key(kp, min_bytes=32)
+                if sess_secret and hmac.compare_digest(raw_file_key, hashlib.sha256(sess_secret.encode("utf-8")).digest()):
+                    errors.append("MIRAGE_DB_KEY_FILE key must differ from sha256(MIRAGE_SESSION_SECRET)")
             except Exception as exc:
                 errors.append(f"MIRAGE_DB_KEY_FILE invalid: {type(exc).__name__}")
     else:
@@ -129,8 +132,16 @@ def validate_deployment_config() -> dict[str, object]:
         errors.append("MIRAGE_REDIS_URL (distributed rate limiting required)")
     else:
         parsed_redis = urlparse(redis_url)
-        if parsed_redis.scheme not in ("redis", "rediss") or not parsed_redis.hostname:
-            errors.append("MIRAGE_REDIS_URL must be a valid redis:// or rediss:// URL with hostname")
+        try:
+            redis_port = parsed_redis.port
+        except ValueError:
+            redis_port = -1
+        if (
+            parsed_redis.scheme not in ("redis", "rediss")
+            or not parsed_redis.hostname
+            or (redis_port is not None and not (1 <= redis_port <= 65535))
+        ):
+            errors.append("MIRAGE_REDIS_URL must be a valid redis:// or rediss:// URL with hostname and valid port")
 
     if os.getenv("MIRAGE_COOKIE_SECURE", "").strip() != "1":
         errors.append("MIRAGE_COOKIE_SECURE=1 (HTTPS-only cookies required)")
@@ -153,8 +164,16 @@ def validate_deployment_config() -> dict[str, object]:
         else:
             for o in origins:
                 po = urlparse(o)
-                if po.scheme not in ("http", "https") or not po.hostname:
-                    errors.append(f"MIRAGE_ALLOWED_ORIGINS contains invalid origin: {o!r}")
+                if (
+                    po.scheme != "https"
+                    or not po.hostname
+                    or po.path not in ("", "/")
+                    or po.query
+                    or po.fragment
+                    or po.username
+                    or po.password
+                ):
+                    errors.append(f"MIRAGE_ALLOWED_ORIGINS contains invalid origin (must be https://host[:port]): {o!r}")
                     break
 
     if errors:
@@ -817,9 +836,10 @@ def authorize_session_bootstrap(raw_token: str) -> dict | None:
     # 1. Signed bearer/file tokens and MIRAGE_API_TOKEN: always preserve exact validated scopes.
     principal = verify_bearer_token(raw_token)
     if principal is not None:
+        raw_tenant = principal.get("tenant") or principal.get("sub")
         return {
             "sub": str(principal.get("sub", "api-token")),
-            "tenant": principal_tenant(principal),
+            "tenant": str(raw_tenant) if raw_tenant is not None else None,
             "scopes": list(principal["scopes"]),
             "credential_type": str(principal.get("auth_type", "bearer")),
             "parent_jti": principal.get("jti"),

@@ -5763,11 +5763,16 @@ def run(args):
             self.assertEqual(cfg["profile"], "multi-tenant")
             self.assertTrue(cfg["strict"])
 
-        # Preflight rejects garbage URL, wildcards, identical/low-entropy secrets, and missing key file
+        # Preflight rejects garbage URL, invalid port, wildcards, http/path/userinfo origins,
+        # identical/low-entropy secrets, and missing key file
         bad_cases = [
             {"MIRAGE_REDIS_URL": "not-a-url"},
+            {"MIRAGE_REDIS_URL": "redis://127.0.0.1:99999/0"},
             {"MIRAGE_ALLOWED_HOSTS": "*"},
             {"MIRAGE_ALLOWED_ORIGINS": "*"},
+            {"MIRAGE_ALLOWED_ORIGINS": "http://example.com"},
+            {"MIRAGE_ALLOWED_ORIGINS": "https://example.com/path"},
+            {"MIRAGE_ALLOWED_ORIGINS": "https://user:pass@example.com"},
             {"MIRAGE_ALLOWED_ORIGINS": "ftp://example.com"},
             {"MIRAGE_SESSION_SECRET": "a" * 32},
             {"MIRAGE_DB_KEY": mt_env["MIRAGE_SESSION_SECRET"]},
@@ -5778,7 +5783,7 @@ def run(args):
                 with self.assertRaises(RuntimeError, msg=f"Should reject {bad_override!r}"):
                     api_sec.validate_deployment_config()
 
-        # Collision-free principal_tenant and explicit tenant claim in issue_token
+        # Collision-free principal_tenant, bearer<->session tenant idempotence, and explicit tenant claim
         import hashlib
         h_ab = hashlib.sha256(b"a b").hexdigest()[:22]
         self.assertNotEqual(api_sec.principal_tenant({"sub": "a b"}), api_sec.principal_tenant({"sub": f"h-{h_ab}"}))
@@ -5786,6 +5791,39 @@ def run(args):
             with mock.patch.dict(os.environ, {**mt_env, "MIRAGE_SECRETS_DIR": str(Path(td_tok) / "secrets")}, clear=False):
                 tok_t = api_sec.issue_token(sub="shared-svc", scopes=["read"], tenant="acme-corp")
                 self.assertEqual(api_sec.verify_bearer_token(tok_t)["tenant"], "acme-corp")
+                tok_sp = api_sec.issue_token(sub="a b", scopes=["read"])
+                auth_ctx = api_sec.authorize_session_bootstrap(tok_sp)
+                _, sess_payload = api_sec.issue_session(scopes=auth_ctx["scopes"], sub=auth_ctx["sub"], tenant=auth_ctx["tenant"])
+                self.assertEqual(
+                    api_sec.principal_tenant(api_sec.verify_bearer_token(tok_sp)),
+                    api_sec.principal_tenant(sess_payload),
+                )
+
+        # DB key-file precedence over MIRAGE_SESSION_SECRET
+        with tempfile.TemporaryDirectory() as td_kf:
+            kf = Path(td_kf) / "db.key"
+            dbp_kf = Path(td_kf) / "kf.db"
+            from core import secrets_store as _ss
+            _ss.load_or_create_hex_key(kf, min_bytes=32)
+            with (
+                mock.patch.object(_db, "DB_PATH", dbp_kf),
+                mock.patch.dict(os.environ, {"MIRAGE_DB_KEY": "", "MIRAGE_DB_KEY_FILE": str(kf), "MIRAGE_SESSION_SECRET": "sess-11112222333344445555666677778888"}, clear=False),
+            ):
+                tid_kf = _db.save_tool("tools/calculator", {"name": "kf-tool"}, tenant_id="t1")
+                with mock.patch.dict(os.environ, {"MIRAGE_SESSION_SECRET": "sess-99998888777766665555444433332222"}, clear=False):
+                    self.assertEqual(_db.get_tool(tid_kf, tenant_id="t1")["manifest"]["name"], "kf-tool")
+
+        # Legacy global UNIQUE(path) tools table migrates cleanly to UNIQUE(path, tenant_id)
+        with tempfile.TemporaryDirectory() as td_mig:
+            import sqlite3 as _sq3
+            mig_db = Path(td_mig) / "legacy.db"
+            c_leg = _sq3.connect(mig_db)
+            c_leg.execute("CREATE TABLE tools (id INTEGER PRIMARY KEY, path TEXT UNIQUE, manifest TEXT)")
+            c_leg.close()
+            with mock.patch.object(_db, "DB_PATH", mig_db), mock.patch.dict(os.environ, {"MIRAGE_DB_KEY": mt_env["MIRAGE_DB_KEY"]}, clear=False):
+                m1 = _db.save_tool("tools/calculator", {"name": "one"}, tenant_id="tenant-a")
+                m2 = _db.save_tool("tools/calculator", {"name": "two"}, tenant_id="tenant-b")
+                self.assertNotEqual(m1, m2)
 
         # Redaction covers authKey, cookieValue, Authorization: Token, and DATABASE_URL
         from core import redact as _redact

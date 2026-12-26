@@ -147,11 +147,11 @@ def collect_runtime_secrets(
 _TEXT_KEY_GROUP = (
     r"(?:[A-Za-z0-9_-]{0,32}(?:password(?:[_-]?hash)?|passwd|passphrase|secret|token|"
     r"api[_-]?key|apikey|access[_-]?key(?:[_-]?id)?|secret[_-]?access[_-]?key|"
-    r"secret[_-]?key|auth[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|"
+    r"secret[_-]?key|auth[_-]?keys?|private[_-]?key|signing[_-]?key|encryption[_-]?key|"
     r"master[_-]?key|ssh[_-]?key|hmac[_-]?key|auth[_-]?token|credential(?:s)?|"
     r"session(?:[_-]?id)?|connection[_-]?string|database[_-]?url|db[_-]?url)|"
     r"authorization|proxy[_-]?authorization|www[_-]?authenticate|x-api-key|"
-    r"x-auth-token|x-access-token|x-csrf-token|set[_-]?cookie|cookie(?:_?value|s)?|"
+    r"x-auth-token|x-access-token|x-csrf-token|set[_-]?cookie|cookie(?:[_-]?values?|s)?|"
     r"pwd|pgpassword|pg[_-]?dsn|dsn|creds|sid)"
 )
 
