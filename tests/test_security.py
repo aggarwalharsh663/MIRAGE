@@ -5605,6 +5605,66 @@ def run(args):
             "direct_rm": "blocked",
         }, rep["result"])
 
+    def test_ipc_auth_slow_drip_overall_deadline(self):
+        """IPC auth_mode must enforce an overall monotonic deadline (slow-drip 1 byte/0.2s times out in ~0.5s) and preserve coalesced frames."""
+        import socket, threading, time
+        from core import runner as _runner
+
+        # 1. Slow-drip peer sending 1 byte every 0.2s (well below per-recv 0.5s) must time out cleanly near deadline
+        a, b = socket.socketpair()
+        stop_drip = threading.Event()
+        def _drip():
+            try:
+                for _ in range(30):
+                    if stop_drip.is_set():
+                        break
+                    b.sendall(b"x")
+                    time.sleep(0.2)
+            except OSError:
+                pass
+        t = threading.Thread(target=_drip, daemon=True)
+        t.start()
+        try:
+            t0 = time.monotonic()
+            deadline = t0 + 0.5
+            res = list(_runner._iter_bounded_ipc_lines(a, _runner.MAX_IPC_AUTH_BYTES, auth_mode=True, deadline=deadline))
+            elapsed = time.monotonic() - t0
+            self.assertEqual(res, [(None, "incomplete_ipc_frame")])
+            self.assertLess(elapsed, 1.5, f"slow-drip exceeded overall deadline: {elapsed:.3f}s")
+        finally:
+            stop_drip.set()
+            a.close()
+            b.close()
+            t.join(timeout=2)
+
+        # 2. Valid auth token coalesced with two event frames leaves both frames intact for subsequent reader
+        a, b = socket.socketpair()
+        try:
+            token = "tok123"
+            f0 = '{"seq":0}'
+            f1 = '{"seq":1}'
+            b.sendall((token + "\n" + f0 + "\n" + f1 + "\n").encode("utf-8"))
+            b.shutdown(socket.SHUT_WR)
+            auth_line, auth_err = next(_runner._iter_bounded_ipc_lines(a, _runner.MAX_IPC_AUTH_BYTES, auth_mode=True, deadline=time.monotonic() + 1.0))
+            self.assertIsNone(auth_err)
+            self.assertEqual(auth_line, token)
+            rest = list(_runner._iter_bounded_ipc_lines(a, _runner.MAX_IPC_FRAME_BYTES))
+            self.assertEqual(rest, [(f0, None), (f1, None)])
+        finally:
+            a.close()
+            b.close()
+
+        # 3. Oversized auth line (>256 bytes) rejected immediately with oversized_ipc_frame
+        a, b = socket.socketpair()
+        try:
+            b.sendall(b"A" * 300)
+            b.shutdown(socket.SHUT_WR)
+            res = list(_runner._iter_bounded_ipc_lines(a, _runner.MAX_IPC_AUTH_BYTES, auth_mode=True, deadline=time.monotonic() + 1.0))
+            self.assertEqual(res, [(None, "oversized_ipc_frame")])
+        finally:
+            a.close()
+            b.close()
+
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):
     import os

@@ -39,6 +39,7 @@ _ALLOWED_OPS = frozenset({
 })
 MAX_IPC_FRAME_BYTES = 64 * 1024
 MAX_IPC_AUTH_BYTES = 256
+MAX_IPC_AUTH_TIMEOUT_SEC = 0.5
 MAX_UNAUTH_IPC_CONNS = 16
 MAX_TAMPER_EVENTS = 5
 MAX_TAMPER_CONSECUTIVE = 3
@@ -54,16 +55,31 @@ STATE_FAILED = "FAILED"
 STATE_INCOMPLETE = "INCOMPLETE"
 
 
-def _iter_bounded_ipc_lines(conn: socket.socket, max_bytes: int, auth_mode: bool = False):
+def _iter_bounded_ipc_lines(
+    conn: socket.socket,
+    max_bytes: int,
+    auth_mode: bool = False,
+    deadline: float | None = None,
+):
     """Incrementally read newline-delimited frames without allocating unbounded buffers.
 
     In auth_mode, reads 1 byte at a time so bytes belonging to subsequent event frames
-    coalesced into the same TCP packet are never discarded.
+    coalesced into the same TCP packet are never discarded, and enforces an overall
+    monotonic `deadline` so slow-drip peers cannot reset the timeout per byte.
     """
     buf = bytearray()
     oversized = False
     recv_size = 1 if auth_mode else 4096
     while True:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if buf or oversized:
+                    yield None, "incomplete_ipc_frame"
+                elif auth_mode:
+                    yield None, "ipc_auth_timeout"
+                return
+            conn.settimeout(remaining)
         try:
             chunk = conn.recv(recv_size)
         except socket.timeout:
@@ -339,8 +355,10 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                     _set_state(STATE_INCOMPLETE, "ipc_never_finalized")
                 return
             with conn:
-                conn.settimeout(0.5)
-                auth_iter = _iter_bounded_ipc_lines(conn, MAX_IPC_AUTH_BYTES, auth_mode=True)
+                auth_deadline = time.monotonic() + MAX_IPC_AUTH_TIMEOUT_SEC
+                auth_iter = _iter_bounded_ipc_lines(
+                    conn, MAX_IPC_AUTH_BYTES, auth_mode=True, deadline=auth_deadline
+                )
                 try:
                     auth_line, auth_err = next(auth_iter)
                 except StopIteration:
