@@ -450,35 +450,54 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
 
     try:
         import sqlite3 as _sqlite3_mod
+        import _sqlite3 as _raw_sqlite3_mod
         _orig_sqlite_connect = _sqlite3_mod.connect
+        _orig_sqlite_conn_cls = _raw_sqlite3_mod.Connection
+
         def _sqlite_auth_guard(action_code, arg1, _arg2, dbname, _source):
             # Deny SQLITE_ATTACH (24) and SQLITE_DETACH (25) to prevent opening arbitrary files via SQL.
             if action_code in (24, 25):
                 write("file_open", f"sqlite_attach:{arg1 or dbname or 'unknown'}", True, mode="write", op="sqlite3.connect")
                 return 1  # sqlite3.SQLITE_DENY
             return 0  # sqlite3.SQLITE_OK
-        class _GuardedSQLiteConnection:
-            """Proxy blocking set_authorizer(None)/replacement on sqlite3.connect() handles.
 
-            NOTE: Advisory in-process control only; same-process code using _sqlite3.Connection
-            directly or inspecting this proxy requires Docker mode for OS-level isolation.
+        def _deny_set_authorizer(_callback):
+            write("file_open", "sqlite_authorizer_tamper", True, mode="write", op="tamper")
+            raise PermissionError("MIRAGE blocked sqlite3 authorizer removal or replacement")
+
+        def _wrap_sqlite_conn(raw_conn):
+            """Closure-backed proxy (no `_conn` attribute exposed on self).
+
+            NOTE: Advisory in-process control only; same-process code using gc/closures or
+            native ctypes/C extensions requires Docker mode for OS-level isolation.
             """
-            def __init__(self, conn):
-                object.__setattr__(self, "_conn", conn)
+            class _GuardedSQLiteConnection:
+                def set_authorizer(self, callback):
+                    return _deny_set_authorizer(callback)
+
+                def __enter__(self):
+                    raw_conn.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc_val, exc_tb):
+                    return raw_conn.__exit__(exc_type, exc_val, exc_tb)
+
+                def __getattr__(self, name):
+                    return getattr(raw_conn, name)
+
+            return _GuardedSQLiteConnection()
+
+        class _GuardedSQLiteConnClass(_orig_sqlite_conn_cls):
+            def __init__(self, database, *a, **kw):
+                db_arg = _coerce_path_once(database) if database is not None else database
+                super().__init__(db_arg, *a, **kw)
+                try:
+                    _orig_sqlite_conn_cls.set_authorizer(self, _sqlite_auth_guard)
+                except Exception:
+                    pass
 
             def set_authorizer(self, callback):
-                write("file_open", "sqlite_authorizer_tamper", True, mode="write", op="tamper")
-                raise PermissionError("MIRAGE blocked sqlite3 authorizer removal or replacement")
-
-            def __enter__(self):
-                object.__getattribute__(self, "_conn").__enter__()
-                return self
-
-            def __exit__(self, exc_type, exc_val, exc_tb):
-                return object.__getattribute__(self, "_conn").__exit__(exc_type, exc_val, exc_tb)
-
-            def __getattr__(self, name):
-                return getattr(object.__getattribute__(self, "_conn"), name)
+                return _deny_set_authorizer(callback)
 
         def _tracked_sqlite_connect(database, *a, **kw):
             db_arg = _coerce_path_once(database) if database is not None else database
@@ -488,9 +507,12 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                     conn.set_authorizer(_sqlite_auth_guard)
                 except Exception:
                     pass
-                return _GuardedSQLiteConnection(conn)
+                return _wrap_sqlite_conn(conn)
             return conn
+
         _sqlite3_mod.connect = _tracked_sqlite_connect
+        _sqlite3_mod.Connection = _GuardedSQLiteConnClass
+        _raw_sqlite3_mod.Connection = _GuardedSQLiteConnClass
     except ImportError:
         pass
 

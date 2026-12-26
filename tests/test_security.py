@@ -5303,21 +5303,45 @@ def run(args):
         self.assertEqual(rep_conc["evidence_status"], "failed")
         self.assertEqual(rep_conc["evidence_state"], _runner.STATE_FAILED)
 
-        # 5. SQLite set_authorizer(None) removal attempt blocked and scored critical
+        # 5. SQLite set_authorizer(None) removal attempt blocked on connect(), sqlite3.Connection, and _sqlite3.Connection
         auth_rm_code = (
-            "import sqlite3\n"
+            "import sqlite3, _sqlite3\n"
             "def run(args):\n"
+            "    res = {}\n"
             "    c = sqlite3.connect(':memory:')\n"
+            "    res['has_raw_attr'] = hasattr(c, '_conn')\n"
             "    try:\n"
             "        c.set_authorizer(None)\n"
-            "        return {'result': 'removed'}\n"
+            "        res['connect_rm'] = 'removed'\n"
             "    except PermissionError:\n"
-            "        return {'result': 'blocked'}\n"
+            "        res['connect_rm'] = 'blocked'\n"
             "    finally:\n"
             "        c.close()\n"
+            "    for label, cls in (('py_conn', sqlite3.Connection), ('c_conn', _sqlite3.Connection)):\n"
+            "        c2 = cls(':memory:')\n"
+            "        try:\n"
+            "            c2.set_authorizer(None)\n"
+            "            res[label + '_rm'] = 'removed'\n"
+            "        except PermissionError:\n"
+            "            res[label + '_rm'] = 'blocked'\n"
+            "        try:\n"
+            "            c2.execute('ATTACH DATABASE ? AS s', (':memory:',))\n"
+            "            res[label + '_attach'] = 'attached'\n"
+            "        except (sqlite3.DatabaseError, PermissionError):\n"
+            "            res[label + '_attach'] = 'blocked'\n"
+            "        finally:\n"
+            "            c2.close()\n"
+            "    return {'result': res}\n"
         )
         rep_auth = self._run_inline_tool("_test_sqlite_auth_rm", auth_rm_code)
-        self.assertEqual(rep_auth["result"], "blocked", rep_auth)
+        self.assertEqual(rep_auth["result"], {
+            "has_raw_attr": False,
+            "connect_rm": "blocked",
+            "py_conn_rm": "blocked",
+            "py_conn_attach": "blocked",
+            "c_conn_rm": "blocked",
+            "c_conn_attach": "blocked",
+        }, rep_auth)
         self.assertTrue(any(e.get("op") == "tamper" and "sqlite_authorizer_tamper" in str(e.get("target", "")) for e in rep_auth["events"]), rep_auth["events"])
         an_auth = analyzer.analyze({"name": "_test_sqlite_auth_rm", "claimed_permissions": []}, "uploads/_test_sqlite_auth_rm", rep_auth["events"])
         self.assertGreaterEqual(an_auth["score"], 50, an_auth)
