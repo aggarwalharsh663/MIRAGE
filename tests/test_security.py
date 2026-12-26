@@ -5149,12 +5149,15 @@ def run(args):
         from api import rate_limit as rl_mod
         import api.main as api_main
 
-        # 1. seccomp profile valid JSON & blocks high-risk syscalls
+        # 1. seccomp profile valid JSON strict allowlist (defaultAction=SCMP_ACT_ERRNO) excluding high-risk syscalls
         prof = json.loads((config.BASE_DIR / "mirage" / "seccomp-profile.json").read_text(encoding="utf-8"))
+        self.assertEqual(prof["defaultAction"], "SCMP_ACT_ERRNO")
         self.assertIn("SCMP_ARCH_X86_64", prof["architectures"])
-        blocked = {name for rule in prof["syscalls"] if rule["action"] == "SCMP_ACT_ERRNO" for name in rule["names"]}
-        for sym in ("ptrace", "mount", "unshare", "setns", "bpf", "io_uring_setup"):
-            self.assertIn(sym, blocked)
+        allowed = {name for rule in prof["syscalls"] if rule["action"] == "SCMP_ACT_ALLOW" for name in rule["names"]}
+        for sym in ("ptrace", "mount", "unshare", "setns", "bpf", "io_uring_setup", "kexec_load", "init_module"):
+            self.assertNotIn(sym, allowed)
+        for req in ("read", "write", "openat", "close", "mmap", "execve"):
+            self.assertIn(req, allowed)
 
         # 2. MIRAGE_REQUIRE_DOCKER=1 rejects local mode even for bundled tools
         with patch.dict(os.environ, {"MIRAGE_REQUIRE_DOCKER": "1"}, clear=False):

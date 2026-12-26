@@ -13,6 +13,16 @@ jobs:
   linux-test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
     strategy:
       matrix:
         python-version: ["3.12"]
@@ -107,6 +117,23 @@ jobs:
           print(f"DOCKER_SUITE: run={res.testsRun} failures={len(res.failures)} errors={len(res.errors)} skipped={len(res.skipped)}")
           if not res.wasSuccessful() or res.skipped or res.testsRun == 0:
               sys.exit(1)
+          PY
+      - name: Run live Redis rate-limit integration check
+        env:
+          MIRAGE_REDIS_URL: redis://127.0.0.1:6379/0
+        run: |
+          .venv/bin/python -m pip install redis
+          .venv/bin/python - <<'PY'
+          import uuid
+          from api import rate_limit
+          key = f"ci:{uuid.uuid4().hex}"
+          r1 = rate_limit.check_redis_limit(key, 2, 60)
+          r2 = rate_limit.check_redis_limit(key, 2, 60)
+          r3 = rate_limit.check_redis_limit(key, 2, 60)
+          assert r1 is not None and r1[0] is True, r1
+          assert r2 is not None and r2[0] is True, r2
+          assert r3 is not None and r3[0] is False and r3[1] >= 1, r3
+          print("REDIS_LIVE_OK", r1, r2, r3)
           PY
 
   windows-test:
