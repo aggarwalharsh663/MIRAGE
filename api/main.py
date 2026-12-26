@@ -851,4 +851,12 @@ def get_events(request: Request, run_id: int = FPath(ge=1, le=10_000_000)):
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
     tenant = _request_tenant(request)
     found(db.get_run(run_id, tenant_id=tenant))
-    return redact.sanitize_output(db.get_events(run_id, tenant_id=tenant), redact.collect_runtime_secrets(), redact_keys=True)
+    events_out = redact.sanitize_output(db.get_events(run_id, tenant_id=tenant), redact.collect_runtime_secrets(), redact_keys=True)
+    return JSONResponse(
+        content=events_out,
+        headers={
+            "X-MIRAGE-Trust-Class": _ADVISORY_TRUST_BOUNDARY["evidence_trust_class"],
+            "X-MIRAGE-Tamper-Resistant": "false",
+            "X-MIRAGE-Hostile-Code-Contained": "false",
+        },
+    )

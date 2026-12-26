@@ -151,11 +151,31 @@ def validate_deployment_config() -> dict[str, object]:
         errors.append("MIRAGE_COOKIE_SECURE=1 (HTTPS-only cookies required)")
 
     raw_hosts = os.getenv("MIRAGE_ALLOWED_HOSTS", "").strip()
+    _host_re = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*$")
+    _all_num_dot_re = re.compile(r"^[0-9.]+$")
+
+    def _valid_hostname(name: str) -> bool:
+        import ipaddress
+        if not name or name.endswith("."):
+            return False
+        if ":" in name:
+            try:
+                ipaddress.ip_address(name)
+                return True
+            except ValueError:
+                return False
+        if _all_num_dot_re.match(name):
+            try:
+                ipaddress.IPv4Address(name)
+                return True
+            except ValueError:
+                return False
+        return bool(_host_re.match(name))
+
     if not raw_hosts:
         errors.append("MIRAGE_ALLOWED_HOSTS (explicit host allowlist required)")
     else:
         hosts = [h.strip() for h in raw_hosts.split(",") if h.strip()]
-        _host_re = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*$")
         if not hosts or any("*" in h for h in hosts):
             errors.append("MIRAGE_ALLOWED_HOSTS must not contain wildcards ('*')")
         else:
@@ -171,10 +191,8 @@ def validate_deployment_config() -> dict[str, object]:
                     errors.append(f"MIRAGE_ALLOWED_HOSTS contains invalid host or port: {h!r}")
                     break
                 if (
-                    not h_name
-                    or h_name.endswith(".")
+                    not _valid_hostname(h_name)
                     or (h_port is not None and not (1 <= h_port <= 65535))
-                    or (":" not in h_name and not _host_re.match(h_name))
                 ):
                     errors.append(f"MIRAGE_ALLOWED_HOSTS contains invalid host syntax: {h!r}")
                     break
@@ -188,16 +206,16 @@ def validate_deployment_config() -> dict[str, object]:
             errors.append("MIRAGE_ALLOWED_ORIGINS must not contain wildcards ('*')")
         else:
             for o in origins:
-                po = urlparse(o)
                 try:
+                    po = urlparse(o)
                     o_port = po.port
+                    o_host = po.hostname or ""
                 except ValueError:
-                    errors.append(f"MIRAGE_ALLOWED_ORIGINS contains invalid port: {o!r}")
+                    errors.append(f"MIRAGE_ALLOWED_ORIGINS contains invalid origin host or port: {o!r}")
                     break
                 if (
                     po.scheme != "https"
-                    or not po.hostname
-                    or po.hostname.endswith(".")
+                    or not _valid_hostname(o_host)
                     or (o_port is not None and not (1 <= o_port <= 65535))
                     or po.path not in ("", "/")
                     or po.query
@@ -225,6 +243,8 @@ def validate_tenant_id(tenant: str) -> str:
         raise ValueError("tenant ID must not be empty")
     if cleaned != tenant:
         raise ValueError("tenant ID must not have leading or trailing whitespace")
+    if cleaned == "default":
+        raise ValueError("tenant ID 'default' is reserved")
     if cleaned.startswith("h-"):
         raise ValueError("tenant ID prefix 'h-' is reserved for internal fallback identifiers")
     if not _TENANT_ID_RE.match(cleaned):

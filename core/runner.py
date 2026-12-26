@@ -550,8 +550,8 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                         with ev_lock:
                             events.append(norm_ev)
                             pending_callbacks.append(norm_ev)
-                        # Fail closed on any unblocked os.fork/os.forkpty in monitor mode:
-                        # forked children are unsupported for verified monitoring.
+                        # Fail closed on any unblocked child-process creation in monitor mode:
+                        # forked/spawned/exec'd children are unsupported for verified monitoring.
                         ev_target = str(norm_ev.get("target", ""))
                         if (
                             (norm_ev.get("op") == "tamper" and ev_target == "process_fork_unmonitored")
@@ -562,6 +562,8 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                             )
                         ):
                             _record_tamper("unmonitored_fork_child")
+                        elif norm_ev.get("event") == "process_create" and not norm_ev.get("blocked"):
+                            _record_tamper("unmonitored_child_process")
                 except OSError:
                     if not ipc_finalized:
                         ipc_premature_eof = True
