@@ -1,0 +1,56 @@
+{
+  "defaultAction": "SCMP_ACT_ALLOW",
+  "architectures": [
+    "SCMP_ARCH_X86_64",
+    "SCMP_ARCH_X86",
+    "SCMP_ARCH_X32",
+    "SCMP_ARCH_AARCH64",
+    "SCMP_ARCH_ARM"
+  ],
+  "syscalls": [
+    {
+      "names": [
+        "ptrace",
+        "process_vm_readv",
+        "process_vm_writev",
+        "mount",
+        "umount",
+        "umount2",
+        "pivot_root",
+        "chroot",
+        "unshare",
+        "setns",
+        "kexec_load",
+        "kexec_file_load",
+        "init_module",
+        "finit_module",
+        "delete_module",
+        "bpf",
+        "userfaultfd",
+        "perf_event_open",
+        "keyctl",
+        "add_key",
+        "request_key",
+        "swapon",
+        "swapoff",
+        "reboot",
+        "syslog",
+        "io_uring_setup",
+        "io_uring_enter",
+        "io_uring_register",
+        "personality",
+        "modify_ldt",
+        "lookup_dcookie",
+        "open_by_handle_at",
+        "name_to_handle_at",
+        "acct",
+        "quotactl",
+        "settimeofday",
+        "clock_settime",
+        "stime"
+      ],
+      "action": "SCMP_ACT_ERRNO",
+      "args": []
+    }
+  ]
+}

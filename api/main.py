@@ -209,9 +209,21 @@ def _client_ip(request: Request) -> str:
 
 
 def _check_rate_limit(request: Request, bucket: str, limit: int) -> None:
-    """Enforce fixed-window rate limits with bounded memory and conservative overflow fallback."""
+    """Enforce fixed-window rate limits (Redis-backed when MIRAGE_REDIS_URL is set, bounded in-memory fallback)."""
     client = _client_ip(request)
     key = f"{bucket}:{client}"
+    if os.getenv("MIRAGE_REDIS_URL", "").strip():
+        from api import rate_limit as rl_mod
+        redis_res = rl_mod.check_redis_limit(key, limit, RATE_LIMIT_WINDOW_SEC)
+        if redis_res is not None:
+            allowed, retry_after = redis_res
+            if not allowed:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit exceeded. Try again later.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            return
     max_buckets = max(16, int(os.getenv("MIRAGE_MAX_RATE_BUCKETS", "2048")))
     now = time.monotonic()
     with _rate_lock:

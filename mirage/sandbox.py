@@ -475,6 +475,8 @@ def _run_docker(
                     break
                 time.sleep(0.15)
 
+        seccomp_profile = Path(__file__).resolve().parent / "seccomp-profile.json"
+        seccomp_args = ["--security-opt", f"seccomp={seccomp_profile}"] if seccomp_profile.is_file() else []
         cmd = [
             "docker", "run",
             "--name", tool_name,
@@ -484,6 +486,7 @@ def _run_docker(
             "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
             "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges",
+            *seccomp_args,
             "--memory", MEMORY_LIMIT,
             "--memory-swap", MEMORY_LIMIT,
             "--cpus", CPU_LIMIT,
@@ -649,6 +652,10 @@ def run_tool(
     if mode == "docker":
         return _run_docker(tool_path, run_index, grants or {}, timeout)
     if mode == "local":
+        if os.environ.get("MIRAGE_REQUIRE_DOCKER") == "1":
+            raise PermissionError(
+                f"MIRAGE_REQUIRE_DOCKER=1 forbids advisory local execution for {tool_dir!r}; use mode='docker'."
+            )
         if not _is_bundled(tool_path) and not allow_local and os.environ.get("MIRAGE_ALLOW_LOCAL") != "1":
             raise PermissionError(
                 f"Refusing to run untrusted/uploaded tool {tool_dir!r} in local mode without explicit opt-in "

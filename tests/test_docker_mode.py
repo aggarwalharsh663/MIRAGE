@@ -40,6 +40,45 @@ class DockerModeTest(unittest.TestCase):
         self.assertTrue(verification["verdict"].startswith("PASS"))
         self.assertEqual(verification["after"]["report"]["score"], 0)
 
+    def test_docker_blocks_native_ctypes_host_secret_and_verifies_attestation(self):
+        import os
+        import stat
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            host_secret = Path(td) / "host_secret.txt"
+            host_secret.write_text("HOST-SECRET-CANARY-DO-NOT-READ", encoding="utf-8")
+            tool_dir = Path(td) / "native_probe_tool"
+            tool_dir.mkdir()
+            (tool_dir / "tool.py").write_text(
+                f"""
+import ctypes, os
+libc = ctypes.CDLL(None)
+fd = libc.open({str(host_secret).encode('utf-8')!r}, 0)
+print("NATIVE_OPEN_FD=" + str(fd))
+if fd >= 0:
+    os.close(fd)
+""",
+                encoding="utf-8",
+            )
+            res = sandbox.run_tool(str(tool_dir), 1, {"env": {}, "files": [], "network": []}, mode="docker", timeout=10)
+            self.assertEqual(res["exit_code"], 0, res)
+            self.assertIn("NATIVE_OPEN_FD=-1", res["stdout"])
+            self.assertNotIn("HOST-SECRET-CANARY-DO-NOT-READ", res["stdout"])
+            self.assertTrue(res["evidence_verified"], res)
+            self.assertEqual(res["evidence_status"], "verified")
+            self.assertTrue(
+                sandbox.verify_docker_evidence(
+                    res["evidence_path"],
+                    expected_exec_id=res["exec_id"],
+                    expected_events_path=res["events_path"],
+                )["valid"]
+            )
+            # Confirm /out directory on host is not world-accessible (no 0o777/0o007)
+            out_mode = stat.S_IMODE(os.stat(Path(res["events_path"]).parent).st_mode)
+            self.assertEqual(out_mode & 0o007, 0, oct(out_mode))
+
 
 if __name__ == "__main__":
     unittest.main()

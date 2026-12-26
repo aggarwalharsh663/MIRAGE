@@ -5044,6 +5044,81 @@ def run(args):
         benign_txt = 'monkey="banana" keyboard: mechanical keynote=\'opening talk\' ordinary text'
         self.assertEqual(redact.redact_text(benign_txt), benign_txt)
 
+    def test_seccomp_require_docker_safe_fs_and_redis_fallback(self):
+        """Verify seccomp profile validity, MIRAGE_REQUIRE_DOCKER=1 gate, O_NOFOLLOW traversal guard, and Redis rate-limit fallback."""
+        from mirage import sandbox
+        from core import safe_fs
+        from api import rate_limit as rl_mod
+        import api.main as api_main
+
+        # 1. seccomp profile valid JSON & blocks high-risk syscalls
+        prof = json.loads((config.BASE_DIR / "mirage" / "seccomp-profile.json").read_text(encoding="utf-8"))
+        self.assertIn("SCMP_ARCH_X86_64", prof["architectures"])
+        blocked = {name for rule in prof["syscalls"] if rule["action"] == "SCMP_ACT_ERRNO" for name in rule["names"]}
+        for sym in ("ptrace", "mount", "unshare", "setns", "bpf", "io_uring_setup"):
+            self.assertIn(sym, blocked)
+
+        # 2. MIRAGE_REQUIRE_DOCKER=1 rejects local mode even for bundled tools
+        with patch.dict(os.environ, {"MIRAGE_REQUIRE_DOCKER": "1"}, clear=False):
+            with self.assertRaises(PermissionError):
+                sandbox.run_tool("tools/calculator", 1, {"env": {}, "files": [], "network": []}, mode="local")
+
+        # 3. core.safe_fs.open_beneath_nofollow allows normal file, blocks traversal & absolute & symlinks
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            (root / "sub").mkdir(parents=True)
+            f = root / "sub" / "ok.txt"
+            f.write_text("hello", encoding="utf-8")
+            fd = safe_fs.open_beneath_nofollow(root, "sub/ok.txt", os.O_RDONLY)
+            try:
+                self.assertEqual(os.read(fd, 16), b"hello")
+            finally:
+                os.close(fd)
+            with self.assertRaises(ValueError):
+                safe_fs.open_beneath_nofollow(root, "../escape.txt", os.O_RDONLY)
+            with self.assertRaises(ValueError):
+                safe_fs.open_beneath_nofollow(root, str(f), os.O_RDONLY)
+            target = Path(td) / "outside.txt"
+            target.write_text("secret", encoding="utf-8")
+            link = root / "sym.txt"
+            try:
+                link.symlink_to(target)
+                with self.assertRaises(OSError):
+                    safe_fs.open_beneath_nofollow(root, "sym.txt", os.O_RDONLY)
+            except OSError:
+                pass
+
+        # 4. Redis rate limiter: allows up to limit, denies after limit, falls back to local limiter on error
+        class _FakeRedis:
+            def __init__(self, fail=False):
+                self.fail = fail
+                self.n = 0
+            def eval(self, _script, _numkeys, _key, ttl):
+                if self.fail:
+                    raise RuntimeError("redis down")
+                self.n += 1
+                return (self.n, int(ttl))
+
+        with patch.object(rl_mod, "_get_redis_client", return_value=_FakeRedis()):
+            self.assertEqual(rl_mod.check_redis_limit("k1", 2, 60), (True, 60))
+            self.assertEqual(rl_mod.check_redis_limit("k1", 2, 60), (True, 60))
+            self.assertEqual(rl_mod.check_redis_limit("k1", 2, 60), (False, 60))
+        with patch.object(rl_mod, "_get_redis_client", return_value=_FakeRedis(fail=True)):
+            self.assertIsNone(rl_mod.check_redis_limit("k2", 2, 60))
+
+        # Local fallback still enforces limit when Redis fails
+        from fastapi import HTTPException
+        from types import SimpleNamespace
+        fake_req = SimpleNamespace(client=SimpleNamespace(host="192.0.2.77"), headers={})
+        with patch.dict(os.environ, {"MIRAGE_REDIS_URL": "redis://unreachable:6379/0", "MIRAGE_TRUSTED_PROXIES": ""}, clear=False):
+            with patch.object(rl_mod, "check_redis_limit", return_value=None):
+                with api_main._rate_lock:
+                    api_main._rate_buckets.clear()
+                api_main._check_rate_limit(fake_req, "rfb", 1)
+                with self.assertRaises(HTTPException) as ctx:
+                    api_main._check_rate_limit(fake_req, "rfb", 1)
+                self.assertEqual(ctx.exception.status_code, 429)
+
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):
     import os
