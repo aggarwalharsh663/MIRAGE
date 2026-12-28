@@ -171,7 +171,7 @@ def validate_manifest(manifest, tool_dir, trusted_policy=None):
         elif kind == "process":
             if not target or any(ch.isspace() for ch in target) or "/" in target or "\\" in target:
                 raise ValueError(f"malformed process capability: {target!r}")
-            if target.lower() in DENIED_INTERPRETERS:
+            if _is_denied_interpreter(target):
                 raise PolicyDeniedError(f"interpreter execution denied by policy: {target!r}")
             allowed_procs = ceiling.get("processes", frozenset())
             if target not in allowed_procs:
@@ -237,8 +237,37 @@ def build(manifest, tool_dir, trusted_policy=None):
     }
 
 
+def _command_basename(cmd_raw: str) -> str:
+    """Basename splitting on both separators (Windows paths on a POSIX host too)."""
+    cleaned = str(cmd_raw or "").strip().rstrip("/\\")
+    if not cleaned:
+        return ""
+    return re.split(r"[/\\]", cleaned)[-1]
+
+
+def _is_denied_interpreter(cmd_raw: str) -> bool:
+    """True for interpreter executables under casing/.exe/version neighbours."""
+    base = _command_basename(cmd_raw).lower().rstrip(" .")
+    if base.endswith(".exe"):
+        base = base[:-4].rstrip(" .")
+    denied = {name[:-4] if name.endswith(".exe") else name for name in DENIED_INTERPRETERS}
+    denied |= {"pythonw", "pyw"}
+    if base in denied:
+        return True
+    # Versioned Pythons: python3.11, python2.7, python311-style is left to
+    # exact matching above (python311 is not a standard interpreter name).
+    return bool(re.fullmatch(r"python(?:[23](?:\.\d+)?)?", base))
+
+
 def _extract_command_raw(target):
-    """Extract the raw executable/first command token from a process_create target string."""
+    """Extract the raw executable from a process_create target string.
+
+    The formatter preserves quoted executable paths containing spaces and
+    appends exactly one trailing `` [REDACTED]`` marker in place of the
+    arguments. Strip that one marker and treat the remainder as the full
+    command: whitespace-splitting would truncate a spaced path and would
+    let a quoted ``"git evil"`` match a bare ``git`` allow entry.
+    """
     _, _, raw_args = target.partition(": ")
     try:
         parsed = ast.literal_eval(raw_args)
@@ -250,24 +279,34 @@ def _extract_command_raw(target):
     if isinstance(first, bytes):
         first = first.decode("utf-8", errors="replace")
     if isinstance(first, (list, tuple)) and first:
-        cmd = str(first[0])
-    elif isinstance(first, str):
-        cmd = first.strip().split()[0] if first.strip() else ""
-    else:
-        return ""
-    return cmd
+        head = first[0]
+        if isinstance(head, bytes):
+            head = head.decode("utf-8", errors="replace")
+        return head.strip() if isinstance(head, str) else ""
+    if isinstance(first, str):
+        cmd = first.strip()
+        if cmd == "[REDACTED]":
+            return ""
+        if cmd.endswith(" [REDACTED]"):
+            # No rstrip: a double-space variant leaves a trailing space and
+            # therefore cannot match a bare allow entry (fail closed).
+            cmd = cmd[: -len(" [REDACTED]")]
+        # Legacy/container targets may still carry surrounding quotes.
+        if len(cmd) >= 2 and cmd[0] in ('"', "'") and cmd[-1] == cmd[0] and cmd[0] not in cmd[1:-1]:
+            cmd = cmd[1:-1]
+        return cmd
+    return ""
 
 
 def _extract_command(target):
-    return os.path.basename(_extract_command_raw(target))
+    return _command_basename(_extract_command_raw(target))
 
 
 def _command_matches(cmd_raw: str, allow_entry: str) -> bool:
     """Verify executable identity without allowing basename spoofing (e.g. ./git vs git)."""
     if not cmd_raw or not allow_entry:
         return False
-    base = os.path.basename(cmd_raw)
-    if base.lower() in DENIED_INTERPRETERS:
+    if _is_denied_interpreter(cmd_raw):
         return False
     has_sep = ("/" in allow_entry) or ("\\" in allow_entry) or os.path.isabs(allow_entry)
     if has_sep:
@@ -309,7 +348,7 @@ def check(event, policy):
         if event.get("op") == "spawn_failed":
             return None
         cmd_raw = _extract_command_raw(target)
-        if os.path.basename(cmd_raw).lower() in DENIED_INTERPRETERS:
+        if _is_denied_interpreter(cmd_raw):
             return ("process", target)
         allowed = any(_command_matches(cmd_raw, name) for name in policy["processes"] if name)
         return None if allowed else ("process", target)

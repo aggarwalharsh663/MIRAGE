@@ -61,7 +61,15 @@ def run_local(tool_dir, run_index, grants, timeout=30, untrusted: bool = False):
     from core import evidence_model
 
     projected = evidence_model.project_trust_fields(report)
+    # Local in-process events are forgeable by hostile same-process Python:
+    # downgrade authenticity together with unforgeability so the projection
+    # invariant (authenticated only when host-authenticated AND unforgeable)
+    # can never be contradicted by a self-claiming report.
     projected["events_unforgeable"] = False
+    projected["events_authenticated"] = False
+    if projected.get("event_authenticity") == "host_authenticated":
+        projected["event_authenticity"] = "advisory_in_process_unverified"
+    projected.setdefault("host_observed_network_paths_validated", False)
     return {"exit_code": exit_code,
             "stdout": out_str,
             "stderr": err_str,

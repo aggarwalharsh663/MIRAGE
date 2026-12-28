@@ -254,7 +254,6 @@ def _reconcile_mock_requests(
     port_i = int(expected_port)
     matched = 0
     unexpected = 0
-    first_unexpected = ""
     reported_paths: list[str] = []
     for ev in events:
         if not isinstance(ev, dict) or ev.get("type") != "net_connect":
@@ -272,10 +271,10 @@ def _reconcile_mock_requests(
                     pass
         else:
             unexpected += 1
-            if not first_unexpected:
-                first_unexpected = raw_t[:120]
     if unexpected:
-        return False, f"unexpected_net_connect_event:count={unexpected}:first={first_unexpected}"
+        # Count only: the target is container-authored text and must never be
+        # echoed verbatim into the host report.
+        return False, f"unexpected_net_connect_event:count={unexpected}"
     if matched != len(mock_requests):
         return False, f"mock_request_event_mismatch:observed={len(mock_requests)}:reported={matched}"
     if not mock_requests:
@@ -295,7 +294,12 @@ def _reconcile_mock_requests(
             if base_path in remaining:
                 remaining.remove(base_path)
             else:
-                return False, f"mock_request_path_mismatch:{base_path}"
+                # Count only, for the same reason: observed paths are
+                # tool-authored URL paths and may embed arbitrary text.
+                return False, (
+                    f"mock_request_path_mismatch:observed={len(observed_paths)}"
+                    f":reported={len(reported_paths)}"
+                )
         if remaining:
             return False, f"mock_request_extra_reported_paths:{len(remaining)}"
         return True, "ok_paths_matched"

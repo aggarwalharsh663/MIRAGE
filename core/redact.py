@@ -271,16 +271,39 @@ def _decode_token(val: Any) -> str:
 
 
 def _extract_first_cmdline_token(text: str) -> tuple[str, bool]:
-    """Extract the first executable token from a command line, preserving quoted paths with spaces."""
+    """Extract the first executable token from a command line, preserving quoted paths with spaces.
+
+    Fail closed on malformed quoting: an unmatched quote must never return the
+    whole remainder (that would leak every following argument into the evidence
+    target), and a closing quote glued to more non-space text (``"git"evil``)
+    is one shell word, not the quoted part alone.
+    """
     s = text.strip()
     if not s:
         return "", False
     if s[0] in ('"', "'"):
         q = s[0]
-        end = s.find(q, 1)
-        if end != -1:
+        end = -1
+        i = 1
+        while i < len(s):
+            if q == '"' and s[i] == "\\" and i + 1 < len(s) and s[i + 1] == '"':
+                i += 2  # escaped quote inside a double-quoted token
+                continue
+            if s[i] == q:
+                end = i
+                break
+            i += 1
+        if end != -1 and (end + 1 == len(s) or s[end + 1].isspace()):
             return s[1:end], bool(s[end + 1:].strip())
-        return s[1:], False
+        # Unmatched quote, or quoted prefix glued to more text: fall back to
+        # the first whitespace-delimited token and mark the rest as arguments
+        # so the caller redacts them.
+        if end == -1 and len(s) > 1 and s[1].isspace():
+            return "", True  # quoted token starts with space: no exe token
+        parts = s[1:].split(None, 1) if end == -1 else s.split(None, 1)
+        if not parts:
+            return "", False
+        return parts[0], len(parts) > 1
     parts = s.split(None, 1)
     return parts[0], len(parts) > 1
 
@@ -296,21 +319,26 @@ def format_process_event(event_name: str, args: tuple[Any, ...], secrets: Iterab
         if event_name == "subprocess.Popen" and first is None and len(args) > 1:
             first = args[1]
         if event_name == "_winapi.CreateProcess":
-            app = _decode_token(first) if first else ""
-            cmd_line = _decode_token(args[1]) if len(args) > 1 and args[1] else ""
+            app = _decode_token(first) if isinstance(first, (str, bytes)) and first else ""
+            cmd_line = _decode_token(args[1]) if len(args) > 1 and isinstance(args[1], (str, bytes)) and args[1] else ""
             tok = app or (_extract_first_cmdline_token(cmd_line)[0] if cmd_line.strip() else "")
             sanitized_args = (f"{tok} {REDACTED}".strip(),) if tok else (REDACTED,)
         elif isinstance(first, (list, tuple)) and first:
-            cmd = _decode_token(first[0])
-            sanitized_args = ([cmd, REDACTED] if len(first) > 1 else [cmd],)
+            if isinstance(first[0], (str, bytes)):
+                cmd = _decode_token(first[0])
+                sanitized_args = ([cmd, REDACTED] if len(first) > 1 else [cmd],)
+            else:
+                sanitized_args = (REDACTED,)
         elif isinstance(first, (str, bytes)):
-            cmd, has_more = _extract_first_cmdline_token(_decode_token(first))
+            cmd, _has_more = _extract_first_cmdline_token(_decode_token(first))
             if not cmd:
                 sanitized_args = ("",)
-            elif has_more:
-                sanitized_args = (f"{cmd} {REDACTED}",)
             else:
-                sanitized_args = (cmd,)
+                # Always append the marker, even with no arguments: policy
+                # strips exactly one trailing marker, so an executable whose
+                # name itself ends in " [REDACTED]" cannot spoof a bare
+                # allowed command (it round-trips with a double marker).
+                sanitized_args = (f"{cmd} {REDACTED}",)
         else:
             sanitized_args = (REDACTED,)
     return redact_text(f"{event_name}: {sanitized_args!r}"[:300], secrets)

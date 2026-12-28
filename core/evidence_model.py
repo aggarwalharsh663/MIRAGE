@@ -9,17 +9,31 @@ Enforces MIRAGE's core trust invariants from a single source of truth:
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
-OPTIONAL_TRUST_FIELDS = (
+# Optional fields are projected with strict types: booleans must be real
+# bools (a truthy "false" string must never ride through), and string fields
+# must be short machine tokens, never arbitrary container-authored text.
+OPTIONAL_BOOL_TRUST_FIELDS = (
     "snapshot_integrity_verified",
-    "host_observed_network_reconciliation",
-    "sqlite_confinement",
-    "sqlite_local_mode",
+    "host_observed_network_paths_validated",
     "sqlite_blocked_attempt_observed",
     "sqlite_confinement_verified",
     "unmonitored_allowed_child",
 )
+OPTIONAL_STR_TRUST_FIELDS = (
+    "host_observed_network_reconciliation",
+    "sqlite_confinement",
+    "sqlite_local_mode",
+)
+OPTIONAL_TRUST_FIELDS = OPTIONAL_BOOL_TRUST_FIELDS + OPTIONAL_STR_TRUST_FIELDS
+
+_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_.:=/-]{0,119}$")
+
+
+def _strict_token(value: Any, default: str) -> str:
+    return value if isinstance(value, str) and _TOKEN_RE.fullmatch(value) else default
 
 
 def evidence_bool_status(result: Any) -> str:
@@ -46,7 +60,7 @@ def project_trust_fields(
     if not isinstance(source, dict):
         return {
             "evidence_verified": False,
-            "evidence_trust_class": default_trust_class,
+            "evidence_trust_class": _strict_token(default_trust_class, "advisory_in_process"),
             "events_unforgeable": False,
             "event_authenticity": "unknown",
             "events_authenticated": False,
@@ -55,14 +69,10 @@ def project_trust_fields(
         }
     ev_ver = source.get("evidence_verified") is True
     ev_unforgeable = source.get("events_unforgeable") is True
-    raw_trust_class = source.get("evidence_trust_class")
-    trust_class = raw_trust_class if (isinstance(raw_trust_class, str) and raw_trust_class) else default_trust_class
-    raw_auth = source.get("event_authenticity")
-    ev_auth = raw_auth if (isinstance(raw_auth, str) and raw_auth) else "unknown"
-    raw_comp = source.get("evidence_completeness")
-    ev_comp = raw_comp if (isinstance(raw_comp, str) and raw_comp) else "unknown"
-    raw_corr = source.get("host_observed_network_corroboration")
-    ev_corr = raw_corr if (isinstance(raw_corr, str) and raw_corr) else "not_observed"
+    trust_class = _strict_token(source.get("evidence_trust_class"), _strict_token(default_trust_class, "advisory_in_process"))
+    ev_auth = _strict_token(source.get("event_authenticity"), "unknown")
+    ev_comp = _strict_token(source.get("evidence_completeness"), "unknown")
+    ev_corr = _strict_token(source.get("host_observed_network_corroboration"), "not_observed")
     out: dict[str, Any] = {
         "evidence_verified": ev_ver,
         "evidence_trust_class": trust_class,
@@ -72,7 +82,10 @@ def project_trust_fields(
         "evidence_completeness": ev_comp,
         "host_observed_network_corroboration": ev_corr,
     }
-    for key in OPTIONAL_TRUST_FIELDS:
+    for key in OPTIONAL_BOOL_TRUST_FIELDS:
         if key in source:
-            out[key] = source[key]
+            out[key] = source[key] is True
+    for key in OPTIONAL_STR_TRUST_FIELDS:
+        if key in source:
+            out[key] = _strict_token(source[key], "unknown")
     return out

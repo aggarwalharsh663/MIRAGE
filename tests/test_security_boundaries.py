@@ -21,7 +21,8 @@ from fastapi.testclient import TestClient
 
 from api import main as api_main
 from api import security as api_sec
-from core import access_audit, db, evidence_model, hunter, local_run, monitor, redact
+import container_runner
+from core import access_audit, db, evidence_model, hunter, local_run, monitor, policy, redact
 from evaluation import run_eval
 from mirage import sandbox as sb
 
@@ -214,6 +215,162 @@ class RedactionBoundaryTests(unittest.TestCase):
         )
         self.assertIn("git.EXE", out_cp)
         self.assertNotIn("--version", out_cp)
+
+
+class C6c47b1FixRegressionTests(unittest.TestCase):
+    """Regressions for the c6c47b1 remaining-items fix pass, incl. neighbours."""
+
+    SENTINEL = "SENTINELXYZ"
+
+    def test_unmatched_quote_never_leaks_arguments(self):
+        for cmd in (
+            f'"prog {self.SENTINEL}',
+            f"'prog {self.SENTINEL}",
+            f'"C:\\Program Files\\git.exe {self.SENTINEL}',
+            f'"prog \\" {self.SENTINEL}',
+            f'" {self.SENTINEL}',
+        ):
+            for fmt in (redact.format_process_event, container_runner._format_process_event):
+                out = fmt("os.system", (cmd,))
+                self.assertNotIn(self.SENTINEL, out, (fmt, cmd, out))
+        # Empty / quote-only inputs stay empty, no crash.
+        for cmd in ("", " ", '"', "'", '""', "''", '"" arg'):
+            self.assertNotIn("arg", redact.format_process_event("os.system", (cmd,)))
+
+    def test_quoted_spaced_path_preserved_and_glued_quote_not_split(self):
+        out = redact.format_process_event(
+            "subprocess.Popen", ('"C:\\Program Files\\Git\\cmd\\git.EXE" --version',))
+        self.assertIn("C:\\\\Program Files\\\\Git\\\\cmd\\\\git.EXE", out)
+        self.assertNotIn("--version", out)
+        out_c = container_runner._format_process_event(
+            "os.system", ('"C:\\Program Files\\Git\\cmd\\git.EXE" --version',))
+        self.assertIn("git.EXE", out_c)
+        self.assertNotIn("--version", out_c)
+        # "git"evil is one shell word, not git.
+        out_g = redact.format_process_event("os.system", ('"git"evil status',))
+        self.assertNotEqual(policy._extract_command_raw(out_g), "git")
+        self.assertFalse(policy._command_matches(policy._extract_command_raw(out_g), "git"))
+
+    def test_policy_extraction_full_command(self):
+        spaced = r"subprocess.Popen: ('C:\\Program Files\\Git\\cmd\\git.EXE [REDACTED]',)"
+        self.assertEqual(policy._extract_command_raw(spaced),
+                         r"C:\Program Files\Git\cmd\git.EXE")
+        self.assertEqual(policy._extract_command(spaced), "git.EXE")
+        self.assertTrue(policy._command_matches(
+            policy._extract_command_raw(spaced), r"C:\Program Files\Git\cmd\git.EXE"))
+        # Quoted "git evil" must not match bare git.
+        evil = "os.system: ('git evil [REDACTED]',)"
+        self.assertEqual(policy._extract_command_raw(evil), "git evil")
+        self.assertFalse(policy._command_matches(policy._extract_command_raw(evil), "git"))
+        # Bare git with redacted args still matches; marker-suffixed exe name
+        # round-trips through the formatter without spoofing bare git.
+        ok = redact.format_process_event("os.system", ("git status",))
+        self.assertTrue(policy._command_matches(policy._extract_command_raw(ok), "git"))
+        spoof = redact.format_process_event("os.system", ('"git [REDACTED]"',))
+        self.assertFalse(policy._command_matches(policy._extract_command_raw(spoof), "git"))
+        # Marker variants are not stripped (fail closed).
+        for variant in ("git [redacted]", "git  [REDACTED]", "git\t[REDACTED]",
+                        "git [REDACTED] extra"):
+            target = f"os.system: ({variant!r},)"
+            self.assertFalse(
+                policy._command_matches(policy._extract_command_raw(target), "git"), variant)
+        # Fully quoted legacy target unwraps; quoted-with-args does not.
+        self.assertEqual(policy._extract_command_raw('os.system: (\'"git"\',)'), "git")
+        self.assertNotEqual(policy._extract_command_raw('os.system: (\'"git" evil\',)'), "git")
+
+    def test_denied_interpreter_neighbours(self):
+        for cmd in ("python", "python.exe", "Python.EXE", "python3", "python3.11",
+                    "/usr/bin/python3.11", r"C:\Python311\python.exe", "pythonw.exe",
+                    "powershell.exe", "PowerShell", "cmd.exe", "node.exe", "sh",
+                    "/bin/bash", "python.exe.", "python.exe "):
+            self.assertTrue(policy._is_denied_interpreter(cmd), cmd)
+            self.assertFalse(policy._command_matches(cmd, cmd), cmd)
+        for cmd in ("git", "git.exe", "curl", "pythonista", "node_exporter"):
+            self.assertFalse(policy._is_denied_interpreter(cmd), cmd)
+        ev = {"event": "process_create",
+              "target": r"subprocess.Popen: ('C:\\Python311\\python.exe [REDACTED]',)"}
+        self.assertEqual(policy.check(ev, {"processes": ["python.exe"]})[0], "process")
+
+    def test_trust_projection_strict_types_and_paths_field(self):
+        proj = evidence_model.project_trust_fields({
+            "evidence_verified": True,
+            "snapshot_integrity_verified": "false",
+            "host_observed_network_paths_validated": False,
+            "sqlite_blocked_attempt_observed": 1,
+            "sqlite_confinement_verified": "true",
+            "unmonitored_allowed_child": "yes",
+            "sqlite_confinement": {"x": 1},
+            "sqlite_local_mode": "ADVISORY SENTINEL",
+            "host_observed_network_reconciliation": f"bad {self.SENTINEL}",
+            "event_authenticity": "host_authenticated",
+            "events_unforgeable": True,
+        })
+        self.assertIs(proj["snapshot_integrity_verified"], False)
+        self.assertIs(proj["host_observed_network_paths_validated"], False)
+        self.assertIs(proj["sqlite_blocked_attempt_observed"], False)
+        self.assertIs(proj["sqlite_confinement_verified"], False)
+        self.assertIs(proj["unmonitored_allowed_child"], False)
+        self.assertEqual(proj["sqlite_confinement"], "unknown")
+        self.assertEqual(proj["sqlite_local_mode"], "unknown")
+        self.assertEqual(proj["host_observed_network_reconciliation"], "unknown")
+        self.assertNotIn(self.SENTINEL, str(proj))
+        # Real values pass through; access_audit consumer sees paths field.
+        good = evidence_model.project_trust_fields({
+            "host_observed_network_paths_validated": True,
+            "sqlite_confinement": "os_container_isolated",
+            "sqlite_local_mode": "advisory_allowed",
+            "host_observed_network_reconciliation": "ok_host_port_only_paths_unverified",
+        })
+        self.assertIs(good["host_observed_network_paths_validated"], True)
+        self.assertEqual(good["sqlite_confinement"], "os_container_isolated")
+        report = access_audit.build_report(
+            "tools/demo_tool", {"env": {}, "files": [], "network": []}, [],
+            needed={"env": [], "files": [], "network": [], "source": "manifest"},
+            run_result={"host_observed_network_paths_validated": False,
+                        "host_observed_network_corroboration":
+                        "matched_host_port_only_paths_unverified"})
+        self.assertIs(report["host_observed_network_paths_validated"], False)
+
+    def test_local_run_authenticity_invariant(self):
+        claiming = {
+            "evidence_verified": True, "events_unforgeable": True,
+            "event_authenticity": "host_authenticated",
+            "result": {}, "error": None, "events": [],
+        }
+        with patch.object(local_run, "run_tool", return_value=claiming):
+            lr = local_run.run_local("tools/json_prettifier", 0,
+                                     {"env": {}, "files": [], "network": []})
+        self.assertFalse(lr["events_unforgeable"])
+        self.assertFalse(lr["events_authenticated"])
+        self.assertNotEqual(lr["event_authenticity"], "host_authenticated")
+        self.assertIs(lr["host_observed_network_paths_validated"], False)
+
+    def test_reconcile_reason_never_echoes_raw_target_or_path(self):
+        ok, reason = sb._reconcile_mock_requests(
+            [], [{"type": "net_connect", "target": f"{self.SENTINEL} bare secret"}])
+        self.assertFalse(ok)
+        self.assertNotIn(self.SENTINEL, reason)
+        self.assertIn("count=1", reason)
+        ok, reason = sb._reconcile_mock_requests(
+            [{"path": f"/{self.SENTINEL}"}],
+            [{"type": "net_connect", "target": "http://mock-server:9999/wrong"}])
+        self.assertFalse(ok)
+        self.assertNotIn(self.SENTINEL, reason)
+        self.assertIn("mock_request_path_mismatch", reason)
+
+    def test_container_formatter_matches_core(self):
+        cases = [
+            ("os.system", ('"prog SENTINELXYZ',)),
+            ("os.system", ("git status",)),
+            ("subprocess.Popen", (["git", "status"],)),
+            ("subprocess.Popen", (None, ["git", "status"])),
+            ("_winapi.CreateProcess", (None, '"C:\\Program Files\\git.exe" --version')),
+            ("os.system", (b"git status",)),
+            ("os.system", (123,)),
+        ]
+        for event, args in cases:
+            self.assertEqual(container_runner._format_process_event(event, args),
+                             redact.format_process_event(event, args), (event, args))
 
 
 if __name__ == "__main__":

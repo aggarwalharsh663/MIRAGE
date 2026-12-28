@@ -29,20 +29,69 @@ def _norm(path: str) -> str:
     return os.path.normcase(os.path.realpath(path))
 
 
+def _extract_first_cmdline_token(text: str) -> tuple[str, bool]:
+    """Mirror of core.redact._extract_first_cmdline_token (standalone in-container).
+
+    Keep in sync: quoted spaced paths are preserved, an unmatched quote falls
+    back to the first token (never the whole remainder), and a quoted prefix
+    glued to more text is one word.
+    """
+    s = text.strip()
+    if not s:
+        return "", False
+    if s[0] in ('"', "'"):
+        q = s[0]
+        end = -1
+        i = 1
+        while i < len(s):
+            if q == '"' and s[i] == "\\" and i + 1 < len(s) and s[i + 1] == '"':
+                i += 2
+                continue
+            if s[i] == q:
+                end = i
+                break
+            i += 1
+        if end != -1 and (end + 1 == len(s) or s[end + 1].isspace()):
+            return s[1:end], bool(s[end + 1:].strip())
+        if end == -1 and len(s) > 1 and s[1].isspace():
+            return "", True
+        parts = s[1:].split(None, 1) if end == -1 else s.split(None, 1)
+        if not parts:
+            return "", False
+        return parts[0], len(parts) > 1
+    parts = s.split(None, 1)
+    return parts[0], len(parts) > 1
+
+
 def _format_process_event(event_name: str, args: tuple) -> str:
-    """Keep only the command/executable and redact all process arguments."""
+    """Keep only the command/executable and redact all process arguments.
+
+    Mirrors core.redact.format_process_event, including always appending the
+    `` [REDACTED]`` marker for string commands so policy extraction (strip
+    exactly one marker) cannot be spoofed by a marker-suffixed exe name.
+    """
     def _dec(v) -> str:
         return v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v)
 
     sanitized: tuple = ()
     if isinstance(args, tuple) and args:
         first = args[0]
-        if isinstance(first, (list, tuple)) and first:
-            cmd = _dec(first[0])
-            sanitized = ([cmd, "[REDACTED]"] if len(first) > 1 else [cmd],)
+        if event_name == "subprocess.Popen" and first is None and len(args) > 1:
+            first = args[1]
+        if event_name == "_winapi.CreateProcess":
+            app = _dec(first) if isinstance(first, (str, bytes)) and first else ""
+            cmd_line = _dec(args[1]) if len(args) > 1 and isinstance(args[1], (str, bytes)) and args[1] else ""
+            tok = app or (_extract_first_cmdline_token(cmd_line)[0] if cmd_line.strip() else "")
+            sanitized = (f"{tok} [REDACTED]".strip(),) if tok else ("[REDACTED]",)
+        elif isinstance(first, (list, tuple)) and first:
+            if isinstance(first[0], (str, bytes)):
+                cmd = _dec(first[0])
+                sanitized = ([cmd, "[REDACTED]"] if len(first) > 1 else [cmd],)
+            else:
+                sanitized = ("[REDACTED]",)
         elif isinstance(first, (str, bytes)):
-            parts = _dec(first).strip().split(None, 1)
-            sanitized = (f"{parts[0]} [REDACTED]" if len(parts) > 1 else (parts[0] if parts else ""),)
+            cmd, _has_more = _extract_first_cmdline_token(_dec(first))
+            sanitized = (f"{cmd} [REDACTED]",) if cmd else ("",)
         else:
             sanitized = ("[REDACTED]",)
     return f"{event_name}: {sanitized!r}"[:300]

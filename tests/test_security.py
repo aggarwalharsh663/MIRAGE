@@ -6351,7 +6351,8 @@ def run(args):
             ],
         )
         self.assertFalse(ok)
-        self.assertIn("mock_request_path_mismatch:/b", reason)
+        self.assertIn("mock_request_path_mismatch:observed=2:reported=2", reason)
+        self.assertNotIn("/b", reason)
 
         # access_audit.build_report propagates provenance fields and defaults evidence_verified=False.
         report = access_audit.build_report(
