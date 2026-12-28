@@ -253,6 +253,8 @@ def _reconcile_mock_requests(
     host_l = expected_host.lower()
     port_i = int(expected_port)
     matched = 0
+    unexpected = 0
+    first_unexpected = ""
     reported_paths: list[str] = []
     for ev in events:
         if not isinstance(ev, dict) or ev.get("type") != "net_connect":
@@ -268,6 +270,12 @@ def _reconcile_mock_requests(
                         reported_paths.append(pu.path)
                 except ValueError:
                     pass
+        else:
+            unexpected += 1
+            if not first_unexpected:
+                first_unexpected = raw_t[:120]
+    if unexpected:
+        return False, f"unexpected_net_connect_event:count={unexpected}:first={first_unexpected}"
     if matched != len(mock_requests):
         return False, f"mock_request_event_mismatch:observed={len(mock_requests)}:reported={matched}"
     if not mock_requests:

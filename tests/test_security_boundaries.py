@@ -106,6 +106,24 @@ class DockerReconciliationBoundaryTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "mock_request_paths_missing")
 
+        # Unexpected non-mock destination (evil.example:443) must NEVER be ignored.
+        ok, reason = sb._reconcile_mock_requests(
+            [],
+            [{"type": "net_connect", "target": "evil.example:443"}],
+        )
+        self.assertFalse(ok)
+        self.assertIn("unexpected_net_connect_event:count=1", reason)
+
+        ok, reason = sb._reconcile_mock_requests(
+            [{"path": "/a"}],
+            [
+                {"type": "net_connect", "target": "http://mock-server:9999/a"},
+                {"type": "net_connect", "target": "evil.example:443"},
+            ],
+        )
+        self.assertFalse(ok)
+        self.assertIn("unexpected_net_connect_event:count=1", reason)
+
 
 class SQLiteBoundaryAndMigrationTests(unittest.TestCase):
     """Verify strict SQLite config parsing and atomic quoted-COLLATE refusal."""
