@@ -5430,8 +5430,8 @@ def run(args):
         mon_src = (config.BASE_DIR / "core" / "monitor.py").read_text(encoding="utf-8")
         self.assertIn("os.register_at_fork(after_in_child=_on_fork_child)", mon_src)
         self.assertIn("_is_forked_child = True", mon_src)
-        self.assertIn("if os.getpid() != _owner_pid:", mon_src)
-        self.assertIn("if _is_forked_child:", mon_src)
+        self.assertIn("pid_changed = os.getpid() != _owner_pid", mon_src)
+        self.assertIn("if pid_changed and _is_forked_child:", mon_src)
 
         run_src = (config.BASE_DIR / "core" / "runner.py").read_text(encoding="utf-8")
         self.assertIn("isinstance(got_seq, bool) or not isinstance(got_seq, int)", run_src)

@@ -183,6 +183,7 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
     and verifies row count before committing.
     """
     skip_index_names: set[str] = set()
+    extra_unique_constraints: list[str] = []
     has_single_path_unique = False
     for idx in con.execute("PRAGMA index_list(tools)").fetchall():
         if not idx["unique"]:
@@ -191,6 +192,9 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
         if cols == ["path"]:
             has_single_path_unique = True
             skip_index_names.add(str(idx["name"]))
+        elif idx["origin"] == "u" and cols and cols != ["path", "tenant_id"]:
+            quoted = ", ".join(f'"{c}"' for c in cols)
+            extra_unique_constraints.append(f"UNIQUE({quoted})")
     if not has_single_path_unique:
         return
     tbl_sql_row = con.execute(
@@ -240,6 +244,7 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
     ]
     tmp_name = f"_mirage_tools_mig_{secrets.token_hex(8)}"
     extra_ddl = (", " + ", ".join(extra_defs)) if extra_defs else ""
+    extra_unique_ddl = (", " + ", ".join(extra_unique_constraints)) if extra_unique_constraints else ""
     extra_col_sql = (", " + ", ".join(extra_cols)) if extra_cols else ""
     con.execute("PRAGMA foreign_keys = OFF")
     try:
@@ -251,7 +256,7 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
                 path TEXT NOT NULL,
                 manifest TEXT,
                 tenant_id TEXT NOT NULL DEFAULT 'default'{extra_ddl},
-                UNIQUE(path, tenant_id)
+                UNIQUE(path, tenant_id){extra_unique_ddl}
             )"""
         )
         con.execute(

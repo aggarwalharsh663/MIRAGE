@@ -94,7 +94,7 @@ SENSITIVE_FIELD_RE = re.compile(
     r"credential|credentials|creds|private_keys?|signing_keys?|encryption_keys?|master_keys?|ssh_keys?|"
     r"hmac_keys?|session|session_id|session_keys?|sid|cookie|cookies|cookie_values?|set_cookie|www_authenticate|"
     r"connection_string|database_url|db_url|dsn|api_secret|pgpassword)"
-    r"(?:_hash|_lists?)?$"
+    r"(?:_hash|_lists{0,4})?$"
 )
 
 
@@ -152,14 +152,14 @@ _TEXT_KEY_GROUP = (
     r"session(?:[_-]?id|[_-]?keys?)?|connection[_-]?string|database[_-]?url|db[_-]?url)|"
     r"authorization|proxy[_-]?authorization|www[_-]?authenticate|x-api-key|"
     r"x-auth-token|x-access-token|x-csrf-token|set[_-]?cookie|cookie(?:[_-]?values?|s)?|"
-    r"pwd|pgpassword|pg[_-]?dsn|dsn|creds|sid)(?:[_-]?lists?)?"
+    r"pwd|pgpassword|pg[_-]?dsn|dsn|creds|sid)(?:[_-]?lists{0,4})?"
 )
 
 _SECRET_PATTERNS = (
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}"), rf"\1{REDACTED}"),
     (re.compile(r"(?i)(Token\s+)[A-Za-z0-9._~+/=-]{6,}"), rf"\1{REDACTED}"),
     (re.compile(r"(?i)(Basic\s+)[A-Za-z0-9+/=]{6,}"), rf"\1{REDACTED}"),
-    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@]+:)([^@\s/]+)(@)"), rf"\1{REDACTED}\3"),
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{0,19}://[^:\s/@]+:)([^@\s/]+)(@)"), rf"\1{REDACTED}\3"),
     # Escaped JSON string: \"password\": \"my-secret\"
     (re.compile(rf'(?i)(\\"{ _TEXT_KEY_GROUP }\\"\s*:\s*\\")((?:\\\\.|[^"\\])+)(\\")'), rf"\1{REDACTED}\3"),
     # Double-quoted value (with optional single/double quotes around key, supports = or :, handles \" escapes)

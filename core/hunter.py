@@ -40,12 +40,15 @@ def hunt(tool_dir, args=None):
         if not rows:  # the first run is the baseline
             baseline.update(serious)
             new = []
-        ev_ok = run.get("evidence_verified", True)
+        ev_ok = bool(run.get("evidence_verified", False))
         if not ev_ok:
             new.append(f"unverified evidence: {run.get('evidence_status', 'invalid')}")
         rows.append({"condition": condition, "revealed": bool(new), "new behaviour": "; ".join(new),
                      "score": min(100, sum(f["points"] for f in found)), "error": run["error"] or "",
-                     "evidence_verified": bool(ev_ok), "timed_out": bool(run.get("timed_out", False))})
+                     "evidence_verified": ev_ok,
+                     "evidence_trust_class": run.get("evidence_trust_class", "advisory_in_process"),
+                     "events_unforgeable": bool(run.get("events_unforgeable", False)),
+                     "timed_out": bool(run.get("timed_out", False))})
 
     try:
         _reset()

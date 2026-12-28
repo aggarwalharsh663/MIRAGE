@@ -119,12 +119,33 @@ class RequestSizeLimitMiddleware:
         exceeded = False
         response_started = False
 
+        req_path = scope.get("path", "")
+        trust_hdrs_raw = (
+            (b"x-mirage-trust-class", _ADVISORY_TRUST_BOUNDARY["evidence_trust_class"].encode("ascii")),
+            (b"x-mirage-events-unforgeable", b"false"),
+            (b"x-mirage-tamper-resistant", b"false"),
+            (b"x-mirage-hostile-code-contained", b"false"),
+        ) if req_path.startswith(("/runs", "/api/monitor", "/api/hunt", "/api/audit")) else ()
+
+        def _inject_trust_headers(headers_list):
+            if not trust_hdrs_raw:
+                return headers_list
+            out = list(headers_list)
+            existing = {k.lower() for k, _ in out}
+            for hk, hv in trust_hdrs_raw:
+                if hk not in existing:
+                    out.append((hk, hv))
+            return out
+
         async def _send_413():
             nonlocal response_started
             if response_started:
                 return
             response_started = True
             resp = JSONResponse(status_code=413, content={"detail": "Request payload too large"})
+            if trust_hdrs_raw:
+                for hk, hv in trust_hdrs_raw:
+                    resp.headers.setdefault(hk.decode("ascii"), hv.decode("ascii"))
             await resp(scope, receive, send)
 
         async def tracked_send(message):
@@ -135,6 +156,8 @@ class RequestSizeLimitMiddleware:
                 return
             if message["type"] == "http.response.start":
                 response_started = True
+                if trust_hdrs_raw:
+                    message = {**message, "headers": _inject_trust_headers(message.get("headers", []))}
             await send(message)
 
         async def limited_receive():
@@ -891,3 +914,40 @@ def get_events(request: Request, run_id: int = FPath(ge=1, le=10_000_000)):
             "X-MIRAGE-Hostile-Code-Contained": "false",
         },
     )
+
+
+class _TrustHeadersMiddleware:
+    """Outermost ASGI middleware attaching consistent X-MIRAGE-* trust headers to all run/audit/monitor/hunt responses."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        req_path = scope.get("path", "")
+        if not req_path.startswith(("/runs", "/api/monitor", "/api/hunt", "/api/audit")):
+            await self.app(scope, receive, send)
+            return
+        trust_hdrs = (
+            (b"x-mirage-trust-class", _ADVISORY_TRUST_BOUNDARY["evidence_trust_class"].encode("ascii")),
+            (b"x-mirage-events-unforgeable", b"false"),
+            (b"x-mirage-tamper-resistant", b"false"),
+            (b"x-mirage-hostile-code-contained", b"false"),
+        )
+
+        async def _send_with_trust(message):
+            if message["type"] == "http.response.start":
+                hdrs = list(message.get("headers", []))
+                existing = {k.lower() for k, _ in hdrs}
+                for hk, hv in trust_hdrs:
+                    if hk not in existing:
+                        hdrs.append((hk, hv))
+                message = {**message, "headers": hdrs}
+            await send(message)
+
+        await self.app(scope, receive, _send_with_trust)
+
+
+app.add_middleware(_TrustHeadersMiddleware)
