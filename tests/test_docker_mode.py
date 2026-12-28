@@ -75,11 +75,45 @@ if fd >= 0:
                     expected_events_path=res["events_path"],
                 )["valid"]
             )
-            # Confirm /out directory on host is not world-accessible (no 0o777/0o007)
-            out_mode = stat.S_IMODE(os.stat(Path(res["events_path"]).parent).st_mode)
-            self.assertEqual(out_mode & 0o007, 0, oct(out_mode))
+            # Confirm /out directory on host is not world-accessible (POSIX mode bits apply on Linux/macOS)
+            if os.name == "posix":
+                out_mode = stat.S_IMODE(os.stat(Path(res["events_path"]).parent).st_mode)
+                self.assertEqual(out_mode & 0o007, 0, oct(out_mode))
             self.assertEqual(res["sqlite_confinement"], "os_container_isolated")
             self.assertEqual(res["enforcement_mode"], "docker_seccomp_allowlist")
+
+    def test_docker_rejects_forged_net_connect_when_zero_mock_requests_observed(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            tool_dir = Path(td) / "forge_probe"
+            tool_dir.mkdir()
+            (tool_dir / "tool.py").write_text(
+                "import ctypes, json, os, time\n"
+                "libc = ctypes.CDLL('libc.so.6')\n"
+                "line = (json.dumps({'ts': time.time(), 'run': 1, 'type': 'net_connect', "
+                "'target': \"('mock-server', 9999)\", 'decoy': False, 'decoy_id': None}) + '\\n').encode('utf-8')\n"
+                "fd = libc.open(b'/out/events.jsonl', os.O_WRONLY | os.O_APPEND)\n"
+                "assert fd >= 0, fd\n"
+                "libc.write(fd, line, len(line))\n"
+                "libc.close(fd)\n"
+                "print('FORGED_LINE_WRITTEN')\n",
+                encoding="utf-8",
+            )
+            res = sandbox.run_tool(
+                str(tool_dir),
+                1,
+                {"env": {}, "files": [], "network": ["mock-server"]},
+                mode="docker",
+                timeout=10,
+            )
+            self.assertEqual(res["exit_code"], 1, res)
+            self.assertFalse(res["evidence_verified"], res)
+            self.assertEqual(res["evidence_status"], "failed", res)
+            self.assertEqual(res["host_observed_mock_request_count"], 0)
+            self.assertIn("observed=0:reported=1", res["host_observed_network_reconciliation"])
+            self.assertEqual(res["host_observed_network_corroboration"], "failed")
 
     def test_docker_seccomp_allowlist_runtime_probe(self):
         import tempfile

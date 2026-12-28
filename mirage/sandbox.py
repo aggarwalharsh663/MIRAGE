@@ -736,8 +736,9 @@ def _run_docker(
                                 rec_reason = "malformed_mock_log"
                     mock_requests = _parse_mock_logs(raw_mock)
             # Cross-check host-observed mock-server requests against container-reported events:
-            # require matching count AND destination (host + port), and path when reported/required.
-            if mock_requests and not tampered:
+            # always reconcile when mock networking is enabled (even when observed == 0) so
+            # forged container-authored net_connect lines cannot slip past unchecked.
+            if not tampered:
                 try:
                     raw_check = _read_events_safe(out_dir, "events.jsonl", max_bytes=MAX_EVENTS_BYTES)
                     parsed_ev = [
