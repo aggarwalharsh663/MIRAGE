@@ -6656,22 +6656,35 @@ def run(args):
         from fastapi.testclient import TestClient
         from api import main as api_main, security as api_sec
 
-        # Unit check provenance summary across empty, host-observed, tamper, and mixed events.
+        # Unit check provenance summary: event-kind labels alone NEVER establish host provenance.
         empty_sum = api_main._events_provenance_summary([])
         self.assertEqual(empty_sum["total_events"], 0)
+        self.assertEqual(empty_sum["host_observed_events"], 0)
         self.assertFalse(empty_sum["all_events_host_authenticated"])
-        mixed_sum = api_main._events_provenance_summary([
+        mixed_events = [
             {"event": "runner_control", "target": "exec_start"},
-            {"event": "host_mock_request", "target": "POST /exfil"},
+            {"event": "host_mock_request", "target": "POST /exfil", "host_authenticated": True},
             {"event": "file_open", "target": "~/.env"},
             {"event": "file_open", "target": "monitor_state_tamper", "op": "tamper"},
-        ])
+        ]
+        # Without validated host_authenticated_indices, even self-claimed host_mock_request is unverified.
+        mixed_sum = api_main._events_provenance_summary(mixed_events)
         self.assertEqual(mixed_sum["total_events"], 4)
         self.assertEqual(mixed_sum["runner_control_events"], 1)
-        self.assertEqual(mixed_sum["host_observed_events"], 1)
+        self.assertEqual(mixed_sum["host_observed_events"], 0)
+        self.assertEqual(mixed_sum["unauthenticated_host_label_events"], 1)
         self.assertEqual(mixed_sum["tamper_events"], 1)
-        self.assertEqual(mixed_sum["unverified_in_process_or_container_events"], 1)
+        self.assertEqual(mixed_sum["unverified_in_process_or_container_events"], 2)
         self.assertFalse(mixed_sum["all_events_host_authenticated"])
+        # With validated host_authenticated_indices={1}, index 1 is counted as host_observed_events.
+        auth_sum = api_main._events_provenance_summary(mixed_events, host_authenticated_indices={1})
+        self.assertEqual(auth_sum["host_observed_events"], 1)
+        self.assertEqual(auth_sum["unauthenticated_host_label_events"], 0)
+        self.assertFalse(auth_sum["all_events_host_authenticated"])
+        # All indices authenticated -> mathematically consistent True.
+        all_sum = api_main._events_provenance_summary([mixed_events[1]], host_authenticated_indices={0})
+        self.assertEqual(all_sum["host_observed_events"], 1)
+        self.assertTrue(all_sum["all_events_host_authenticated"])
 
         # Route contract: default is bare list; ?envelope=true returns explicit trust boundary agreeing with headers.
         fake_events = [
@@ -6697,9 +6710,10 @@ def run(args):
             self.assertEqual(body["trust_boundary"]["evidence_trust_class"], r_env.headers["x-mirage-trust-class"])
             self.assertFalse(body["trust_boundary"]["events_unforgeable"])
             self.assertEqual(r_env.headers["x-mirage-events-unforgeable"], "false")
-            self.assertEqual(body["provenance_summary"]["host_observed_events"], 1)
+            self.assertEqual(body["provenance_summary"]["host_observed_events"], 0)
+            self.assertEqual(body["provenance_summary"]["unauthenticated_host_label_events"], 1)
             self.assertEqual(body["provenance_summary"]["runner_control_events"], 1)
-            self.assertEqual(body["provenance_summary"]["unverified_in_process_or_container_events"], 1)
+            self.assertEqual(body["provenance_summary"]["unverified_in_process_or_container_events"], 2)
             self.assertFalse(body["provenance_summary"]["all_events_host_authenticated"])
 
         # Missing run -> 404 with trust headers preserved.

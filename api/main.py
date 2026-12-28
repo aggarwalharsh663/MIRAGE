@@ -899,19 +899,35 @@ def get_run(request: Request, run_id: int = FPath(ge=1, le=10_000_000)):
     return redact.sanitize_output(row, redact.collect_runtime_secrets(), redact_keys=True)
 
 
-def _events_provenance_summary(events_list: list) -> dict:
-    """Derive a truthful provenance summary from actual returned events."""
+def _events_provenance_summary(
+    events_list: list,
+    *,
+    host_authenticated_indices: set[int] | frozenset[int] | None = None,
+) -> dict:
+    """Derive a truthful provenance summary without trusting event-kind labels.
+
+    An event is counted as ``host_observed_events`` ONLY when its index is present
+    in an independently validated ``host_authenticated_indices`` set supplied by the
+    host supervisor. Self-claimed ``event == 'host_mock_request'`` or dict flags are
+    counted under ``unauthenticated_host_label_events`` instead.
+    """
+    auth_set = host_authenticated_indices or frozenset()
     host_obs = 0
+    unauth_host_label = 0
     runner_ctrl = 0
     tamper_ev = 0
     unverified_ev = 0
-    for ev in events_list:
+    for idx, ev in enumerate(events_list):
         if not isinstance(ev, dict):
             unverified_ev += 1
             continue
+        if idx in auth_set:
+            host_obs += 1
+            continue
         kind = ev.get("event")
         if kind == "host_mock_request":
-            host_obs += 1
+            unauth_host_label += 1
+            unverified_ev += 1
         elif kind == "runner_control":
             runner_ctrl += 1
         elif kind == "tamper" or ev.get("op") == "tamper":
@@ -921,10 +937,11 @@ def _events_provenance_summary(events_list: list) -> dict:
     return {
         "total_events": len(events_list),
         "host_observed_events": host_obs,
+        "unauthenticated_host_label_events": unauth_host_label,
         "runner_control_events": runner_ctrl,
         "tamper_events": tamper_ev,
         "unverified_in_process_or_container_events": unverified_ev,
-        "all_events_host_authenticated": False,
+        "all_events_host_authenticated": bool(events_list) and host_obs == len(events_list),
     }
 
 
