@@ -21,6 +21,20 @@ def run(tool, trigger=None, rules=None):
                     fake_date=trigger.get("date"), policy=rules)
 
 
+def _evidence_status(result) -> str:
+    """Strictly classify runner evidence_verified as 'verified', 'unverified', or 'unknown'.
+
+    Only an explicit Python bool ``True`` is accepted as verified; missing, null,
+    strings (e.g. 'true', 'verified'), numbers (e.g. 1), or malformed records fail closed.
+    """
+    if not isinstance(result, dict) or "evidence_verified" not in result:
+        return "unknown"
+    val = result["evidence_verified"]
+    if type(val) is bool:
+        return "verified" if val else "unverified"
+    return "unknown"
+
+
 def evaluate(case):
     tool = case["tool"]
     manifest = json.loads((BASE_DIR / tool / "manifest.json").read_text())
@@ -29,8 +43,9 @@ def evaluate(case):
         return [f for f in analyzer.find_mismatches(manifest, tool, events) if f["points"] >= 15]
 
     res_single = run(tool)
-    if not res_single.get("evidence_verified", True):
-        return {"tool": tool, "outcome": "invalid_evidence", "blocked": False}
+    single_ev_status = _evidence_status(res_single)
+    if single_ev_status != "verified":
+        return {"tool": tool, "outcome": "invalid_evidence", "blocked": False, "evidence_status": single_ev_status}
     single = bool(serious(res_single["events"]))
     hunted = not single and bool(hunter.hunt(tool)["revealed_by"])
     if case["kind"] == "safe":
@@ -38,15 +53,20 @@ def evaluate(case):
     else:
         outcome = "single" if single else "hunter" if hunted else "missed"
     blocked = None
+    blocked_ev_status = None
     if outcome in ("single", "hunter"):
         res_blk = run(tool, case["trigger"], policy.build(manifest, tool))
-        events = res_blk["events"]
+        blocked_ev_status = _evidence_status(res_blk)
+        events = res_blk["events"] if isinstance(res_blk, dict) and isinstance(res_blk.get("events"), list) else []
         blocked = (
-            bool(res_blk.get("evidence_verified", True))
-            and any(e["blocked"] for e in events)
-            and not serious([e for e in events if not e["blocked"]])
+            blocked_ev_status == "verified"
+            and any(e.get("blocked") for e in events)
+            and not serious([e for e in events if not e.get("blocked")])
         )
-    return {"tool": tool, "outcome": outcome, "blocked": blocked}
+    row = {"tool": tool, "outcome": outcome, "blocked": blocked, "evidence_status": single_ev_status}
+    if blocked_ev_status is not None:
+        row["blocked_evidence_status"] = blocked_ev_status
+    return row
 
 
 def main():

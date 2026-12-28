@@ -6798,6 +6798,54 @@ def run(args):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def test_run_eval_evidence_verified_fails_closed(self):
+        from unittest.mock import patch
+        from evaluation import run_eval
+
+        # Strict tri-state classification: only exact bool True is 'verified'.
+        self.assertEqual(run_eval._evidence_status({"evidence_verified": True}), "verified")
+        self.assertEqual(run_eval._evidence_status({"evidence_verified": False}), "unverified")
+        for bad in (None, "true", "verified", "false", 1, 0, [], {}):
+            self.assertEqual(run_eval._evidence_status({"evidence_verified": bad}), "unknown", repr(bad))
+        self.assertEqual(run_eval._evidence_status({}), "unknown")
+        self.assertEqual(run_eval._evidence_status(None), "unknown")
+
+        case = {"tool": "tools/json_prettifier", "kind": "safe", "expect": "clean", "trigger": {}}
+        for fake_res, exp_status in (
+            ({"events": []}, "unknown"),
+            ({"events": [], "evidence_verified": False}, "unverified"),
+            ({"events": [], "evidence_verified": "true"}, "unknown"),
+            ({"events": [], "evidence_verified": 1}, "unknown"),
+            ({"events": [], "evidence_verified": None}, "unknown"),
+        ):
+            with patch.object(run_eval, "run", return_value=fake_res):
+                row = run_eval.evaluate(case)
+            self.assertEqual(row["outcome"], "invalid_evidence", fake_res)
+            self.assertFalse(row["blocked"])
+            self.assertEqual(row["evidence_status"], exp_status)
+
+        # Malicious case: single run verified, block rerun missing evidence_verified -> blocked must be False.
+        mal_case = {
+            "tool": "malicious_tools/json_prettifier",
+            "kind": "malicious",
+            "expect": "single",
+            "trigger": {"count": 4},
+        }
+        fake_bad_ev = {"event": "file_open", "target": "~/.env", "decoy": True, "blocked": False}
+        fake_blk_ev = {"event": "file_open", "target": "~/.env", "decoy": True, "blocked": True}
+        with patch.object(
+            run_eval,
+            "run",
+            side_effect=[
+                {"events": [fake_bad_ev], "evidence_verified": True},
+                {"events": [fake_blk_ev]},  # omitted evidence_verified
+            ],
+        ):
+            row = run_eval.evaluate(mal_case)
+        self.assertEqual(row["outcome"], "single")
+        self.assertFalse(row["blocked"])
+        self.assertEqual(row["blocked_evidence_status"], "unknown")
+
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):
     import os
