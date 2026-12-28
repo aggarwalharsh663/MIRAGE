@@ -250,8 +250,6 @@ def _reconcile_mock_requests(
     """
     from urllib.parse import urlparse as _urlparse
 
-    if not mock_requests:
-        return True, "no_mock_requests"
     host_l = expected_host.lower()
     port_i = int(expected_port)
     matched = 0
@@ -270,8 +268,10 @@ def _reconcile_mock_requests(
                         reported_paths.append(pu.path)
                 except ValueError:
                     pass
-    if matched < len(mock_requests):
+    if matched != len(mock_requests):
         return False, f"mock_request_event_mismatch:observed={len(mock_requests)}:reported={matched}"
+    if not mock_requests:
+        return True, "no_mock_requests"
     observed_paths = [
         req["path"].split("?", 1)[0]
         for req in mock_requests

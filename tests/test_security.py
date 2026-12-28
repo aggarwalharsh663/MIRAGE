@@ -6320,7 +6320,25 @@ def run(args):
             ],
         )
         self.assertFalse(ok)
-        self.assertIn("mock_request_extra_reported_paths:1", reason)
+        self.assertIn("observed=2:reported=3", reason)
+        # Extra host:port-only reported events must fail closed.
+        ok, reason = _sb._reconcile_mock_requests(
+            observed,
+            [{"type": "net_connect", "target": "('mock-server', 9999)"}] * 4,
+        )
+        self.assertFalse(ok)
+        self.assertIn("observed=2:reported=4", reason)
+        # Forged event when zero mock requests were observed must fail closed.
+        ok, reason = _sb._reconcile_mock_requests(
+            [],
+            [{"type": "net_connect", "target": "('mock-server', 9999)"}],
+        )
+        self.assertFalse(ok)
+        self.assertIn("observed=0:reported=1", reason)
+        # Zero observed and zero reported -> no_mock_requests.
+        ok, reason = _sb._reconcile_mock_requests([], [])
+        self.assertTrue(ok)
+        self.assertEqual(reason, "no_mock_requests")
         ok, reason = _sb._reconcile_mock_requests(
             observed,
             [
