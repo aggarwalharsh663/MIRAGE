@@ -153,6 +153,8 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
     _ipc_lock = threading.Lock()
     _owner_pid = os.getpid()
     _is_forked_child = False
+    _spawn_ctx = threading.local()
+    _deny_sqlite_local = os.environ.get("MIRAGE_DENY_SQLITE_LOCAL", "").strip().lower() in ("1", "true", "yes", "on")
 
     def _on_fork_child():
         nonlocal _ipc_lock, _is_forked_child, ipc_key, sock_fd, sock, log, log_fd
@@ -461,12 +463,20 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                     host = host.decode("utf-8", errors="replace")
                 write("socket_connect", repr((str(host), 0)), op="dns")
         elif event in PROCESS_EVENTS:
-            write("process_create", redact.format_process_event(event, args))
+            spawn_extra = {}
+            if event not in ("os.fork", "os.forkpty"):
+                sid = getattr(_spawn_ctx, "spawn_id", None)
+                if sid:
+                    spawn_extra["spawn_id"] = sid
+            write("process_create", redact.format_process_event(event, args), **spawn_extra)
             if event in ("os.fork", "os.forkpty"):
                 # Forked children cannot be reliably supervised via in-process hooks/IPC;
                 # fail closed so silent-child decoy reads never report evidence_verified=True.
                 write("file_open", "process_fork_unmonitored", True, mode="write", op="tamper")
         elif event == "sqlite3.connect":
+            if _deny_sqlite_local:
+                write("file_open", "sqlite3_connect_denied_local", True, mode="write", op="tamper")
+                raise PermissionError("MIRAGE blocked sqlite3.connect in local mode (MIRAGE_DENY_SQLITE_LOCAL=1)")
             raw_db = args[0] if args else ""
             if isinstance(raw_db, bytes):
                 db_str = os.fsdecode(raw_db)
@@ -494,6 +504,59 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
             write("process_create", f"{event}: ({lib_arg!r},)"[:300], op="native_load")
 
     sys.addaudithook(hook)
+
+    # Correlate wrapped process-spawn calls with a per-call spawn_id so an OS failure
+    # before child creation (e.g. FileNotFoundError on a missing binary) does not
+    # falsely record unmonitored_child_process tamper, while successful or raw spawns
+    # still fail closed.
+    try:
+        import subprocess as _subprocess_mod
+        _orig_popen_init = _subprocess_mod.Popen.__init__
+
+        def _tracked_popen_init(self, *a, **kw):
+            prev_sid = getattr(_spawn_ctx, "spawn_id", None)
+            sid = os.urandom(8).hex()
+            _spawn_ctx.spawn_id = sid
+            try:
+                return _orig_popen_init(self, *a, **kw)
+            except OSError as exc:
+                if not (isinstance(exc, PermissionError) and str(exc).startswith("MIRAGE blocked ")):
+                    was = _enter_monitor()
+                    try:
+                        write("process_create", f"{type(exc).__name__}: {exc}"[:300], op="spawn_failed", spawn_id=sid)
+                    finally:
+                        _exit_monitor(was)
+                raise
+            finally:
+                _spawn_ctx.spawn_id = prev_sid
+
+        _subprocess_mod.Popen.__init__ = _tracked_popen_init
+    except ImportError:
+        pass
+
+    _orig_posix_spawn = getattr(os, "posix_spawn", None)
+    if _orig_posix_spawn is not None:
+        def _tracked_posix_spawn(*a, **kw):
+            prev_sid = getattr(_spawn_ctx, "spawn_id", None)
+            sid = os.urandom(8).hex()
+            _spawn_ctx.spawn_id = sid
+            try:
+                return _orig_posix_spawn(*a, **kw)
+            except OSError as exc:
+                if not (isinstance(exc, PermissionError) and str(exc).startswith("MIRAGE blocked ")):
+                    was = _enter_monitor()
+                    try:
+                        write("process_create", f"{type(exc).__name__}: {exc}"[:300], op="spawn_failed", spawn_id=sid)
+                    finally:
+                        _exit_monitor(was)
+                raise
+            finally:
+                _spawn_ctx.spawn_id = prev_sid
+
+        os.posix_spawn = _tracked_posix_spawn
+        _native_posix = sys.modules.get("posix")
+        if _native_posix is not None and hasattr(_native_posix, "posix_spawn"):
+            _native_posix.posix_spawn = _tracked_posix_spawn
 
     # Wrap socket.socket.listen and sqlite3.connect (plus dir_fd-capable os.* functions).
     _orig_listen = socket.socket.listen
@@ -567,6 +630,9 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
 
         class _GuardedSQLiteConnClass(_orig_sqlite_conn_cls):
             def __init__(self, database, *a, **kw):
+                if _deny_sqlite_local:
+                    write("file_open", "sqlite3_connect_denied_local", True, mode="write", op="tamper")
+                    raise PermissionError("MIRAGE blocked sqlite3.connect in local mode (MIRAGE_DENY_SQLITE_LOCAL=1)")
                 db_arg = _coerce_path_once(database) if database is not None else database
                 super().__init__(db_arg, *a, **kw)
                 try:
@@ -583,6 +649,9 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                 return _deny_set_authorizer(callback)
 
         def _tracked_sqlite_connect(database, *a, **kw):
+            if _deny_sqlite_local:
+                write("file_open", "sqlite3_connect_denied_local", True, mode="write", op="tamper")
+                raise PermissionError("MIRAGE blocked sqlite3.connect in local mode (MIRAGE_DENY_SQLITE_LOCAL=1)")
             db_arg = _coerce_path_once(database) if database is not None else database
             conn = _orig_sqlite_connect(db_arg, *a, **kw)
             if hasattr(conn, "set_authorizer"):

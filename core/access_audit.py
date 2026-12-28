@@ -197,7 +197,7 @@ def _count_item(item, events, used):
     return 0
 
 
-def build_report(tool_dir, grants, events, needed=None, exit_code=0):
+def build_report(tool_dir, grants, events, needed=None, exit_code=0, run_result=None):
     """The AccessReport. Every finding is backed by an evidence line."""
     sets = collect_sets(tool_dir, grants, events, needed)
     granted, needed_flat, used = _flat(sets["granted"]), _flat(sets["needed"]), _flat(sets["used"])
@@ -247,15 +247,26 @@ def build_report(tool_dir, grants, events, needed=None, exit_code=0):
     if llm_extra:
         score = min(100, score + 20)
     level = "unknown" if failed_start else _level(score)
-    return {"tool": tool_dir, "needed_source": sets["needed"]["source"],
-            "scope": SCOPE_NOTE,
-            "granted": granted, "needed": needed_flat, "used": used,
-            "over_granted": over, "unused": unused, "used_but_not_needed": suspicious,
-            "llm_extra": llm_extra,
-            "score": score, "level": level,
-            "score_rule": "70 * over_granted/granted, plus 30 if used_but_not_needed is not empty",
-            "summary": f"Granted {n_granted} secrets, needed {n_granted - n_over}, used {n_used}",
-            "evidence": evidence}
+    report = {"tool": tool_dir, "needed_source": sets["needed"]["source"],
+              "scope": SCOPE_NOTE,
+              "granted": granted, "needed": needed_flat, "used": used,
+              "over_granted": over, "unused": unused, "used_but_not_needed": suspicious,
+              "llm_extra": llm_extra,
+              "score": score, "level": level,
+              "score_rule": "70 * over_granted/granted, plus 30 if used_but_not_needed is not empty",
+              "summary": f"Granted {n_granted} secrets, needed {n_granted - n_over}, used {n_used}",
+              "evidence": evidence}
+    if isinstance(run_result, dict):
+        report["evidence_verified"] = bool(run_result.get("evidence_verified", False))
+        report["evidence_trust_class"] = run_result.get("evidence_trust_class", "advisory_in_process")
+        report["events_unforgeable"] = bool(run_result.get("events_unforgeable", False))
+        if "event_authenticity" in run_result:
+            report["event_authenticity"] = run_result["event_authenticity"]
+        if "host_observed_network_corroboration" in run_result:
+            report["host_observed_network_corroboration"] = run_result["host_observed_network_corroboration"]
+        if "host_observed_mock_request_count" in run_result:
+            report["host_observed_mock_request_count"] = int(run_result["host_observed_mock_request_count"])
+    return report
 
 
 def audit_tool(tool_dir, grants, mode="local", run_index=0, needed=None):
@@ -264,7 +275,7 @@ def audit_tool(tool_dir, grants, mode="local", run_index=0, needed=None):
     result = run_tool(tool_dir, run_index, grants, mode=mode)
     with open(result["events_path"], encoding="utf-8") as f:
         events = [json.loads(line) for line in f if line.strip()]
-    return result, build_report(tool_dir, grants, events, needed, exit_code=result["exit_code"])
+    return result, build_report(tool_dir, grants, events, needed, exit_code=result["exit_code"], run_result=result)
 
 
 # ---------- Step 4: minimal grants + re-verify ----------

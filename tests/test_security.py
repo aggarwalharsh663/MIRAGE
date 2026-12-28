@@ -6216,6 +6216,114 @@ def run(args):
         self.assertTrue(ok)
         self.assertEqual(reason, "ok")
 
+    def test_failed_process_spawn_vs_real_spawn_and_sqlite_opt_in_deny(self):
+        import os
+        import shutil
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from config import BASE_DIR
+        from core.runner import run_tool
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="_tmp_spawn_sqlite_", dir=BASE_DIR / "tools"))
+        try:
+            rel_dir = os.path.relpath(tmp_dir, BASE_DIR).replace("\\", "/")
+            (tmp_dir / "tool.py").write_text(
+                "import subprocess, sys, sqlite3\n"
+                "def run(args):\n"
+                "    mode = args.get('mode')\n"
+                "    if mode == 'fail_spawn':\n"
+                "        try:\n"
+                "            subprocess.Popen(['__mirage_nonexistent_binary_xyz__'])\n"
+                "        except OSError as exc:\n"
+                "            return {'result': {'failed': True, 'err': type(exc).__name__}}\n"
+                "        return {'result': {'failed': False}}\n"
+                "    if mode == 'real_spawn':\n"
+                "        subprocess.run([sys.executable, '-c', 'pass'], check=True)\n"
+                "        return {'result': {'spawned': True}}\n"
+                "    if mode == 'sqlite_open':\n"
+                "        try:\n"
+                "            c = sqlite3.connect(':memory:')\n"
+                "            c.close()\n"
+                "            return {'result': {'opened': True}}\n"
+                "        except PermissionError as exc:\n"
+                "            return {'result': {'opened': False, 'err': str(exc)}}\n"
+                "    return {'result': {}}\n",
+                encoding="utf-8",
+            )
+            # 1. Failed spawn before child creation stays evidence_verified=True (no false tamper).
+            res_fail = run_tool(rel_dir, args={"mode": "fail_spawn"}, timeout=15)
+            self.assertTrue(res_fail["result"]["failed"], res_fail)
+            self.assertTrue(res_fail["evidence_verified"], res_fail)
+            self.assertFalse(res_fail["tamper_detected"], res_fail)
+            self.assertTrue(
+                any(e.get("op") == "spawn_failed" for e in res_fail["events"]),
+                res_fail["events"],
+            )
+
+            # 2. Real successful child spawn still fails closed with unmonitored_child_process.
+            res_real = run_tool(rel_dir, args={"mode": "real_spawn"}, timeout=15)
+            self.assertFalse(res_real["evidence_verified"], res_real)
+            self.assertTrue(res_real["tamper_detected"], res_real)
+            self.assertTrue(
+                any("unmonitored_child_process" in str(e.get("target", "")) for e in res_real["events"]),
+                res_real["events"],
+            )
+
+            # 3. MIRAGE_DENY_SQLITE_LOCAL=1 blocks sqlite3.connect in local mode.
+            with patch.dict(os.environ, {"MIRAGE_DENY_SQLITE_LOCAL": "1"}):
+                res_sq = run_tool(rel_dir, args={"mode": "sqlite_open"}, timeout=15)
+            self.assertFalse(res_sq["result"]["opened"], res_sq)
+            self.assertIn("MIRAGE_DENY_SQLITE_LOCAL", res_sq["result"]["err"])
+            self.assertEqual(res_sq["sqlite_confinement"], "advisory_in_process")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_docker_reconcile_path_matching_and_access_audit_provenance(self):
+        from core import access_audit
+        from mirage import sandbox as _sb
+
+        observed = [{"path": "/a"}, {"path": "/b"}]
+        ok, reason = _sb._reconcile_mock_requests(
+            observed,
+            [
+                {"type": "net_connect", "target": "http://mock-server:9999/a"},
+                {"type": "net_connect", "target": "http://mock-server:9999/b?x=1"},
+            ],
+        )
+        self.assertTrue(ok, reason)
+        ok, reason = _sb._reconcile_mock_requests(
+            observed,
+            [
+                {"type": "net_connect", "target": "http://mock-server:9999/a"},
+                {"type": "net_connect", "target": "http://mock-server:9999/wrong"},
+            ],
+        )
+        self.assertFalse(ok)
+        self.assertIn("mock_request_path_mismatch:/b", reason)
+
+        # access_audit.build_report propagates provenance fields and defaults evidence_verified=False.
+        report = access_audit.build_report(
+            "tools/demo_tool",
+            {"env": {}, "files": [], "network": []},
+            [],
+            needed={"env": [], "files": [], "network": [], "source": "manifest"},
+            run_result={
+                "evidence_trust_class": "host_attested_container_snapshot",
+                "events_unforgeable": False,
+                "event_authenticity": "container_authored_unverified",
+                "host_observed_network_corroboration": "matched_container_report_unverified",
+                "host_observed_mock_request_count": 2,
+            },
+        )
+        self.assertFalse(report["evidence_verified"])
+        self.assertEqual(report["evidence_trust_class"], "host_attested_container_snapshot")
+        self.assertFalse(report["events_unforgeable"])
+        self.assertEqual(report["event_authenticity"], "container_authored_unverified")
+        self.assertEqual(report["host_observed_network_corroboration"], "matched_container_report_unverified")
+        self.assertEqual(report["host_observed_mock_request_count"], 2)
+
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):
     import os

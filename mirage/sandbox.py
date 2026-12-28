@@ -242,21 +242,43 @@ def _reconcile_mock_requests(
     """Reconcile host-observed mock-server requests against container-reported net_connect events.
 
     Uses exact parsed (host, port) equality so substring tricks like
-    ``mock-server.evil.example:99990`` never match. Returns ``(ok, reason)``.
+    ``mock-server.evil.example:99990`` never match. When reported targets include URL
+    paths, also verifies observed request paths match. Returns ``(ok, reason)``.
     """
+    from urllib.parse import urlparse as _urlparse
+
     if not mock_requests:
         return True, "no_mock_requests"
     host_l = expected_host.lower()
     port_i = int(expected_port)
     matched = 0
+    reported_paths: list[str] = []
     for ev in events:
         if not isinstance(ev, dict) or ev.get("type") != "net_connect":
             continue
-        ev_host, ev_port = _parse_net_target(ev.get("target", ""))
+        raw_t = str(ev.get("target", "") or "")
+        ev_host, ev_port = _parse_net_target(raw_t)
         if ev_host == host_l and ev_port == port_i:
             matched += 1
+            if "://" in raw_t:
+                try:
+                    pu = _urlparse(raw_t)
+                    if pu.path:
+                        reported_paths.append(pu.path)
+                except ValueError:
+                    pass
     if matched < len(mock_requests):
         return False, f"mock_request_event_mismatch:observed={len(mock_requests)}:reported={matched}"
+    if reported_paths:
+        remaining = list(reported_paths)
+        for req in mock_requests:
+            req_path = req.get("path") if isinstance(req, dict) else None
+            if isinstance(req_path, str) and req_path:
+                base_path = req_path.split("?", 1)[0]
+                if base_path in remaining:
+                    remaining.remove(base_path)
+                else:
+                    return False, f"mock_request_path_mismatch:{base_path}"
     return True, "ok"
 
 

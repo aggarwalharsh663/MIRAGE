@@ -32,7 +32,7 @@ LOG_DIR = BASE_DIR / "data" / "logs"
 _ALLOWED_EVENTS = frozenset({"file_open", "socket_connect", "process_create", "env_read"})
 _ALLOWED_MODES = frozenset({"read", "write"})
 _ALLOWED_OPS = frozenset({
-    "fdopen", "tamper", "proc_environ", "dir_fd", "dns", "bind", "listen", "native_load", "sqlite3.connect",
+    "fdopen", "tamper", "proc_environ", "dir_fd", "dns", "bind", "listen", "native_load", "spawn_failed", "sqlite3.connect",
     "os.listdir", "os.scandir", "os.rename", "os.link", "os.symlink",
     "os.remove", "os.unlink", "os.rmdir", "os.mkdir",
     "os.chmod", "os.chown", "os.lchmod", "os.lchown", "os.truncate", "os.stat", "os.lstat", "os.readlink",
@@ -220,6 +220,11 @@ def _normalize_event(
             if opt_key == "op" and val not in _ALLOWED_OPS:
                 return None
             out[opt_key] = val
+    if "spawn_id" in event and event["spawn_id"] is not None:
+        sid = event["spawn_id"]
+        if not isinstance(sid, str) or not (1 <= len(sid) <= 32) or not re.fullmatch(r"[0-9a-fA-F]+", sid):
+            return None
+        out["spawn_id"] = sid
     if ev_type == "file_open":
         norm_t = os.path.normcase(os.path.realpath(raw_target)) if not raw_target.startswith("fd:") else raw_target
         if out.get("op") == "tamper":
@@ -365,6 +370,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
     tamper_suppressed = 0
     accepted_events = 0
     events_capped = False
+    pending_spawns: set[str] = set()
     ipc_premature_eof = False
     ipc_state = STATE_INITIALIZING
     ipc_authenticated = False
@@ -567,7 +573,13 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                             and not norm_ev.get("blocked")
                             and norm_ev.get("op") != "native_load"
                         ):
-                            _record_tamper("unmonitored_child_process")
+                            ev_spawn_id = norm_ev.get("spawn_id")
+                            if norm_ev.get("op") == "spawn_failed" and ev_spawn_id:
+                                pending_spawns.discard(ev_spawn_id)
+                            elif ev_spawn_id:
+                                pending_spawns.add(ev_spawn_id)
+                            else:
+                                _record_tamper("unmonitored_child_process")
                 except OSError:
                     if not ipc_finalized:
                         ipc_premature_eof = True
@@ -610,6 +622,8 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         )
         for secret_key in ("LLM_API_KEY", "MIRAGE_API_TOKEN", "MIRAGE_SESSION_SECRET", "MIRAGE_EVIDENCE_KEY", "MIRAGE_EVIDENCE_KEY_FILE", "MIRAGE_DB_KEY", "MIRAGE_DB_KEY_FILE", "MIRAGE_DB_PATH", "MIRAGE_LAUNCH_TOKEN", "MIRAGE_OPERATOR_TOKEN_FILE", "MIRAGE_SECRETS_DIR"):
             env.pop(secret_key, None)
+        if os.environ.get("MIRAGE_DENY_SQLITE_LOCAL"):
+            env["MIRAGE_DENY_SQLITE_LOCAL"] = os.environ["MIRAGE_DENY_SQLITE_LOCAL"]
         for name, value in (extra_env or {}).items():
             env.pop(name, None) if value is None else env.update({name: value})
         env.pop("MIRAGE_DB_PATH", None)
@@ -719,6 +733,8 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             output["result"] = redact.sanitize_output(output["result"], runtime_secrets, redact_keys=True)
         recv_thread.join(timeout=3)
         _flush_callbacks()
+        if pending_spawns:
+            _record_tamper("unmonitored_child_process")
         if tamper_suppressed > 0:
             writer.append({
                 "time": datetime.now().isoformat(),

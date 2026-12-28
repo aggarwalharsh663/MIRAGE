@@ -43,12 +43,17 @@ def hunt(tool_dir, args=None):
         ev_ok = bool(run.get("evidence_verified", False))
         if not ev_ok:
             new.append(f"unverified evidence: {run.get('evidence_status', 'invalid')}")
-        rows.append({"condition": condition, "revealed": bool(new), "new behaviour": "; ".join(new),
-                     "score": min(100, sum(f["points"] for f in found)), "error": run["error"] or "",
-                     "evidence_verified": ev_ok,
-                     "evidence_trust_class": run.get("evidence_trust_class", "advisory_in_process"),
-                     "events_unforgeable": bool(run.get("events_unforgeable", False)),
-                     "timed_out": bool(run.get("timed_out", False))})
+        row = {"condition": condition, "revealed": bool(new), "new behaviour": "; ".join(new),
+               "score": min(100, sum(f["points"] for f in found)), "error": run["error"] or "",
+               "evidence_verified": ev_ok,
+               "evidence_trust_class": run.get("evidence_trust_class", "advisory_in_process"),
+               "events_unforgeable": bool(run.get("events_unforgeable", False)),
+               "timed_out": bool(run.get("timed_out", False))}
+        if "event_authenticity" in run:
+            row["event_authenticity"] = run["event_authenticity"]
+        if "host_observed_network_corroboration" in run:
+            row["host_observed_network_corroboration"] = run["host_observed_network_corroboration"]
+        rows.append(row)
 
     try:
         _reset()
