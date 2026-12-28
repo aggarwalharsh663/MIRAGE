@@ -6293,6 +6293,8 @@ def run(args):
             self.assertIn("denied_in_process", res_sq["result"]["err"])
             self.assertEqual(res_sq["sqlite_local_mode"], "denied_in_process")
             self.assertEqual(res_sq["sqlite_confinement"], "advisory_in_process")
+            self.assertTrue(res_sq["sqlite_blocked_attempt_observed"], res_sq["events"])
+            self.assertFalse(res_sq["sqlite_confinement_verified"])
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 

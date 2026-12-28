@@ -814,6 +814,18 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                 "decoy": False,
                 "blocked": True,
             })
+    sqlite_blocked_attempt_observed = any(
+        isinstance(e, dict)
+        and e.get("event") == "file_open"
+        and bool(e.get("blocked"))
+        and (
+            e.get("op") == "sqlite3.connect"
+            or str(e.get("target", "")).startswith(
+                ("sqlite3_connect_denied_local", "sqlite_attach:", "sqlite_authorizer_")
+            )
+        )
+        for e in verified_events
+    )
     return {
         **output,
         "events": verified_events,
@@ -839,6 +851,8 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         "enforcement_mode": "advisory_in_process",
         "sqlite_confinement": "advisory_in_process",
         "sqlite_local_mode": sqlite_local_mode,
+        "sqlite_blocked_attempt_observed": sqlite_blocked_attempt_observed,
+        "sqlite_confinement_verified": False,
         "unresolved_spawn_count": len(unresolved_spawns),
         "policy_allowed_spawn_count": len(policy_allowed_spawns),
         "unmonitored_allowed_child": unmonitored_allowed_child,
