@@ -373,5 +373,41 @@ class C6c47b1FixRegressionTests(unittest.TestCase):
                              redact.format_process_event(event, args), (event, args))
 
 
+class UntrustedBoundaryEnforcementTests(unittest.TestCase):
+    """Verify untrusted execution fails closed and weak Docker configs are rejected."""
+
+    def test_validate_docker_cmd_rejects_weak_or_privileged_configs(self):
+        good = [
+            "docker", "run",
+            "--user", "10001:10001",
+            "--read-only",
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--security-opt", "seccomp=/tmp/seccomp.json",
+            "--memory", "256m",
+            "--cpus", "1.0",
+            "--pids-limit", "64",
+            "--network", "none",
+            "mirage-sandbox:latest",
+        ]
+        sb._validate_docker_cmd(good)
+        for bad_flag in ("--privileged", "--pid=host", "--network=host", "/var/run/docker.sock:/var/run/docker.sock"):
+            with self.assertRaises(PermissionError, msg=bad_flag):
+                sb._validate_docker_cmd(good + [bad_flag])
+        root_cmd = list(good)
+        root_cmd[root_cmd.index("10001:10001")] = "0:0"
+        with self.assertRaises(PermissionError):
+            sb._validate_docker_cmd(root_cmd)
+        with self.assertRaises(PermissionError):
+            sb._validate_docker_cmd([x for x in good if x != "--read-only"])
+
+    def test_untrusted_local_refused_and_docker_unavailable_never_falls_back(self):
+        with self.assertRaises(PermissionError):
+            sb.run_tool("tools/json_prettifier", 0, {}, mode="local", allow_local=True, untrusted=True)
+        with patch.object(sb, "_ensure_docker_ready", side_effect=sb.DockerUnavailableError("down")):
+            with self.assertRaises(sb.DockerUnavailableError):
+                sb.run_tool("tools/json_prettifier", 0, {}, mode="docker")
+
+
 if __name__ == "__main__":
     unittest.main()

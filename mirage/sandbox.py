@@ -510,6 +510,31 @@ def verify_docker_evidence(
     return {"valid": True, "status": "verified", "reason": "ok", "events": ver["events"]}
 
 
+def _validate_docker_cmd(cmd: list[str]) -> None:
+    """Fail closed if a generated Docker run command lacks required isolation flags or adds dangerous ones."""
+    if not isinstance(cmd, list) or not cmd:
+        raise PermissionError("Invalid Docker command configuration")
+    joined = " ".join(str(x) for x in cmd)
+    for forbidden in ("--privileged", "--pid=host", "--network=host", "--net=host", "docker.sock"):
+        if forbidden in joined:
+            raise PermissionError(f"Refusing Docker run with forbidden host-escape setting: {forbidden}")
+    if "--read-only" not in cmd:
+        raise PermissionError("Refusing Docker run without --read-only root filesystem")
+    if "--cap-drop" not in cmd or "ALL" not in cmd:
+        raise PermissionError("Refusing Docker run without --cap-drop ALL")
+    if "no-new-privileges" not in joined:
+        raise PermissionError("Refusing Docker run without --security-opt no-new-privileges")
+    if "seccomp=" not in joined:
+        raise PermissionError("Refusing Docker run without explicit seccomp profile")
+    for req_flag in ("--user", "--pids-limit", "--memory", "--cpus", "--network"):
+        if req_flag not in cmd:
+            raise PermissionError(f"Refusing Docker run missing required isolation flag: {req_flag}")
+    user_idx = cmd.index("--user")
+    user_val = str(cmd[user_idx + 1]).strip() if user_idx + 1 < len(cmd) else ""
+    if not user_val or user_val in ("0", "root") or user_val.startswith("0:") or user_val.startswith("root:"):
+        raise PermissionError(f"Refusing Docker run with privileged user: {user_val!r}")
+
+
 def _run_docker(
     tool_path: Path,
     run_index: int,
@@ -668,6 +693,7 @@ def _run_docker(
             IMAGE_NAME, "/tool/tool.py", "/out/events.jsonl",
         ]
 
+        _validate_docker_cmd(cmd)
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         deadline = time.monotonic() + timeout
         prev_lines = 0
@@ -909,6 +935,7 @@ def run_tool(
     mode: str = "docker",
     timeout: int = DEFAULT_TIMEOUT,
     allow_local: bool = False,
+    untrusted: bool = False,
 ) -> RunResult:
     """Run a tool in an isolated Docker container or local audit-hook fallback."""
     if not isinstance(run_index, int) or run_index < 0:
@@ -923,6 +950,10 @@ def run_tool(
         return _run_docker(tool_path, run_index, grants or {}, timeout)
     if mode == "local":
         from core.runner import enforce_local_allowed
+        if untrusted:
+            raise PermissionError(
+                f"Refusing to run explicitly untrusted tool {tool_dir!r} in advisory mode='local'; use mode='docker'."
+            )
         is_untrusted = not _is_bundled(tool_path) and not allow_local and os.environ.get("MIRAGE_ALLOW_LOCAL") != "1"
         enforce_local_allowed(str(tool_dir), untrusted=is_untrusted)
         logging.getLogger(__name__).warning(

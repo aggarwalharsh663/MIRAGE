@@ -40,7 +40,8 @@ def run_local(tool_dir, run_index, grants, timeout=30, untrusted: bool = False):
     report = run_tool(tool_dir, manifest.get("sample_args", {}), timeout,
                       extra_env={**env, "MIRAGE_DECOY_ENV": ",".join(env)},
                       home_files=access_audit.expand_files(grants.get("files", [])),
-                      clean_env=True)
+                      clean_env=True,
+                      untrusted=untrusted)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     safe_name = "".join(c if c.isalnum() or c in "-_." else "." for c in tool_dir.strip("/\\"))
     events_path = (LOG_DIR / f"audit.{safe_name}.run{int(run_index)}.jsonl").resolve()
