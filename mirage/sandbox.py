@@ -752,6 +752,29 @@ def _run_docker(
                 except Exception:
                     tampered = True
                     rec_reason = "reconcile_error"
+        else:
+            # No mock-server grant means container ran with --network none; still reconcile
+            # reported events so forged/uncorroborated net_connect lines cannot bypass checks.
+            if not tampered:
+                try:
+                    raw_check = _read_events_safe(out_dir, "events.jsonl", max_bytes=MAX_EVENTS_BYTES)
+                    parsed_ev = [
+                        json.loads(ln)
+                        for ln in raw_check.decode("utf-8").splitlines()
+                        if ln.strip()
+                    ]
+                    no_grant_net = [
+                        ev for ev in parsed_ev
+                        if isinstance(ev, dict) and ev.get("type") == "net_connect"
+                    ]
+                    if no_grant_net:
+                        tampered = True
+                        rec_reason = f"no_grant_network_event_mismatch:reported={len(no_grant_net)}"
+                    else:
+                        rec_reason = "no_mock_requests"
+                except Exception:
+                    tampered = True
+                    rec_reason = "reconcile_error"
 
         if not timed_out and not _verify_events_file(
             events_path,

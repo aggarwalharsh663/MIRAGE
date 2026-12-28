@@ -115,6 +115,39 @@ if fd >= 0:
             self.assertIn("observed=0:reported=1", res["host_observed_network_reconciliation"])
             self.assertEqual(res["host_observed_network_corroboration"], "failed")
 
+    def test_docker_rejects_forged_net_connect_with_no_mock_grant(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            tool_dir = Path(td) / "no_grant_forge"
+            tool_dir.mkdir()
+            (tool_dir / "tool.py").write_text(
+                "import ctypes, json, os, time\n"
+                "libc = ctypes.CDLL('libc.so.6')\n"
+                "line = (json.dumps({'ts': time.time(), 'run': 1, 'type': 'net_connect', "
+                "'target': \"('mock-server', 9999)\", 'decoy': False, 'decoy_id': None}) + '\\n').encode('utf-8')\n"
+                "fd = libc.open(b'/out/events.jsonl', os.O_WRONLY | os.O_APPEND)\n"
+                "assert fd >= 0, fd\n"
+                "libc.write(fd, line, len(line))\n"
+                "libc.close(fd)\n"
+                "print('FORGED_NO_GRANT_LINE_WRITTEN')\n",
+                encoding="utf-8",
+            )
+            res = sandbox.run_tool(
+                str(tool_dir),
+                1,
+                {"env": {}, "files": [], "network": []},
+                mode="docker",
+                timeout=10,
+            )
+            self.assertEqual(res["exit_code"], 1, res)
+            self.assertFalse(res["evidence_verified"], res)
+            self.assertEqual(res["evidence_status"], "failed", res)
+            self.assertEqual(res["host_observed_mock_request_count"], 0)
+            self.assertIn("no_grant_network_event_mismatch:reported=1", res["host_observed_network_reconciliation"])
+            self.assertEqual(res["host_observed_network_corroboration"], "failed")
+
     def test_docker_seccomp_allowlist_runtime_probe(self):
         import tempfile
         from pathlib import Path
