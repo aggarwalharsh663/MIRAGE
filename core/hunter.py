@@ -40,19 +40,25 @@ def hunt(tool_dir, args=None):
         if not rows:  # the first run is the baseline
             baseline.update(serious)
             new = []
-        ev_ok = bool(run.get("evidence_verified", False))
+        ev_ok = run.get("evidence_verified") is True
+        ev_unforgeable = run.get("events_unforgeable") is True
+        raw_auth = run.get("event_authenticity")
+        ev_auth = raw_auth if (isinstance(raw_auth, str) and raw_auth) else "unknown"
+        ev_authenticated = (ev_auth == "host_authenticated" and ev_unforgeable)
         if not ev_ok:
             new.append(f"unverified evidence: {run.get('evidence_status', 'invalid')}")
         row = {"condition": condition, "revealed": bool(new), "new behaviour": "; ".join(new),
                "score": min(100, sum(f["points"] for f in found)), "error": run["error"] or "",
                "evidence_verified": ev_ok,
                "evidence_trust_class": run.get("evidence_trust_class", "advisory_in_process"),
-               "events_unforgeable": bool(run.get("events_unforgeable", False)),
+               "events_unforgeable": ev_unforgeable,
+               "event_authenticity": ev_auth,
+               "events_authenticated": ev_authenticated,
+               "evidence_completeness": run.get("evidence_completeness") or "unknown",
+               "host_observed_network_corroboration": run.get("host_observed_network_corroboration") or "not_observed",
                "timed_out": bool(run.get("timed_out", False))}
-        if "event_authenticity" in run:
-            row["event_authenticity"] = run["event_authenticity"]
-        if "host_observed_network_corroboration" in run:
-            row["host_observed_network_corroboration"] = run["host_observed_network_corroboration"]
+        if "snapshot_integrity_verified" in run:
+            row["snapshot_integrity_verified"] = run["snapshot_integrity_verified"]
         rows.append(row)
 
     try:

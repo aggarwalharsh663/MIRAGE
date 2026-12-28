@@ -257,15 +257,22 @@ def build_report(tool_dir, grants, events, needed=None, exit_code=0, run_result=
               "summary": f"Granted {n_granted} secrets, needed {n_granted - n_over}, used {n_used}",
               "evidence": evidence}
     if isinstance(run_result, dict):
-        report["evidence_verified"] = bool(run_result.get("evidence_verified", False))
+        ev_ver = run_result.get("evidence_verified") is True
+        ev_unforgeable = run_result.get("events_unforgeable") is True
+        raw_auth = run_result.get("event_authenticity")
+        ev_auth = raw_auth if (isinstance(raw_auth, str) and raw_auth) else "unknown"
+        report["evidence_verified"] = ev_ver
         report["evidence_trust_class"] = run_result.get("evidence_trust_class", "advisory_in_process")
-        report["events_unforgeable"] = bool(run_result.get("events_unforgeable", False))
+        report["events_unforgeable"] = ev_unforgeable
+        report["event_authenticity"] = ev_auth
+        report["events_authenticated"] = (ev_auth == "host_authenticated" and ev_unforgeable)
+        report["evidence_completeness"] = run_result.get("evidence_completeness") or "unknown"
+        report["host_observed_network_corroboration"] = (
+            run_result.get("host_observed_network_corroboration") or "not_observed"
+        )
         for opt_field in (
             "snapshot_integrity_verified",
-            "evidence_completeness",
-            "event_authenticity",
             "host_observed_network_reconciliation",
-            "host_observed_network_corroboration",
         ):
             if opt_field in run_result:
                 report[opt_field] = run_result[opt_field]

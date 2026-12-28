@@ -6870,6 +6870,65 @@ def run(args):
         self.assertFalse(row["blocked"])
         self.assertEqual(row["blocked_evidence_status"], "unknown")
 
+    def test_downstream_consumers_distinguish_snapshot_integrity_from_event_authenticity(self):
+        from unittest.mock import patch
+        from core import access_audit, hunter
+
+        # 1. access_audit: legacy result with only evidence_verified=True -> unknown authenticity, NOT authenticated.
+        legacy = access_audit.build_report(
+            "tools/demo_tool",
+            {"env": {}, "files": [], "network": []},
+            [],
+            needed={"env": [], "files": [], "network": [], "source": "manifest"},
+            run_result={"evidence_verified": True},
+        )
+        self.assertTrue(legacy["evidence_verified"])
+        self.assertEqual(legacy["event_authenticity"], "unknown")
+        self.assertFalse(legacy["events_authenticated"])
+        self.assertEqual(legacy["evidence_completeness"], "unknown")
+
+        # 2. access_audit: Docker snapshot valid, container-authored -> NOT authenticated.
+        docker_snap = access_audit.build_report(
+            "tools/demo_tool",
+            {"env": {}, "files": [], "network": []},
+            [],
+            needed={"env": [], "files": [], "network": [], "source": "manifest"},
+            run_result={
+                "evidence_verified": True,
+                "snapshot_integrity_verified": True,
+                "events_unforgeable": False,
+                "event_authenticity": "container_authored_unverified",
+                "evidence_completeness": "complete_snapshot_only",
+                "host_observed_network_corroboration": "matched_paths_container_report_unverified",
+            },
+        )
+        self.assertTrue(docker_snap["snapshot_integrity_verified"])
+        self.assertFalse(docker_snap["events_authenticated"])
+        self.assertEqual(docker_snap["event_authenticity"], "container_authored_unverified")
+
+        # 3. hunter: truthy non-bool evidence_verified="true" is NOT accepted; snapshot-only NOT authenticated.
+        fake_run = {
+            "events": [],
+            "error": None,
+            "evidence_verified": "true",
+            "snapshot_integrity_verified": True,
+            "events_unforgeable": False,
+            "event_authenticity": "container_authored_unverified",
+            "evidence_completeness": "complete_snapshot_only",
+            "timed_out": False,
+        }
+        with patch.object(hunter, "run_tool", return_value=fake_run), \
+             patch.object(hunter, "MAX_RUNS", 1), \
+             patch.object(hunter, "ENV_TESTS", []), \
+             patch.object(hunter, "DATE_TESTS", []):
+            hres = hunter.hunt("tools/json_prettifier")
+        row0 = hres["rows"][0]
+        self.assertFalse(row0["evidence_verified"])
+        self.assertFalse(row0["events_authenticated"])
+        self.assertEqual(row0["event_authenticity"], "container_authored_unverified")
+        self.assertEqual(row0["evidence_completeness"], "complete_snapshot_only")
+        self.assertTrue(row0["snapshot_integrity_verified"])
+
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):
     import os
