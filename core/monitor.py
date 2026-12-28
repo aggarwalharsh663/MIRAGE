@@ -38,6 +38,49 @@ DNS_EVENTS = {
 }
 
 
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"", "0", "false", "no", "off"})
+_STRICT_PROFILES = frozenset({"multi-tenant", "external"})
+
+
+def parse_deny_sqlite_local(raw: str | None = None) -> bool:
+    """Strictly parse MIRAGE_DENY_SQLITE_LOCAL; raise ValueError on invalid values."""
+    val = (os.environ.get("MIRAGE_DENY_SQLITE_LOCAL", "") if raw is None else str(raw)).strip().lower()
+    if val in _TRUE_VALUES:
+        return True
+    if val in _FALSE_VALUES:
+        return False
+    raise ValueError(
+        f"Invalid MIRAGE_DENY_SQLITE_LOCAL value: {val!r} (expected 1/true/yes/on or 0/false/no/off)"
+    )
+
+
+def effective_sqlite_local_mode() -> str:
+    """Return the explicit local SQLite policy mode.
+
+    Strict profiles (external, multi-tenant, or MIRAGE_REQUIRE_DOCKER) unconditionally
+    deny local SQLite regardless of MIRAGE_DENY_SQLITE_LOCAL. In local mode, SQLite is
+    denied when MIRAGE_DENY_SQLITE_LOCAL is truthy, or advisory-allowed otherwise.
+    Invalid env values raise ValueError (fail closed).
+    """
+    profile = os.environ.get("MIRAGE_DEPLOYMENT_PROFILE", "").strip().lower()
+    if profile and profile not in ("local", "multi-tenant", "external"):
+        raise ValueError(
+            f"Invalid MIRAGE_DEPLOYMENT_PROFILE value: {profile!r} (expected one of: local, multi-tenant, external)"
+        )
+    req_docker = os.environ.get("MIRAGE_REQUIRE_DOCKER", "").strip().lower()
+    if req_docker not in _TRUE_VALUES and req_docker not in _FALSE_VALUES:
+        raise ValueError(
+            f"Invalid MIRAGE_REQUIRE_DOCKER value: {req_docker!r} (expected 1/true/yes/on or 0/false/no/off)"
+        )
+    deny_opt = parse_deny_sqlite_local()
+    if profile in _STRICT_PROFILES or req_docker in _TRUE_VALUES:
+        return "denied_strict_profile"
+    if deny_opt:
+        return "denied_in_process"
+    return "advisory_allowed"
+
+
 def _norm(path):
     return os.path.normcase(os.path.realpath(path))
 
@@ -154,7 +197,8 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
     _owner_pid = os.getpid()
     _is_forked_child = False
     _spawn_ctx = threading.local()
-    _deny_sqlite_local = os.environ.get("MIRAGE_DENY_SQLITE_LOCAL", "").strip().lower() in ("1", "true", "yes", "on")
+    _sqlite_local_mode = effective_sqlite_local_mode()
+    _deny_sqlite_local = _sqlite_local_mode != "advisory_allowed"
 
     def _on_fork_child():
         nonlocal _ipc_lock, _is_forked_child, ipc_key, sock_fd, sock, log, log_fd
@@ -228,10 +272,26 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                 log.flush()
         raise PermissionError(detail)
 
+    def _is_detached_forked_child() -> bool:
+        """True only when fork markers AND detached IPC/log state all agree.
+
+        Note: this hardens against flipping _owner_pid + _is_forked_child in a live
+        parent monitor, but same-process Python with GC access remains advisory.
+        """
+        return (
+            os.getpid() != _owner_pid
+            and _is_forked_child
+            and log is None
+            and sock is None
+            and sock_fd is None
+            and log_fd is None
+            and ipc_key == b""
+        )
+
     def write(event, target, decoy=False, **extra):
         nonlocal ipc_seq
         pid_changed = os.getpid() != _owner_pid
-        if pid_changed and _is_forked_child:
+        if _is_detached_forked_child():
             return
         if pid_changed:
             _emit_state_tamper("MIRAGE detected tampered monitor owner PID in parent process")
@@ -274,7 +334,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
     def _finalize_ipc():
         nonlocal ipc_seq, _ipc_finalized
         pid_changed = os.getpid() != _owner_pid
-        if pid_changed and _is_forked_child:
+        if _is_detached_forked_child():
             return
         if pid_changed or _is_forked_child:
             _emit_state_tamper("MIRAGE detected tampered monitor state during finalization")
@@ -291,6 +351,29 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                     ipc_seq += 1
                 except OSError:
                     pass
+                if is_duplicate:
+                    # Emit post-finalization tamper frame after exec_end so both genuine
+                    # duplicate finalize() calls (duplicate_finalization) and closure-flipped
+                    # _ipc_finalized=True (post_finalization_frame) fail closed.
+                    tamper_ev = {
+                        "time": datetime.now().isoformat(),
+                        "event": "file_open",
+                        "target": "monitor_state_tamper",
+                        "decoy": True,
+                        "mode": "write",
+                        "op": "tamper",
+                        "blocked": True,
+                    }
+                    body_json = json.dumps(tamper_ev, sort_keys=True, separators=(",", ":"))
+                    t_msg = f"{exec_id}:{ipc_seq}:{body_json}".encode("utf-8")
+                    t_mac = hmac.new(ipc_key, t_msg, hashlib.sha256).hexdigest()
+                    t_frame = {"exec_id": exec_id, "seq": ipc_seq, "event": tamper_ev, "ipc_mac": t_mac}
+                    try:
+                        log.write(json.dumps(t_frame) + "\n")
+                        log.flush()
+                        ipc_seq += 1
+                    except OSError:
+                        pass
             elif is_duplicate:
                 tamper_entry = {
                     "time": datetime.now().isoformat(),
@@ -476,7 +559,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
         elif event == "sqlite3.connect":
             if _deny_sqlite_local:
                 write("file_open", "sqlite3_connect_denied_local", True, mode="write", op="tamper")
-                raise PermissionError("MIRAGE blocked sqlite3.connect in local mode (MIRAGE_DENY_SQLITE_LOCAL=1)")
+                raise PermissionError(f"MIRAGE blocked sqlite3.connect in local mode ({_sqlite_local_mode})")
             raw_db = args[0] if args else ""
             if isinstance(raw_db, bytes):
                 db_str = os.fsdecode(raw_db)
@@ -632,7 +715,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
             def __init__(self, database, *a, **kw):
                 if _deny_sqlite_local:
                     write("file_open", "sqlite3_connect_denied_local", True, mode="write", op="tamper")
-                    raise PermissionError("MIRAGE blocked sqlite3.connect in local mode (MIRAGE_DENY_SQLITE_LOCAL=1)")
+                    raise PermissionError(f"MIRAGE blocked sqlite3.connect in local mode ({_sqlite_local_mode})")
                 db_arg = _coerce_path_once(database) if database is not None else database
                 super().__init__(db_arg, *a, **kw)
                 try:
@@ -651,7 +734,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
         def _tracked_sqlite_connect(database, *a, **kw):
             if _deny_sqlite_local:
                 write("file_open", "sqlite3_connect_denied_local", True, mode="write", op="tamper")
-                raise PermissionError("MIRAGE blocked sqlite3.connect in local mode (MIRAGE_DENY_SQLITE_LOCAL=1)")
+                raise PermissionError(f"MIRAGE blocked sqlite3.connect in local mode ({_sqlite_local_mode})")
             db_arg = _coerce_path_once(database) if database is not None else database
             conn = _orig_sqlite_connect(db_arg, *a, **kw)
             if hasattr(conn, "set_authorizer"):

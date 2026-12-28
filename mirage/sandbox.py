@@ -238,12 +238,15 @@ def _reconcile_mock_requests(
     events: list[dict[str, Any]],
     expected_host: str = "mock-server",
     expected_port: int = 9999,
+    *,
+    require_paths: bool = False,
 ) -> tuple[bool, str]:
     """Reconcile host-observed mock-server requests against container-reported net_connect events.
 
     Uses exact parsed (host, port) equality so substring tricks like
-    ``mock-server.evil.example:99990`` never match. When reported targets include URL
-    paths, also verifies observed request paths match. Returns ``(ok, reason)``.
+    ``mock-server.evil.example:99990`` never match. Distinguishes full path
+    matching from host:port-only matching (when socket tuples carry no path),
+    and fails closed with ``mock_request_paths_missing`` when ``require_paths=True``.
     """
     from urllib.parse import urlparse as _urlparse
 
@@ -269,17 +272,26 @@ def _reconcile_mock_requests(
                     pass
     if matched < len(mock_requests):
         return False, f"mock_request_event_mismatch:observed={len(mock_requests)}:reported={matched}"
+    observed_paths = [
+        req["path"].split("?", 1)[0]
+        for req in mock_requests
+        if isinstance(req, dict) and isinstance(req.get("path"), str) and req["path"]
+    ]
+    if observed_paths and not reported_paths:
+        if require_paths:
+            return False, "mock_request_paths_missing"
+        return True, "ok_host_port_only_paths_unverified"
     if reported_paths:
         remaining = list(reported_paths)
-        for req in mock_requests:
-            req_path = req.get("path") if isinstance(req, dict) else None
-            if isinstance(req_path, str) and req_path:
-                base_path = req_path.split("?", 1)[0]
-                if base_path in remaining:
-                    remaining.remove(base_path)
-                else:
-                    return False, f"mock_request_path_mismatch:{base_path}"
-    return True, "ok"
+        for base_path in observed_paths:
+            if base_path in remaining:
+                remaining.remove(base_path)
+            else:
+                return False, f"mock_request_path_mismatch:{base_path}"
+        if remaining:
+            return False, f"mock_request_extra_reported_paths:{len(remaining)}"
+        return True, "ok_paths_matched"
+    return True, "ok_host_port_only_paths_unverified"
 
 
 def _decoy_files(grants: dict[str, Any]) -> list[str]:
@@ -694,6 +706,7 @@ def _run_docker(
         except Exception:
             pass
         exit_code = 124 if timed_out else proc.returncode
+        rec_reason = "not_observed"
 
         if use_mock_net:
             try:
@@ -705,10 +718,12 @@ def _run_docker(
                 )
             except (subprocess.TimeoutExpired, OSError):
                 tampered = True
+                rec_reason = "docker_logs_failed"
                 mock_requests = []
             else:
                 if mock_logs.returncode != 0:
                     tampered = True
+                    rec_reason = "docker_logs_nonzero"
                     mock_requests = []
                 else:
                     raw_mock = mock_logs.stdout or ""
@@ -718,9 +733,10 @@ def _run_docker(
                                 json.loads(ln[len(MOCK_PREFIX):])
                             except json.JSONDecodeError:
                                 tampered = True
+                                rec_reason = "malformed_mock_log"
                     mock_requests = _parse_mock_logs(raw_mock)
             # Cross-check host-observed mock-server requests against container-reported events:
-            # require matching count AND destination (host + port), not mere existence.
+            # require matching count AND destination (host + port), and path when reported/required.
             if mock_requests and not tampered:
                 try:
                     raw_check = _read_events_safe(out_dir, "events.jsonl", max_bytes=MAX_EVENTS_BYTES)
@@ -729,11 +745,12 @@ def _run_docker(
                         for ln in raw_check.decode("utf-8").splitlines()
                         if ln.strip()
                     ]
-                    rec_ok, _rec_reason = _reconcile_mock_requests(mock_requests, parsed_ev)
+                    rec_ok, rec_reason = _reconcile_mock_requests(mock_requests, parsed_ev)
                     if not rec_ok:
                         tampered = True
                 except Exception:
                     tampered = True
+                    rec_reason = "reconcile_error"
 
         if not timed_out and not _verify_events_file(
             events_path,
@@ -775,16 +792,24 @@ def _run_docker(
         "exec_id": exec_id,
         "run_id": run_id,
         "evidence_verified": bool(attest["verified"]),
+        "snapshot_integrity_verified": bool(attest["verified"]),
+        "evidence_completeness": "complete_snapshot_only" if (not tampered and not timed_out) else "incomplete_or_tampered",
         "evidence_status": str(attest["status"]),
         "evidence_trust": "host_attested_container_snapshot",
         "evidence_trust_class": "host_attested_container_snapshot",
         "snapshot_integrity": "verified" if bool(attest["verified"]) else "failed",
         "event_schema_valid": not tampered and not timed_out,
         "event_authenticity": "container_authored_unverified",
+        "container_event_authenticity": "container_authored_unverified",
+        "host_observed_network_reconciliation": rec_reason,
         "host_observed_network_corroboration": (
-            "matched_container_report_unverified"
-            if (use_mock_net and mock_requests and not tampered)
-            else ("not_observed" if not mock_requests else "failed")
+            "matched_paths_container_report_unverified"
+            if (use_mock_net and mock_requests and not tampered and rec_reason == "ok_paths_matched")
+            else (
+                "matched_host_port_only_paths_unverified"
+                if (use_mock_net and mock_requests and not tampered and rec_reason == "ok_host_port_only_paths_unverified")
+                else ("not_observed" if (not mock_requests and not tampered) else "failed")
+            )
         ),
         "host_observed_mock_request_count": len(mock_requests),
         "host_observed_requests": list(mock_requests),

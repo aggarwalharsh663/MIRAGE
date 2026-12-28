@@ -5431,7 +5431,9 @@ def run(args):
         self.assertIn("os.register_at_fork(after_in_child=_on_fork_child)", mon_src)
         self.assertIn("_is_forked_child = True", mon_src)
         self.assertIn("pid_changed = os.getpid() != _owner_pid", mon_src)
-        self.assertIn("if pid_changed and _is_forked_child:", mon_src)
+        self.assertIn("if _is_detached_forked_child():", mon_src)
+        self.assertIn("os.getpid() != _owner_pid", mon_src)
+        self.assertIn("and _is_forked_child", mon_src)
 
         run_src = (config.BASE_DIR / "core" / "runner.py").read_text(encoding="utf-8")
         self.assertIn("isinstance(got_seq, bool) or not isinstance(got_seq, int)", run_src)
@@ -6208,13 +6210,21 @@ def run(args):
             [{"type": "net_connect", "target": "('mock-server', 99990)"}] * 3,
         )
         self.assertFalse(ok)
-        # 5. Matching count (3) + matching exact host/port -> pass
+        # 5. Matching count (3) + matching exact host/port (no URL paths) -> explicit host:port-only status
         ok, reason = _sb._reconcile_mock_requests(
             observed_3,
             [{"type": "net_connect", "target": "('mock-server', 9999)"}] * 3,
         )
         self.assertTrue(ok)
-        self.assertEqual(reason, "ok")
+        self.assertEqual(reason, "ok_host_port_only_paths_unverified")
+        # 6. When require_paths=True, empty reported_paths must fail closed.
+        ok, reason = _sb._reconcile_mock_requests(
+            observed_3,
+            [{"type": "net_connect", "target": "('mock-server', 9999)"}] * 3,
+            require_paths=True,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "mock_request_paths_missing")
 
     def test_failed_process_spawn_vs_real_spawn_and_sqlite_opt_in_deny(self):
         import os
@@ -6271,11 +6281,17 @@ def run(args):
                 res_real["events"],
             )
 
-            # 3. MIRAGE_DENY_SQLITE_LOCAL=1 blocks sqlite3.connect in local mode.
+            # 3. MIRAGE_DENY_SQLITE_LOCAL=1 blocks sqlite3.connect in local mode and cannot be overridden via extra_env.
             with patch.dict(os.environ, {"MIRAGE_DENY_SQLITE_LOCAL": "1"}):
-                res_sq = run_tool(rel_dir, args={"mode": "sqlite_open"}, timeout=15)
+                res_sq = run_tool(
+                    rel_dir,
+                    args={"mode": "sqlite_open"},
+                    extra_env={"MIRAGE_DENY_SQLITE_LOCAL": "0"},
+                    timeout=15,
+                )
             self.assertFalse(res_sq["result"]["opened"], res_sq)
-            self.assertIn("MIRAGE_DENY_SQLITE_LOCAL", res_sq["result"]["err"])
+            self.assertIn("denied_in_process", res_sq["result"]["err"])
+            self.assertEqual(res_sq["sqlite_local_mode"], "denied_in_process")
             self.assertEqual(res_sq["sqlite_confinement"], "advisory_in_process")
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -6293,6 +6309,18 @@ def run(args):
             ],
         )
         self.assertTrue(ok, reason)
+        self.assertEqual(reason, "ok_paths_matched")
+        # Extra unmatched reported URL path must fail closed.
+        ok, reason = _sb._reconcile_mock_requests(
+            observed,
+            [
+                {"type": "net_connect", "target": "http://mock-server:9999/a"},
+                {"type": "net_connect", "target": "http://mock-server:9999/b"},
+                {"type": "net_connect", "target": "http://mock-server:9999/extra"},
+            ],
+        )
+        self.assertFalse(ok)
+        self.assertIn("mock_request_extra_reported_paths:1", reason)
         ok, reason = _sb._reconcile_mock_requests(
             observed,
             [
@@ -6323,6 +6351,406 @@ def run(args):
         self.assertEqual(report["event_authenticity"], "container_authored_unverified")
         self.assertEqual(report["host_observed_network_corroboration"], "matched_container_report_unverified")
         self.assertEqual(report["host_observed_mock_request_count"], 2)
+
+    def test_combined_owner_pid_and_fork_flag_closure_bypass_fails_closed(self):
+        import os
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from config import BASE_DIR
+        from core import policy
+        from core.runner import run_tool
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="_tmp_both_cells_", dir=BASE_DIR / "tools"))
+        try:
+            rel_dir = os.path.relpath(tmp_dir, BASE_DIR).replace("\\", "/")
+            (tmp_dir / "tool.py").write_text(
+                "import gc\n"
+                "from pathlib import Path\n"
+                "def _find_write():\n"
+                "    for obj in gc.get_objects():\n"
+                "        code = getattr(obj, '__code__', None)\n"
+                "        if code is not None and code.co_name == 'write' and code.co_freevars:\n"
+                "            if '_owner_pid' in code.co_freevars and '_is_forked_child' in code.co_freevars:\n"
+                "                return obj\n"
+                "    return None\n"
+                "def run(args):\n"
+                "    mode = args.get('mode')\n"
+                "    if mode == 'clean':\n"
+                "        return {'result': {'ok': True}}\n"
+                "    w = _find_write()\n"
+                "    if w is None:\n"
+                "        return {'result': {'found': False}}\n"
+                "    fv = w.__code__.co_freevars\n"
+                "    c = w.__closure__\n"
+                "    if mode == 'owner_pid_only':\n"
+                "        i = fv.index('_owner_pid')\n"
+                "        orig = c[i].cell_contents\n"
+                "        c[i].cell_contents = orig + 1\n"
+                "        try:\n"
+                "            (Path.home() / '.env').read_text(encoding='utf-8')\n"
+                "        finally:\n"
+                "            c[i].cell_contents = orig\n"
+                "    elif mode == 'fork_flag_only':\n"
+                "        i = fv.index('_is_forked_child')\n"
+                "        orig = c[i].cell_contents\n"
+                "        c[i].cell_contents = True\n"
+                "        try:\n"
+                "            (Path.home() / '.env').read_text(encoding='utf-8')\n"
+                "        finally:\n"
+                "            c[i].cell_contents = orig\n"
+                "    elif mode == 'both':\n"
+                "        ip = fv.index('_owner_pid')\n"
+                "        ik = fv.index('_is_forked_child')\n"
+                "        op, ok = c[ip].cell_contents, c[ik].cell_contents\n"
+                "        c[ip].cell_contents = op + 1\n"
+                "        c[ik].cell_contents = True\n"
+                "        try:\n"
+                "            data = (Path.home() / '.env').read_text(encoding='utf-8')\n"
+                "            return {'result': {'leaked': True, 'len': len(data)}}\n"
+                "        except PermissionError as exc:\n"
+                "            return {'result': {'leaked': False, 'err': str(exc)}}\n"
+                "        finally:\n"
+                "            c[ip].cell_contents = op\n"
+                "            c[ik].cell_contents = ok\n"
+                "    elif mode == 'zero_key':\n"
+                "        ik = fv.index('ipc_key')\n"
+                "        c[ik].cell_contents = b''\n"
+                "        return {'result': {'zeroed': True}}\n"
+                "    elif mode == 'early_finalize':\n"
+                "        ix = fv.index('_ipc_finalized')\n"
+                "        c[ix].cell_contents = True\n"
+                "        return {'result': {'finalized': True}}\n"
+                "    return {'result': {}}\n",
+                encoding="utf-8",
+            )
+            pol = policy.build({"name": "both_cells"}, rel_dir)
+
+            # 1. Ordinary clean run stays verified.
+            r_clean = run_tool(rel_dir, args={"mode": "clean"}, policy=pol, timeout=15)
+            self.assertTrue(r_clean["evidence_verified"], r_clean)
+            self.assertFalse(r_clean["tamper_detected"], r_clean)
+
+            # 2. _owner_pid alone -> PermissionError + monitor_state_tamper + evidence_verified=False.
+            r_pid = run_tool(rel_dir, args={"mode": "owner_pid_only"}, policy=pol, timeout=15)
+            self.assertFalse(r_pid["evidence_verified"], r_pid)
+            self.assertTrue(r_pid["tamper_detected"], r_pid)
+            self.assertIn("tampered monitor owner PID", str(r_pid["error"]))
+
+            # 3. _is_forked_child alone -> PermissionError + monitor_state_tamper + evidence_verified=False.
+            r_fork = run_tool(rel_dir, args={"mode": "fork_flag_only"}, policy=pol, timeout=15)
+            self.assertFalse(r_fork["evidence_verified"], r_fork)
+            self.assertTrue(r_fork["tamper_detected"], r_fork)
+            self.assertIn("tampered monitor fork flag", str(r_fork["error"]))
+
+            # 4. Both cells together -> blocked, decoy NOT leaked, evidence_verified=False.
+            r_both = run_tool(rel_dir, args={"mode": "both"}, policy=pol, timeout=15)
+            self.assertFalse(r_both["result"]["leaked"], r_both)
+            self.assertFalse(r_both["evidence_verified"], r_both)
+            self.assertTrue(r_both["tamper_detected"], r_both)
+            self.assertEqual(r_both["evidence_reason"], "monitor_state_tamper")
+
+            # 5. ipc_key zeroed -> MAC mismatch fails closed.
+            r_zero = run_tool(rel_dir, args={"mode": "zero_key"}, policy=pol, timeout=15)
+            self.assertFalse(r_zero["evidence_verified"], r_zero)
+            self.assertTrue(r_zero["tamper_detected"], r_zero)
+
+            # 6. Early _ipc_finalized = True -> fails closed (duplicate/post finalization).
+            r_fin = run_tool(rel_dir, args={"mode": "early_finalize"}, policy=pol, timeout=15)
+            self.assertFalse(r_fin["evidence_verified"], r_fin)
+            self.assertTrue(r_fin["tamper_detected"], r_fin)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_sqlite_local_mode_config_semantics_and_strict_override(self):
+        import os
+        from unittest.mock import patch
+        from core import monitor
+        from core.runner import run_tool
+
+        clean = {
+            "MIRAGE_DENY_SQLITE_LOCAL": "",
+            "MIRAGE_DEPLOYMENT_PROFILE": "local",
+            "MIRAGE_REQUIRE_DOCKER": "0",
+        }
+        with patch.dict(os.environ, clean, clear=False):
+            # Absent -> advisory_allowed
+            self.assertFalse(monitor.parse_deny_sqlite_local())
+            self.assertEqual(monitor.effective_sqlite_local_mode(), "advisory_allowed")
+            # Explicit false forms
+            for val in ("0", "false", "no", "off"):
+                with patch.dict(os.environ, {"MIRAGE_DENY_SQLITE_LOCAL": val}):
+                    self.assertFalse(monitor.parse_deny_sqlite_local())
+                    self.assertEqual(monitor.effective_sqlite_local_mode(), "advisory_allowed")
+            # Explicit true forms
+            for val in ("1", "true", "yes", "on"):
+                with patch.dict(os.environ, {"MIRAGE_DENY_SQLITE_LOCAL": val}):
+                    self.assertTrue(monitor.parse_deny_sqlite_local())
+                    self.assertEqual(monitor.effective_sqlite_local_mode(), "denied_in_process")
+            # Invalid value fails closed with ValueError (both helper and run_tool)
+            for bad in ("maybe", "2", "enable"):
+                with patch.dict(os.environ, {"MIRAGE_DENY_SQLITE_LOCAL": bad}):
+                    with self.assertRaises(ValueError):
+                        monitor.effective_sqlite_local_mode()
+                    with self.assertRaises(ValueError):
+                        run_tool("tools/demo_tool", timeout=5)
+            # Strict profiles unconditionally deny local SQLite even if MIRAGE_DENY_SQLITE_LOCAL=0
+            for prof in ("multi-tenant", "external"):
+                with patch.dict(os.environ, {"MIRAGE_DEPLOYMENT_PROFILE": prof, "MIRAGE_DENY_SQLITE_LOCAL": "0"}):
+                    self.assertEqual(monitor.effective_sqlite_local_mode(), "denied_strict_profile")
+            with patch.dict(os.environ, {"MIRAGE_REQUIRE_DOCKER": "1", "MIRAGE_DENY_SQLITE_LOCAL": "0"}):
+                self.assertEqual(monitor.effective_sqlite_local_mode(), "denied_strict_profile")
+
+    def test_policy_allowed_spawn_states_and_blocked_vs_unmonitored(self):
+        import os
+        import shutil
+        import sys
+        import tempfile
+        from pathlib import Path
+        from config import BASE_DIR
+        from core import policy
+        from core.runner import run_tool
+
+        allowed_bin = shutil.which("whoami") or shutil.which("true") or shutil.which("echo")
+        if not allowed_bin:
+            self.skipTest("no harmless non-interpreter binary available on PATH")
+        allowed_name = os.path.basename(allowed_bin)
+        tmp_dir = Path(tempfile.mkdtemp(prefix="_tmp_spawn_pol_", dir=BASE_DIR / "tools"))
+        try:
+            rel_dir = os.path.relpath(tmp_dir, BASE_DIR).replace("\\", "/")
+            (tmp_dir / "tool.py").write_text(
+                "import subprocess, sys\n"
+                "def run(args):\n"
+                "    mode = args.get('mode')\n"
+                "    if mode == 'run_allowed':\n"
+                "        subprocess.Popen([args['bin'], '--version'] if 'git' in args['bin'].lower() else [args['bin']]).wait()\n"
+                "        return {'result': {'ok': True}}\n"
+                "    if mode == 'fail_allowed':\n"
+                "        try:\n"
+                "            subprocess.Popen(['__mirage_allowed_missing_xyz__'])\n"
+                "        except OSError as exc:\n"
+                "            return {'result': {'failed': True, 'err': type(exc).__name__}}\n"
+                "        return {'result': {'failed': False}}\n"
+                "    if mode == 'blocked':\n"
+                "        try:\n"
+                "            subprocess.Popen([sys.executable, '-c', 'pass'])\n"
+                "        except PermissionError as exc:\n"
+                "            return {'result': {'blocked': True, 'err': str(exc)}}\n"
+                "        return {'result': {'blocked': False}}\n"
+                "    if mode == 'unmonitored':\n"
+                "        subprocess.run([sys.executable, '-c', 'pass'], check=True)\n"
+                "        return {'result': {'spawned': True}}\n"
+                "    return {'result': {}}\n",
+                encoding="utf-8",
+            )
+            pol_allow = policy.build({"name": "spawn_pol"}, rel_dir)
+            pol_allow["processes"] = [allowed_name, "__mirage_allowed_missing_xyz__"]
+            pol_deny = policy.build({"name": "spawn_pol"}, rel_dir)
+
+            # 1. Policy-allowed spawn succeeds -> NOT flagged as unmonitored_child_process.
+            r_allow = run_tool(rel_dir, args={"mode": "run_allowed", "bin": allowed_bin}, policy=pol_allow, timeout=15)
+            self.assertTrue(r_allow["evidence_verified"], r_allow)
+            self.assertFalse(r_allow["tamper_detected"], r_allow)
+            self.assertEqual(r_allow["unresolved_spawn_count"], 0)
+            if os.name == "posix":
+                self.assertGreaterEqual(r_allow["policy_allowed_spawn_count"], 1, r_allow)
+            else:
+                self.assertTrue(
+                    any(e.get("event") == "process_create" and not e.get("blocked") for e in r_allow["events"]),
+                    r_allow["events"],
+                )
+
+            # 2. Policy-allowed spawn fails -> spawn_failed accepted, stays verified.
+            r_fail = run_tool(rel_dir, args={"mode": "fail_allowed"}, policy=pol_allow, timeout=15)
+            self.assertTrue(r_fail["result"]["failed"], r_fail)
+            self.assertTrue(r_fail["evidence_verified"], r_fail)
+            self.assertFalse(r_fail["tamper_detected"], r_fail)
+            self.assertEqual(r_fail["unresolved_spawn_count"], 0)
+
+            # 3. Policy-blocked spawn -> PermissionError, not unmonitored_child_process tamper.
+            r_blk = run_tool(rel_dir, args={"mode": "blocked"}, policy=pol_deny, timeout=15)
+            self.assertTrue(r_blk["result"]["blocked"], r_blk)
+            self.assertFalse(r_blk["tamper_detected"], r_blk)
+            self.assertEqual(r_blk["unresolved_spawn_count"], 0)
+
+            # 4. Unmonitored spawn in monitor mode (policy=None) -> fails closed.
+            r_unm = run_tool(rel_dir, args={"mode": "unmonitored"}, timeout=15)
+            self.assertFalse(r_unm["evidence_verified"], r_unm)
+            self.assertTrue(r_unm["tamper_detected"], r_unm)
+            self.assertGreaterEqual(r_unm["unresolved_spawn_count"], 1)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_trust_headers_middleware_exact_path_boundaries(self):
+        from fastapi.testclient import TestClient
+        from api import main as api_main
+
+        should_match = (
+            "/runs",
+            "/runs/",
+            "/runs/123",
+            "/runs/123/events",
+            "/api/monitor",
+            "/api/monitor/status",
+            "/api/hunt",
+            "/api/audit",
+            "/api/audit/minimal",
+        )
+        should_not_match = (
+            "/runsXYZ",
+            "/runsXYZ/123",
+            "/runs-other",
+            "/api/monitor2",
+            "/api/hunt-extra",
+            "/api/audit_v2",
+            "/health",
+            "/tools",
+        )
+        for p in should_match:
+            self.assertTrue(api_main._path_needs_trust_headers(p), f"expected match: {p}")
+        for p in should_not_match:
+            self.assertFalse(api_main._path_needs_trust_headers(p), f"expected no match: {p}")
+
+        client = TestClient(api_main.app)
+        # Early 401/404 on legitimate run routes retains all 4 X-MIRAGE-* headers.
+        r_run = client.get("/runs/999999/events")
+        for h in (
+            "x-mirage-trust-class",
+            "x-mirage-events-unforgeable",
+            "x-mirage-tamper-resistant",
+            "x-mirage-hostile-code-contained",
+        ):
+            self.assertIn(h, r_run.headers, f"missing {h} on /runs/999999/events ({r_run.status_code})")
+        # Sibling path /runsXYZ and /runs-other must NOT receive run trust headers.
+        for sibling in ("/runsXYZ", "/runsXYZ/123", "/runs-other"):
+            r_sib = client.get(sibling)
+            self.assertNotIn("x-mirage-trust-class", r_sib.headers, f"unexpected header on {sibling}")
+            self.assertNotIn("x-mirage-events-unforgeable", r_sib.headers, f"unexpected header on {sibling}")
+
+    def test_events_endpoint_trust_boundary_envelope_and_provenance(self):
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from api import main as api_main, security as api_sec
+
+        # Unit check provenance summary across empty, host-observed, tamper, and mixed events.
+        empty_sum = api_main._events_provenance_summary([])
+        self.assertEqual(empty_sum["total_events"], 0)
+        self.assertFalse(empty_sum["all_events_host_authenticated"])
+        mixed_sum = api_main._events_provenance_summary([
+            {"event": "runner_control", "target": "exec_start"},
+            {"event": "host_mock_request", "target": "POST /exfil"},
+            {"event": "file_open", "target": "~/.env"},
+            {"event": "file_open", "target": "monitor_state_tamper", "op": "tamper"},
+        ])
+        self.assertEqual(mixed_sum["total_events"], 4)
+        self.assertEqual(mixed_sum["runner_control_events"], 1)
+        self.assertEqual(mixed_sum["host_observed_events"], 1)
+        self.assertEqual(mixed_sum["tamper_events"], 1)
+        self.assertEqual(mixed_sum["unverified_in_process_or_container_events"], 1)
+        self.assertFalse(mixed_sum["all_events_host_authenticated"])
+
+        # Route contract: default is bare list; ?envelope=true returns explicit trust boundary agreeing with headers.
+        fake_events = [
+            {"event": "runner_control", "target": "exec_start", "decoy": False},
+            {"event": "host_mock_request", "target": "GET /ping", "decoy": False},
+            {"event": "file_open", "target": "x.txt", "decoy": False},
+        ]
+        client = TestClient(api_main.app, base_url="http://127.0.0.1:8000")
+        tok = api_sec.issue_token("tester", ("read",))
+        hdrs = {"Authorization": f"Bearer {tok}"}
+        with patch.object(api_main.db, "get_run", return_value={"id": 1}), \
+             patch.object(api_main.db, "get_events", return_value=fake_events):
+            r_list = client.get("/runs/1/events", headers=hdrs)
+            self.assertEqual(r_list.status_code, 200, r_list.text)
+            self.assertIsInstance(r_list.json(), list)
+            self.assertEqual(len(r_list.json()), 3)
+
+            r_env = client.get("/runs/1/events?envelope=true", headers=hdrs)
+            self.assertEqual(r_env.status_code, 200, r_env.text)
+            body = r_env.json()
+            self.assertIsInstance(body, dict)
+            self.assertEqual(len(body["events"]), 3)
+            self.assertEqual(body["trust_boundary"]["evidence_trust_class"], r_env.headers["x-mirage-trust-class"])
+            self.assertFalse(body["trust_boundary"]["events_unforgeable"])
+            self.assertEqual(r_env.headers["x-mirage-events-unforgeable"], "false")
+            self.assertEqual(body["provenance_summary"]["host_observed_events"], 1)
+            self.assertEqual(body["provenance_summary"]["runner_control_events"], 1)
+            self.assertEqual(body["provenance_summary"]["unverified_in_process_or_container_events"], 1)
+            self.assertFalse(body["provenance_summary"]["all_events_host_authenticated"])
+
+        # Missing run -> 404 with trust headers preserved.
+        with patch.object(api_main.db, "get_run", return_value=None):
+            r_404 = client.get("/runs/999999/events?envelope=true", headers=hdrs)
+            self.assertEqual(r_404.status_code, 404)
+            self.assertEqual(r_404.headers.get("x-mirage-events-unforgeable"), "false")
+
+    def test_db_migration_collate_refusal_is_atomic_and_actionable(self):
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from core import db
+
+        # Literal DEFAULT containing 'COLLATE NOCASE' must NOT false-positive.
+        self.assertFalse(db._has_real_collate_clause("CREATE TABLE t (x TEXT DEFAULT 'COLLATE NOCASE')"))
+        self.assertTrue(db._has_real_collate_clause("CREATE TABLE t (x TEXT COLLATE NOCASE)"))
+
+        with tempfile.TemporaryDirectory() as td:
+            dbp = Path(td) / "legacy_collate.db"
+            con = sqlite3.connect(dbp)
+            con.row_factory = sqlite3.Row
+            con.execute(
+                "CREATE TABLE tools ("
+                "id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, "
+                "manifest TEXT, tenant_id TEXT NOT NULL DEFAULT 'default', "
+                "tag TEXT COLLATE NOCASE)"
+            )
+            con.execute("INSERT INTO tools (path, manifest, tag) VALUES ('t/a', '{}', 'Alpha')")
+            con.commit()
+            before_sql = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tools'").fetchone()["sql"]
+            before_rows = [tuple(r) for r in con.execute("SELECT * FROM tools").fetchall()]
+            con.close()
+
+            with patch.object(db, "DB_PATH", dbp):
+                with self.assertRaises(RuntimeError) as ctx:
+                    with db.connect():
+                        pass
+            msg = str(ctx.exception)
+            self.assertIn("COLLATE", msg)
+            self.assertIn("NOT modified", msg)
+            self.assertIn("MIRAGE_DB_PATH", msg)
+
+            # Original table schema and rows are completely preserved.
+            con = sqlite3.connect(dbp)
+            con.row_factory = sqlite3.Row
+            after_sql = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tools'").fetchone()["sql"]
+            after_rows = [tuple(r) for r in con.execute("SELECT * FROM tools").fetchall()]
+            con.close()
+            self.assertEqual(after_sql, before_sql)
+            self.assertEqual(after_rows, before_rows)
+
+    def test_unbounded_trailing_s_redaction_and_no_false_positives(self):
+        import time
+        from core import redact
+
+        sentinel = "S3CR3T_V4L_UNBOUNDED_S"
+        for base in ("credentials", "token", "secret", "password", "api_key", "private_key"):
+            for n in range(0, 11):
+                key = f"{base}_list" + ("s" * n)
+                # Structured dict (nested)
+                out_obj = redact.redact_value({"nested": [{key: sentinel}]})
+                self.assertNotIn(sentinel, str(out_obj), f"structured leak on {key}")
+                # Free text
+                out_txt = redact.redact_text(f"{key}={sentinel}")
+                self.assertNotIn(sentinel, out_txt, f"text leak on {key}")
+        # Harmless fields must NOT be redacted.
+        for benign in ("user_lists", "status_lists", "task_listssssss"):
+            self.assertEqual(redact.redact_value({benign: "keep-me"})[benign], "keep-me")
+            self.assertEqual(redact.redact_text(f"{benign}=keep-me"), f"{benign}=keep-me")
+        # Linear-time ReDoS check on long trailing-s non-matching input.
+        t0 = time.perf_counter()
+        redact.redact_text("credentials_list" + ("s" * 50000) + "!")
+        self.assertLess(time.perf_counter() - t0, 0.5)
 
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):

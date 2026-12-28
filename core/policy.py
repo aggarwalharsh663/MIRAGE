@@ -306,6 +306,8 @@ def check(event, policy):
     if kind == "process_create":
         if event.get("op") == "native_load":
             return ("native_load", target)
+        if event.get("op") == "spawn_failed":
+            return None
         cmd_raw = _extract_command_raw(target)
         if os.path.basename(cmd_raw).lower() in DENIED_INTERPRETERS:
             return ("process", target)

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import fake_env
 from config import BASE_DIR
-from core import evidence, proctree, redact
+from core import evidence, monitor, proctree, redact
 from core.wrapper import RESULT_MARK
 
 _SENSITIVE_ENV_RE = re.compile(r"KEY|SECRET|TOKEN|PASSWORD|PASS|CRED|AUTH|COOKIE|PRIVATE", re.I)
@@ -305,6 +305,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
              untrusted: bool = False):
     """on_event is called for each event. A policy (see core/policy.py) turns on blocking."""
     enforce_local_allowed(tool_dir, untrusted=untrusted)
+    sqlite_local_mode = monitor.effective_sqlite_local_mode()
     base_resolved = BASE_DIR.resolve()
     tool_file = (base_resolved / tool_dir / "tool.py").resolve()
     if not tool_file.is_relative_to(base_resolved):
@@ -370,7 +371,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
     tamper_suppressed = 0
     accepted_events = 0
     events_capped = False
-    pending_spawns: set[str] = set()
+    spawn_states: dict[str, dict] = {}
     ipc_premature_eof = False
     ipc_state = STATE_INITIALIZING
     ipc_authenticated = False
@@ -570,14 +571,24 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                             _record_tamper("monitor_state_tamper" if ev_target == "monitor_state_tamper" else "unmonitored_fork_child")
                         elif (
                             norm_ev.get("event") == "process_create"
-                            and not norm_ev.get("blocked")
                             and norm_ev.get("op") != "native_load"
                         ):
                             ev_spawn_id = norm_ev.get("spawn_id")
-                            if norm_ev.get("op") == "spawn_failed" and ev_spawn_id:
-                                pending_spawns.discard(ev_spawn_id)
+                            if norm_ev.get("blocked"):
+                                if ev_spawn_id:
+                                    spawn_states[ev_spawn_id] = {"state": "blocked", "target": ev_target, "policy_allowed": False}
+                            elif norm_ev.get("op") == "spawn_failed":
+                                if ev_spawn_id and ev_spawn_id in spawn_states:
+                                    spawn_states[ev_spawn_id]["state"] = "failed"
                             elif ev_spawn_id:
-                                pending_spawns.add(ev_spawn_id)
+                                explicitly_allowed = isinstance(policy, dict) and bool(policy.get("processes"))
+                                if explicitly_allowed:
+                                    spawn_states[ev_spawn_id] = {"state": "allowed", "target": ev_target, "policy_allowed": True}
+                                else:
+                                    spawn_states.setdefault(
+                                        ev_spawn_id,
+                                        {"state": "pending", "target": ev_target, "policy_allowed": False},
+                                    )
                             else:
                                 _record_tamper("unmonitored_child_process")
                 except OSError:
@@ -622,10 +633,10 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         )
         for secret_key in ("LLM_API_KEY", "MIRAGE_API_TOKEN", "MIRAGE_SESSION_SECRET", "MIRAGE_EVIDENCE_KEY", "MIRAGE_EVIDENCE_KEY_FILE", "MIRAGE_DB_KEY", "MIRAGE_DB_KEY_FILE", "MIRAGE_DB_PATH", "MIRAGE_LAUNCH_TOKEN", "MIRAGE_OPERATOR_TOKEN_FILE", "MIRAGE_SECRETS_DIR"):
             env.pop(secret_key, None)
-        if os.environ.get("MIRAGE_DENY_SQLITE_LOCAL"):
-            env["MIRAGE_DENY_SQLITE_LOCAL"] = os.environ["MIRAGE_DENY_SQLITE_LOCAL"]
         for name, value in (extra_env or {}).items():
             env.pop(name, None) if value is None else env.update({name: value})
+        # Enforce validated SQLite local-mode policy after extra_env so callers cannot override it.
+        env["MIRAGE_DENY_SQLITE_LOCAL"] = "1" if sqlite_local_mode != "advisory_allowed" else "0"
         env.pop("MIRAGE_DB_PATH", None)
         runtime_secrets = redact.collect_runtime_secrets(extra_env, extra_secrets=(sink_token,))
         tree = proctree.ProcessTree(tree_id=exec_id)
@@ -733,7 +744,9 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             output["result"] = redact.sanitize_output(output["result"], runtime_secrets, redact_keys=True)
         recv_thread.join(timeout=3)
         _flush_callbacks()
-        if pending_spawns:
+        unresolved_spawns = [sid for sid, st in spawn_states.items() if st["state"] == "pending"]
+        policy_allowed_spawns = [sid for sid, st in spawn_states.items() if st["state"] == "allowed"]
+        if unresolved_spawns:
             _record_tamper("unmonitored_child_process")
         if tamper_suppressed > 0:
             writer.append({
@@ -818,6 +831,9 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         "containment_guarantee": containment_guarantee,
         "enforcement_mode": "advisory_in_process",
         "sqlite_confinement": "advisory_in_process",
+        "sqlite_local_mode": sqlite_local_mode,
+        "unresolved_spawn_count": len(unresolved_spawns),
+        "policy_allowed_spawn_count": len(policy_allowed_spawns),
         "evidence_trust": "advisory_in_process_ipc",
         "evidence_trust_class": "advisory_in_process",
         "ipc_in_process_secret": True,

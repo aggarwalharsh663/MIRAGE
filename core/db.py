@@ -162,16 +162,32 @@ def _harden_db_permissions(dbp: Path) -> None:
                 pass
 
 
-def _has_real_check_constraint(ddl: str) -> bool:
-    """Detect real CHECK(...) constraints while ignoring SQL string literals, quoted identifiers, and comments."""
+def _strip_sql_literals_and_comments(ddl: str) -> str:
+    """Remove SQL comments, string literals, and quoted identifiers so keyword checks avoid false positives."""
     import re as _re
-    # Remove single-quoted strings ('...' with '' escapes), double-quoted/backtick/bracket identifiers, and comments.
-    cleaned = _re.sub(
+    return _re.sub(
         r"--[^\n]*|/\*[\s\S]*?\*/|'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`(?:``|[^`])*`|\[[^\]]*\]",
         " ",
         ddl,
     )
-    return bool(_re.search(r"\bCHECK\s*\(", cleaned, _re.I))
+
+
+def _has_real_check_constraint(ddl: str) -> bool:
+    """Detect real CHECK(...) constraints while ignoring SQL string literals, quoted identifiers, and comments."""
+    import re as _re
+    return bool(_re.search(r"\bCHECK\s*\(", _strip_sql_literals_and_comments(ddl), _re.I))
+
+
+def _has_real_collate_clause(ddl: str) -> bool:
+    """Detect real COLLATE <name> clauses while ignoring SQL string literals, quoted identifiers, and comments."""
+    import re as _re
+    return bool(_re.search(r"\bCOLLATE\s+[A-Za-z_][A-Za-z0-9_]*", _strip_sql_literals_and_comments(ddl), _re.I))
+
+
+_MIGRATION_RECOVERY_HINT = (
+    " Original database was NOT modified. Back up the DB file, migrate the `tools` table manually "
+    "to replace global UNIQUE(path) with UNIQUE(path, tenant_id), or point MIRAGE_DB_PATH to a new file."
+)
 
 
 def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
@@ -179,8 +195,9 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
 
     Uses a unique temporary table name (never drops any user table named ``tools_new``),
     skips explicit unique indexes on exactly ``(path)``, preserves extra legacy columns
-    including NOT NULL and DEFAULT clauses, recreates non-conflicting indexes/triggers,
-    and verifies row count before committing.
+    including NOT NULL, DEFAULT, and ``origin='u'`` UNIQUE constraints, recreates
+    non-conflicting indexes/triggers, and refuses unsupported constraints (CHECK,
+    GENERATED, FOREIGN KEY, COLLATE) atomically before modifying the database.
     """
     skip_index_names: set[str] = set()
     extra_unique_constraints: list[str] = []
@@ -188,7 +205,8 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
     for idx in con.execute("PRAGMA index_list(tools)").fetchall():
         if not idx["unique"]:
             continue
-        cols = [c["name"] for c in con.execute(f"PRAGMA index_info('{idx['name']}')").fetchall()]
+        safe_idx_name = str(idx["name"]).replace("'", "''")
+        cols = [c["name"] for c in con.execute(f"PRAGMA index_info('{safe_idx_name}')").fetchall()]
         if cols == ["path"]:
             has_single_path_unique = True
             skip_index_names.add(str(idx["name"]))
@@ -203,16 +221,24 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
     tbl_sql = (tbl_sql_row["sql"] or "") if tbl_sql_row else ""
     if _has_real_check_constraint(tbl_sql):
         raise RuntimeError(
-            "Refusing tools migration: legacy table contains CHECK constraint(s) that cannot be safely reconstructed"
+            "Refusing tools migration: legacy table contains CHECK constraint(s) that cannot be safely reconstructed."
+            + _MIGRATION_RECOVERY_HINT
+        )
+    if _has_real_collate_clause(tbl_sql):
+        raise RuntimeError(
+            "Refusing tools migration: legacy table contains COLLATE clause(s) that cannot be safely reconstructed."
+            + _MIGRATION_RECOVERY_HINT
         )
     xinfo = con.execute("PRAGMA table_xinfo(tools)").fetchall()
     if any(col["hidden"] in (2, 3) for col in xinfo):
         raise RuntimeError(
-            "Refusing tools migration: legacy table contains GENERATED column(s) that cannot be safely reconstructed"
+            "Refusing tools migration: legacy table contains GENERATED column(s) that cannot be safely reconstructed."
+            + _MIGRATION_RECOVERY_HINT
         )
     if con.execute("PRAGMA foreign_key_list(tools)").fetchall():
         raise RuntimeError(
-            "Refusing tools migration: legacy table contains FOREIGN KEY constraint(s) that cannot be safely reconstructed"
+            "Refusing tools migration: legacy table contains FOREIGN KEY constraint(s) that cannot be safely reconstructed."
+            + _MIGRATION_RECOVERY_HINT
         )
     table_info = con.execute("PRAGMA table_info(tools)").fetchall()
     extra_defs: list[str] = []
@@ -274,7 +300,8 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
             con.execute(trg_sql)
         con.execute("COMMIT")
     except Exception:
-        con.execute("ROLLBACK")
+        if con.in_transaction:
+            con.execute("ROLLBACK")
         raise
     finally:
         con.execute("PRAGMA foreign_keys = ON")

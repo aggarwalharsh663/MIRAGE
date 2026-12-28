@@ -260,10 +260,15 @@ def build_report(tool_dir, grants, events, needed=None, exit_code=0, run_result=
         report["evidence_verified"] = bool(run_result.get("evidence_verified", False))
         report["evidence_trust_class"] = run_result.get("evidence_trust_class", "advisory_in_process")
         report["events_unforgeable"] = bool(run_result.get("events_unforgeable", False))
-        if "event_authenticity" in run_result:
-            report["event_authenticity"] = run_result["event_authenticity"]
-        if "host_observed_network_corroboration" in run_result:
-            report["host_observed_network_corroboration"] = run_result["host_observed_network_corroboration"]
+        for opt_field in (
+            "snapshot_integrity_verified",
+            "evidence_completeness",
+            "event_authenticity",
+            "host_observed_network_reconciliation",
+            "host_observed_network_corroboration",
+        ):
+            if opt_field in run_result:
+                report[opt_field] = run_result[opt_field]
         if "host_observed_mock_request_count" in run_result:
             report["host_observed_mock_request_count"] = int(run_result["host_observed_mock_request_count"])
     return report

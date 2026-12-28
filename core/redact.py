@@ -94,7 +94,7 @@ SENSITIVE_FIELD_RE = re.compile(
     r"credential|credentials|creds|private_keys?|signing_keys?|encryption_keys?|master_keys?|ssh_keys?|"
     r"hmac_keys?|session|session_id|session_keys?|sid|cookie|cookies|cookie_values?|set_cookie|www_authenticate|"
     r"connection_string|database_url|db_url|dsn|api_secret|pgpassword)"
-    r"(?:_hash|_lists{0,4})?$"
+    r"(?:_hash|_lists*)?$"
 )
 
 
@@ -152,7 +152,7 @@ _TEXT_KEY_GROUP = (
     r"session(?:[_-]?id|[_-]?keys?)?|connection[_-]?string|database[_-]?url|db[_-]?url)|"
     r"authorization|proxy[_-]?authorization|www[_-]?authenticate|x-api-key|"
     r"x-auth-token|x-access-token|x-csrf-token|set[_-]?cookie|cookie(?:[_-]?values?|s)?|"
-    r"pwd|pgpassword|pg[_-]?dsn|dsn|creds|sid)(?:[_-]?lists{0,4})?"
+    r"pwd|pgpassword|pg[_-]?dsn|dsn|creds|sid)(?:[_-]?lists*)?"
 )
 
 _SECRET_PATTERNS = (
@@ -278,6 +278,8 @@ def format_process_event(event_name: str, args: tuple[Any, ...], secrets: Iterab
     sanitized_args: tuple[Any, ...] = ()
     if isinstance(args, tuple) and args:
         first = args[0]
+        if event_name == "subprocess.Popen" and first is None and len(args) > 1:
+            first = args[1]
         if event_name == "_winapi.CreateProcess":
             app = _decode_token(first) if first else ""
             cmd_line = _decode_token(args[1]) if len(args) > 1 and args[1] else ""

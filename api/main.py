@@ -899,21 +899,76 @@ def get_run(request: Request, run_id: int = FPath(ge=1, le=10_000_000)):
     return redact.sanitize_output(row, redact.collect_runtime_secrets(), redact_keys=True)
 
 
+def _events_provenance_summary(events_list: list) -> dict:
+    """Derive a truthful provenance summary from actual returned events."""
+    host_obs = 0
+    runner_ctrl = 0
+    tamper_ev = 0
+    unverified_ev = 0
+    for ev in events_list:
+        if not isinstance(ev, dict):
+            unverified_ev += 1
+            continue
+        kind = ev.get("event")
+        if kind == "host_mock_request":
+            host_obs += 1
+        elif kind == "runner_control":
+            runner_ctrl += 1
+        elif kind == "tamper" or ev.get("op") == "tamper":
+            tamper_ev += 1
+        else:
+            unverified_ev += 1
+    return {
+        "total_events": len(events_list),
+        "host_observed_events": host_obs,
+        "runner_control_events": runner_ctrl,
+        "tamper_events": tamper_ev,
+        "unverified_in_process_or_container_events": unverified_ev,
+        "all_events_host_authenticated": False,
+    }
+
+
 @app.get("/runs/{run_id}/events")
-def get_events(request: Request, run_id: int = FPath(ge=1, le=10_000_000)):
+def get_events(request: Request, run_id: int = FPath(ge=1, le=10_000_000), envelope: bool = False):
+    """Return run events. Defaults to a bare JSON list for backwards compatibility.
+
+    Pass ``?envelope=true`` to receive ``{events, trust_boundary, provenance_summary}``
+    with body-level trust-boundary metadata matching the ``X-MIRAGE-*`` response headers.
+    """
     _check_rate_limit(request, "read", int(os.getenv("MIRAGE_RATE_LIMIT_READ", "120")))
     tenant = _request_tenant(request)
     found(db.get_run(run_id, tenant_id=tenant))
     events_out = redact.sanitize_output(db.get_events(run_id, tenant_id=tenant), redact.collect_runtime_secrets(), redact_keys=True)
-    return JSONResponse(
-        content=events_out,
-        headers={
-            "X-MIRAGE-Trust-Class": _ADVISORY_TRUST_BOUNDARY["evidence_trust_class"],
-            "X-MIRAGE-Events-Unforgeable": "false",
-            "X-MIRAGE-Tamper-Resistant": "false",
-            "X-MIRAGE-Hostile-Code-Contained": "false",
-        },
-    )
+    headers = {
+        "X-MIRAGE-Trust-Class": _ADVISORY_TRUST_BOUNDARY["evidence_trust_class"],
+        "X-MIRAGE-Events-Unforgeable": "false",
+        "X-MIRAGE-Tamper-Resistant": "false",
+        "X-MIRAGE-Hostile-Code-Contained": "false",
+    }
+    if envelope:
+        body = {
+            "events": events_out,
+            "trust_boundary": {
+                **_ADVISORY_TRUST_BOUNDARY,
+                "event_authenticity": "advisory_in_process_unverified",
+            },
+            "provenance_summary": _events_provenance_summary(events_out),
+        }
+        return JSONResponse(content=body, headers=headers)
+    return JSONResponse(content=events_out, headers=headers)
+
+
+_TRUST_PATH_PREFIXES = ("/runs", "/api/monitor", "/api/hunt", "/api/audit")
+
+
+def _path_needs_trust_headers(req_path: str) -> bool:
+    """Return True iff req_path equals a trust-header prefix or is a descendant path segment beneath it."""
+    if not isinstance(req_path, str):
+        return False
+    for prefix in _TRUST_PATH_PREFIXES:
+        if req_path == prefix or req_path.startswith(prefix + "/"):
+            return True
+    return False
 
 
 class _TrustHeadersMiddleware:
@@ -927,7 +982,7 @@ class _TrustHeadersMiddleware:
             await self.app(scope, receive, send)
             return
         req_path = scope.get("path", "")
-        if not req_path.startswith(("/runs", "/api/monitor", "/api/hunt", "/api/audit")):
+        if not _path_needs_trust_headers(req_path):
             await self.app(scope, receive, send)
             return
         trust_hdrs = (
