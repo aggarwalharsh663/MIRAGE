@@ -98,10 +98,10 @@ class DockerReconciliationBoundaryTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("observed=0:reported=1", reason)
 
+        # Default require_paths=True fails closed when host/port-only events omit URL paths.
         ok, reason = sb._reconcile_mock_requests(
             observed,
             [{"type": "net_connect", "target": "('mock-server', 9999)"}] * 2,
-            require_paths=True,
         )
         self.assertFalse(ok)
         self.assertEqual(reason, "mock_request_paths_missing")

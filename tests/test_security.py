@@ -6210,18 +6210,20 @@ def run(args):
             [{"type": "net_connect", "target": "('mock-server', 99990)"}] * 3,
         )
         self.assertFalse(ok)
-        # 5. Matching count (3) + matching exact host/port (no URL paths) -> explicit host:port-only status
+        # 5. Matching count (3) + matching exact host/port (no URL paths):
+        #    explicit require_paths=False returns host:port-only status;
+        #    default (require_paths=True) fails closed with mock_request_paths_missing.
         ok, reason = _sb._reconcile_mock_requests(
             observed_3,
             [{"type": "net_connect", "target": "('mock-server', 9999)"}] * 3,
+            require_paths=False,
         )
         self.assertTrue(ok)
         self.assertEqual(reason, "ok_host_port_only_paths_unverified")
-        # 6. When require_paths=True, empty reported_paths must fail closed.
+        # 6. Default (and explicit require_paths=True) fails closed when reported_paths is empty.
         ok, reason = _sb._reconcile_mock_requests(
             observed_3,
             [{"type": "net_connect", "target": "('mock-server', 9999)"}] * 3,
-            require_paths=True,
         )
         self.assertFalse(ok)
         self.assertEqual(reason, "mock_request_paths_missing")

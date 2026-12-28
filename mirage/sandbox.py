@@ -239,7 +239,7 @@ def _reconcile_mock_requests(
     expected_host: str = "mock-server",
     expected_port: int = 9999,
     *,
-    require_paths: bool = False,
+    require_paths: bool = True,
 ) -> tuple[bool, str]:
     """Reconcile host-observed mock-server requests against container-reported net_connect events.
 
@@ -754,7 +754,11 @@ def _run_docker(
                         for ln in raw_check.decode("utf-8").splitlines()
                         if ln.strip()
                     ]
-                    rec_ok, rec_reason = _reconcile_mock_requests(mock_requests, parsed_ev)
+                    # Explicit opt-out: container_runner.py emits sys.audit('socket.connect')
+                    # (host, port) tuples with no HTTP URL path. We explicitly surface this
+                    # limitation via host_observed_network_paths_validated=False and
+                    # host_observed_network_corroboration='matched_host_port_only_paths_unverified'.
+                    rec_ok, rec_reason = _reconcile_mock_requests(mock_requests, parsed_ev, require_paths=False)
                     if not rec_ok:
                         tampered = True
                 except Exception:
@@ -834,6 +838,7 @@ def _run_docker(
         "event_authenticity": "container_authored_unverified",
         "container_event_authenticity": "container_authored_unverified",
         "host_observed_network_reconciliation": rec_reason,
+        "host_observed_network_paths_validated": (rec_reason == "ok_paths_matched"),
         "host_observed_network_corroboration": (
             "matched_paths_container_report_unverified"
             if (use_mock_net and mock_requests and not tampered and rec_reason == "ok_paths_matched")
