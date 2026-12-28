@@ -179,9 +179,25 @@ def _has_real_check_constraint(ddl: str) -> bool:
 
 
 def _has_real_collate_clause(ddl: str) -> bool:
-    """Detect real COLLATE <name> clauses while ignoring SQL string literals, quoted identifiers, and comments."""
+    """Detect real COLLATE <name> clauses (unquoted or quoted) while ignoring string literals and comments."""
     import re as _re
-    return bool(_re.search(r"\bCOLLATE\s+[A-Za-z_][A-Za-z0-9_]*", _strip_sql_literals_and_comments(ddl), _re.I))
+    token_re = _re.compile(
+        r"""
+        (?P<skip>--[^\n]*|/\*[\s\S]*?\*/|'(?:''|[^'])*')
+        | (?P<qident>"(?:\"\"|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\])
+        | (?P<word>[A-Za-z_][A-Za-z0-9_]*)
+        """,
+        _re.X,
+    )
+    prev_was_collate = False
+    for m in token_re.finditer(ddl):
+        if m.group("skip") is not None:
+            continue
+        if prev_was_collate:
+            return True
+        word = m.group("word")
+        prev_was_collate = bool(word and word.upper() == "COLLATE")
+    return False
 
 
 _MIGRATION_RECOVERY_HINT = (

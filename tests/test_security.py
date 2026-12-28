@@ -6715,9 +6715,51 @@ def run(args):
         from unittest.mock import patch
         from core import db
 
-        # Literal DEFAULT containing 'COLLATE NOCASE' must NOT false-positive.
+        # Literal DEFAULT, comment, or single quoted identifier containing COLLATE must NOT false-positive.
         self.assertFalse(db._has_real_collate_clause("CREATE TABLE t (x TEXT DEFAULT 'COLLATE NOCASE')"))
-        self.assertTrue(db._has_real_collate_clause("CREATE TABLE t (x TEXT COLLATE NOCASE)"))
+        self.assertFalse(db._has_real_collate_clause("CREATE TABLE t (x TEXT DEFAULT 'COLLATE \"NOCASE\"')"))
+        self.assertFalse(db._has_real_collate_clause("CREATE TABLE t (x TEXT /* COLLATE [NOCASE] */)"))
+        self.assertFalse(db._has_real_collate_clause("CREATE TABLE t (x TEXT -- COLLATE NOCASE\n)"))
+        self.assertFalse(db._has_real_collate_clause('CREATE TABLE t ("COLLATE NOCASE" TEXT)'))
+        # Unquoted, double-quoted, bracket-quoted, backtick-quoted, mixed-case, and multiline COLLATE MUST detect.
+        for ddl in (
+            "CREATE TABLE t (x TEXT COLLATE NOCASE)",
+            'CREATE TABLE t (x TEXT COLLATE "NOCASE")',
+            "CREATE TABLE t (x TEXT COLLATE [NOCASE])",
+            "CREATE TABLE t (x TEXT COLLATE `NOCASE`)",
+            'CREATE TABLE t (x TEXT collate\n  "NoCase")',
+        ):
+            self.assertTrue(db._has_real_collate_clause(ddl), ddl)
+
+        # Verify actual DB migration refuses quoted COLLATE atomically without modifying schema or rows.
+        for col_ddl in ('tag TEXT COLLATE "NOCASE"', "tag TEXT COLLATE [NOCASE]", "tag TEXT COLLATE `NOCASE`"):
+            with tempfile.TemporaryDirectory() as td:
+                dbp = Path(td) / "legacy_qcollate.db"
+                con = sqlite3.connect(dbp)
+                con.row_factory = sqlite3.Row
+                con.execute(
+                    "CREATE TABLE tools ("
+                    "id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, "
+                    f"manifest TEXT, tenant_id TEXT NOT NULL DEFAULT 'default', {col_ddl})"
+                )
+                con.execute("INSERT INTO tools (path, manifest, tag) VALUES ('t/a', '{}', 'Alpha')")
+                con.commit()
+                b_sql = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tools'").fetchone()["sql"]
+                b_rows = [tuple(r) for r in con.execute("SELECT * FROM tools").fetchall()]
+                con.close()
+                with patch.object(db, "DB_PATH", dbp):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        with db.connect():
+                            pass
+                self.assertIn("COLLATE", str(ctx.exception))
+                self.assertIn("NOT modified", str(ctx.exception))
+                con = sqlite3.connect(dbp)
+                con.row_factory = sqlite3.Row
+                a_sql = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tools'").fetchone()["sql"]
+                a_rows = [tuple(r) for r in con.execute("SELECT * FROM tools").fetchall()]
+                con.close()
+                self.assertEqual(a_sql, b_sql)
+                self.assertEqual(a_rows, b_rows)
 
         with tempfile.TemporaryDirectory() as td:
             dbp = Path(td) / "legacy_collate.db"
