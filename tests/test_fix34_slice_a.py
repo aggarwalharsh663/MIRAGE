@@ -71,16 +71,23 @@ class DashboardGateTest(unittest.TestCase):
 
 class NativeLoadEvidenceTest(SliceABase):
     def test_ctypes_monitor_incomplete_block_denied(self):
+        lib = "'kernel32'" if os.name == "nt" else "None"
         tool = self.tool("_fix34_ctypes",
                          "import ctypes\ndef run(args):\n"
-                         "    ctypes.CDLL(None)\n    return {'result': 'loaded'}\n")
+                         f"    ctypes.CDLL({lib})\n    return {{'result': 'loaded'}}\n")
         mon = run_tool(tool, {})
         self.assertEqual(mon["result"], "loaded")
         self.assertFalse(mon["evidence_verified"], mon)
         self.assertEqual(mon["evidence_completeness"], "incomplete_native_load")
         self.assertTrue(mon["native_load_unmonitored"])
         blk = run_tool(tool, {}, policy=self.pol(tool))
-        self.assertIn("PermissionError", blk["error"] or "")
+        err = blk["error"] or ""
+        if os.name == "nt":
+            # Windows ctypes/__init__.py loads windll.kernel32 at import time, and
+            # LibraryLoader.__getattr__ wraps the audit hook's PermissionError.
+            self.assertTrue("PermissionError" in err or "AttributeError: kernel32" in err, err)
+        else:
+            self.assertIn("PermissionError", err)
         self.assertTrue(any(e.get("op") == "native_load" and e.get("blocked")
                             for e in blk["events"]))
 

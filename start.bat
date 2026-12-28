@@ -45,7 +45,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
 
 echo Starting MIRAGE servers using "%PY_EXE%"...
 start "MIRAGE Mock Server (9999)" /D "%~dp0" cmd /k ""%PY_EXE%" -u mock_server.py"
-for /f "delims=" %%T in ('"%PY_EXE%" -c "import secrets; print(secrets.token_urlsafe(32))"') do set "MIRAGE_LAUNCH_TOKEN=%%T"
+for /f "delims=" %%T in ('^""%PY_EXE%" -c "import secrets; print(secrets.token_urlsafe(32))"^"') do set "MIRAGE_LAUNCH_TOKEN=%%T"
+if "%MIRAGE_LAUNCH_TOKEN%"=="" (
+    echo [ERROR] Failed to generate MIRAGE_LAUNCH_TOKEN.
+    pause
+    exit /b 1
+)
 start "MIRAGE FastAPI (8000)" /D "%~dp0" cmd /k ""%PY_EXE%" -m uvicorn api.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers"
 
 set "OPEN_URL=http://127.0.0.1:8000/#token=%MIRAGE_LAUNCH_TOKEN%"
