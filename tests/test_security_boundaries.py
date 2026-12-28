@@ -378,7 +378,7 @@ class UntrustedBoundaryEnforcementTests(unittest.TestCase):
 
     def test_validate_docker_cmd_rejects_weak_or_privileged_configs(self):
         good = [
-            "docker", "run",
+            "docker", "run", "--pull", "never",
             "--name", "mirage-tool-0123456789",
             "--user", "10001:10001",
             "--init", "--read-only",
@@ -390,14 +390,15 @@ class UntrustedBoundaryEnforcementTests(unittest.TestCase):
             "--cpus", "1.0",
             "--pids-limit", "64",
             "--ulimit", "nofile=256:256",
+            "--ulimit", "fsize=6291456:6291456",
             "--network", "none",
             "--env-file", "/tmp/mirage_env_ab12.env",
             "-v", "/tmp/tool:/tool:ro",
             "-v", "/tmp/home:/home/mirage:ro",
             "-v", "/tmp/out:/out:rw",
-            "mirage-sandbox:latest", "/tool/tool.py", "/out/events.jsonl",
+            sb.IMAGE_NAME, "/tool/tool.py", "/out/events.jsonl",
         ]
-        _pin = dict(expected_network="none",
+        _pin = dict(expected_seccomp="/tmp/seccomp.json", expected_network="none",
                     expected_mounts={"/tool": "/tmp/tool", "/home/mirage": "/tmp/home",
                                      "/out": "/tmp/out"},
                     expected_env_file="/tmp/mirage_env_ab12.env")
@@ -469,7 +470,7 @@ class A62090eFixRegressionTests(unittest.TestCase):
 
     def _good_cmd(self):
         return [
-            "docker", "run",
+            "docker", "run", "--pull", "never",
             "--name", "mirage-tool-0123456789",
             "--user", "10001:10001",
             "--init", "--read-only",
@@ -486,12 +487,13 @@ class A62090eFixRegressionTests(unittest.TestCase):
             "-v", "/tmp/tool:/tool:ro",
             "-v", "/tmp/home:/home/mirage:ro",
             "-v", "/tmp/out:/out:rw",
-            "mirage-sandbox:latest", "/tool/tool.py", "/out/events.jsonl",
+            sb.IMAGE_NAME, "/tool/tool.py", "/out/events.jsonl",
         ]
 
     def _validate(self, cmd):
         return sb._validate_docker_cmd(
             cmd,
+            expected_seccomp="/tmp/seccomp.json",
             expected_network="none",
             expected_mounts={"/tool": "/tmp/tool", "/home/mirage": "/tmp/home", "/out": "/tmp/out"},
             expected_env_file="/tmp/mirage_env_ab12.env",
@@ -534,7 +536,7 @@ class A62090eFixRegressionTests(unittest.TestCase):
         cmd = self._good_cmd()
         cmd[cmd.index("/tmp/tool:/tool:ro")] = "/tmp/my_docker.sock_test:/tool:ro"
         sb._validate_docker_cmd(
-            cmd, expected_network="none",
+            cmd, expected_seccomp="/tmp/seccomp.json", expected_network="none",
             expected_mounts={"/tool": "/tmp/my_docker.sock_test",
                              "/home/mirage": "/tmp/home", "/out": "/tmp/out"},
             expected_env_file="/tmp/mirage_env_ab12.env")
@@ -555,7 +557,7 @@ class A62090eFixRegressionTests(unittest.TestCase):
             ("64", "99999"),
             ("10001:10001", "010001:10001"),
             ("/tool/tool.py", "/etc/passwd"),
-            ("mirage-sandbox:latest", "--privileged"),
+            (sb.IMAGE_NAME, "--privileged"),
         ]
         for old, new in cases:
             cmd = self._good_cmd()

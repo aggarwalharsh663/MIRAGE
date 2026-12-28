@@ -5,6 +5,7 @@ file raises FileNotFoundError, but the attempt is still logged). It cannot restr
 the network; the Docker side does that. Events are converted to the contract format.
 """
 import json
+import os
 from datetime import datetime
 
 from config import BASE_DIR
@@ -35,6 +36,8 @@ def run_local(tool_dir, run_index, grants, timeout=30, untrusted: bool | None = 
     folder = (base / tool_dir).resolve()
     if not folder.is_relative_to(base):
         raise ValueError(f"tool_dir escapes project directory: {tool_dir}")
+    if (folder / "manifest.json").is_symlink() or (folder / "tool.py").is_symlink():
+        raise ValueError("manifest.json/tool.py must not be a symlink")
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     env = grants.get("env", {})
     report = run_tool(tool_dir, manifest.get("sample_args", {}), timeout,
@@ -44,11 +47,17 @@ def run_local(tool_dir, run_index, grants, timeout=30, untrusted: bool | None = 
                       untrusted=untrusted, allow_local=allow_local)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     safe_name = "".join(c if c.isalnum() or c in "-_." else "." for c in tool_dir.strip("/\\"))
-    events_path = (LOG_DIR / f"audit.{safe_name}.run{int(run_index)}.jsonl").resolve()
+    # Check the raw path for a symlink BEFORE resolve() follows it.
+    raw_events_path = LOG_DIR / f"audit.{safe_name}.run{int(run_index)}.jsonl"
+    if raw_events_path.is_symlink() or (
+            raw_events_path.exists() and not raw_events_path.is_file()):
+        raw_events_path.unlink()
+    events_path = raw_events_path.resolve()
     if not events_path.is_relative_to(LOG_DIR.resolve()):
         raise ValueError("invalid events_path destination")
-    events_path.write_text("".join(json.dumps(e) + "\n" for e in to_contract(report["events"], run_index)),
-                           encoding="utf-8")
+    _flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(events_path, _flags, 0o600), "w", encoding="utf-8") as _fh:
+        _fh.write("".join(json.dumps(e) + "\n" for e in to_contract(report["events"], run_index)))
     result = report["result"]
     timed_out = bool(report["timed_out"]) if "timed_out" in report else str(report.get("error") or "").startswith("timed out")
     tree_terminated = bool(report.get("tree_terminated", True))
@@ -83,6 +92,8 @@ def run_local(tool_dir, run_index, grants, timeout=30, untrusted: bool | None = 
             "enforcement_mode": report.get("enforcement_mode", "advisory_in_process"),
             "evidence_status": report.get("evidence_status", "unknown"),
             "evidence_trust": report.get("evidence_trust", "advisory_in_process_ipc"),
+            "native_load_unmonitored": bool(report.get("native_load_unmonitored")),
+            "sqlite_unmonitored": bool(report.get("sqlite_unmonitored")),
             "tamper_resistant": False,
             "hostile_code_contained": False,
             "mock_requests": [],

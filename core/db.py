@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -30,8 +31,49 @@ def _active_db_path() -> Path:
 _DB_KEY_LOCK = threading.Lock()
 _CACHED_DB_KEY: bytes | None = None
 _CACHED_DB_KEY_PATH: str = ""
+_CACHED_DB_KEY_STAMP: tuple[int, int] | None = None
 _ENC_V1_PREFIX = "enc:v1:"
 _ENC_PREFIX = "enc:v2:"
+MAX_MANIFEST_CHARS = 64 * 1024
+MAX_FIELD_CHARS = 1024 * 1024
+MAX_EVENTS_PER_RUN = 10000
+MAX_LIST_LIMIT = 200
+_TENANT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+
+
+def _deployment_profile() -> str:
+    raw = os.getenv("MIRAGE_DEPLOYMENT_PROFILE", "").strip().lower()
+    if not raw:
+        return "local"
+    if raw in ("local", "multi-tenant", "external"):
+        return raw
+    raise PermissionError(f"Invalid MIRAGE_DEPLOYMENT_PROFILE value: {raw!r}")
+
+
+def _resolve_tenant(tenant_id: str | None, *, write: bool = False) -> str | None:
+    """Resolve/validate a tenant, failing closed outside the local profile.
+
+    ``tenant_id=None`` means the shared local 'default' tenant and is only
+    allowed in the local profile; in strict profiles it must never silently
+    widen to "any tenant" (reads) or the reserved 'default' tenant (writes).
+    Reads are therefore always tenant-filtered, including locally.
+    """
+    profile = _deployment_profile()
+    if tenant_id is None:
+        if profile != "local":
+            raise PermissionError(
+                "explicit tenant_id is required in multi-tenant/external profiles"
+            )
+        return "default"
+    if not isinstance(tenant_id, str) or tenant_id != tenant_id.strip() or not tenant_id:
+        raise PermissionError("invalid tenant_id")
+    if tenant_id.lower() == "default":
+        if profile != "local":
+            raise PermissionError("reserved tenant_id 'default' is not allowed in strict profiles")
+        return "default"
+    if not _TENANT_RE.match(tenant_id):
+        raise PermissionError("invalid tenant_id")
+    return tenant_id
 
 
 class DatabaseCryptoError(RuntimeError):
@@ -63,21 +105,68 @@ def _db_key_path() -> Path:
     )
 
 
-def _db_key() -> bytes:
-    global _CACHED_DB_KEY, _CACHED_DB_KEY_PATH
+def _derive_env_key(material: str, *, legacy: bool = False) -> bytes:
+    """Derive the DB key from env material with domain separation.
+
+    Legacy rows were encrypted with a bare sha256(material) — the same digest
+    used as the session signing key when MIRAGE_SESSION_SECRET doubled as the
+    DB key. New encryptions use a domain-separated derivation; decryption
+    still tries the legacy key so existing databases keep working and are
+    re-encrypted by migrate_plaintext_records().
+    """
+    if legacy:
+        return hashlib.sha256(material.encode("utf-8")).digest()
+    return hashlib.sha256(b"mirage:db-key:v2:" + material.encode("utf-8")).digest()
+
+
+def _env_key_material() -> str | None:
     env_db_key = os.getenv("MIRAGE_DB_KEY", "")
     if env_db_key:
-        return hashlib.sha256(env_db_key.encode("utf-8")).digest()
-    env_key_file = os.getenv("MIRAGE_DB_KEY_FILE", "").strip()
-    if not env_key_file:
+        min_len = 32 if _deployment_profile() != "local" else 16
+        if len(env_db_key) < min_len:
+            raise DatabaseCryptoError(
+                f"MIRAGE_DB_KEY must be at least {min_len} characters"
+            )
+        return env_db_key
+    if not os.getenv("MIRAGE_DB_KEY_FILE", "").strip():
         env_sess = os.getenv("MIRAGE_SESSION_SECRET", "")
         if env_sess:
-            return hashlib.sha256(env_sess.encode("utf-8")).digest()
+            if len(env_sess) < 16:
+                raise DatabaseCryptoError(
+                    "MIRAGE_SESSION_SECRET must be at least 16 characters to derive the DB key"
+                )
+            return env_sess
+    return None
+
+
+def _db_keys() -> list[bytes]:
+    """Primary DB key first, then the legacy env-derived key (decrypt-only)."""
+    material = _env_key_material()
+    if material is not None:
+        return [_derive_env_key(material), _derive_env_key(material, legacy=True)]
+    return [_db_key()]
+
+
+def _db_key() -> bytes:
+    global _CACHED_DB_KEY, _CACHED_DB_KEY_PATH, _CACHED_DB_KEY_STAMP
+    material = _env_key_material()
+    if material is not None:
+        return _derive_env_key(material)
     with _DB_KEY_LOCK:
         from core import secrets_store
         key_path = _db_key_path()
         kp_str = str(key_path)
-        if _CACHED_DB_KEY is not None and (not _CACHED_DB_KEY_PATH or _CACHED_DB_KEY_PATH == kp_str):
+        try:
+            _st = key_path.stat()
+            stamp = (_st.st_mtime_ns, _st.st_size)
+        except OSError:
+            stamp = None
+        if (
+            _CACHED_DB_KEY is not None
+            and _CACHED_DB_KEY_PATH == kp_str
+            and stamp is not None
+            and _CACHED_DB_KEY_STAMP == stamp
+        ):
             return _CACHED_DB_KEY
         secrets_store.ensure_private_dir(key_path.parent)
         secrets_store.validate_secret_file(key_path)
@@ -105,6 +194,11 @@ def _db_key() -> bytes:
         try:
             _CACHED_DB_KEY = secrets_store.load_or_create_hex_key(key_path, min_bytes=32)
             _CACHED_DB_KEY_PATH = kp_str
+            try:
+                _st2 = key_path.stat()
+                _CACHED_DB_KEY_STAMP = (_st2.st_mtime_ns, _st2.st_size)
+            except OSError:
+                _CACHED_DB_KEY_STAMP = None
             return _CACHED_DB_KEY
         except Exception as exc:
             raise DatabaseCryptoError(str(exc)) from exc
@@ -117,6 +211,8 @@ def _aad(table: str, record_id: int | str, field: str) -> bytes:
 def _encrypt_text(plaintext: str | None, *, table: str, record_id: int | str, field: str) -> str | None:
     if plaintext is None:
         return None
+    if len(plaintext) > MAX_FIELD_CHARS:
+        raise DatabaseCryptoError(f"field {table}.{field} exceeds size limit")
     try:
         nonce = secrets.token_bytes(12)
         ct = AESGCM(_db_key()).encrypt(nonce, plaintext.encode("utf-8"), _aad(table, record_id, field))
@@ -131,22 +227,41 @@ def _decrypt_legacy_v1(stored: str) -> str:
         if len(blob) < 28:
             raise ValueError("truncated ciphertext")
         nonce, ct = blob[:12], blob[12:]
-        return AESGCM(_db_key()).decrypt(nonce, ct, None).decode("utf-8")
+        last_exc: Exception | None = None
+        for key in _db_keys():
+            try:
+                return AESGCM(key).decrypt(nonce, ct, None).decode("utf-8")
+            except Exception as exc:  # try legacy-derived key next
+                last_exc = exc
+        raise last_exc or ValueError("no DB key")
+    except DatabaseCryptoError:
+        raise
     except Exception as exc:
         raise DatabaseCryptoError(f"legacy v1 decryption failed: {type(exc).__name__}") from exc
 
 
-def _decrypt_text(stored: str | None, *, table: str, record_id: int | str, field: str) -> str | None:
+def _decrypt_text(stored: str | None, *, table: str, record_id: int | str, field: str,
+                  _primary_only: bool = False) -> str | None:
     if stored is None:
         return None
     if not isinstance(stored, str) or not stored.startswith(_ENC_PREFIX):
         raise DatabaseCryptoError(f"invalid or unencrypted envelope for {table}.{field}")
+    if len(stored) > MAX_FIELD_CHARS * 2:
+        raise DatabaseCryptoError(f"stored field {table}.{field} exceeds size limit")
     try:
         blob = base64.urlsafe_b64decode(stored[len(_ENC_PREFIX):].encode("ascii"))
         if len(blob) < 28:
             raise ValueError("truncated ciphertext")
         nonce, ct = blob[:12], blob[12:]
-        return AESGCM(_db_key()).decrypt(nonce, ct, _aad(table, record_id, field)).decode("utf-8")
+        last_exc: Exception | None = None
+        for key in (_db_keys()[:1] if _primary_only else _db_keys()):
+            try:
+                return AESGCM(key).decrypt(nonce, ct, _aad(table, record_id, field)).decode("utf-8")
+            except Exception as exc:  # try legacy-derived key next
+                last_exc = exc
+        raise last_exc or ValueError("no DB key")
+    except DatabaseCryptoError:
+        raise
     except Exception as exc:
         raise DatabaseCryptoError(f"database decryption failed for {table}.{field}: {type(exc).__name__}") from exc
 
@@ -288,66 +403,76 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
     extra_ddl = (", " + ", ".join(extra_defs)) if extra_defs else ""
     extra_unique_ddl = (", " + ", ".join(extra_unique_constraints)) if extra_unique_constraints else ""
     extra_col_sql = (", " + ", ".join(extra_cols)) if extra_cols else ""
-    con.execute("PRAGMA foreign_keys = OFF")
-    try:
-        con.execute("BEGIN IMMEDIATE")
-        before_count = con.execute("SELECT COUNT(*) FROM tools").fetchone()[0]
-        con.execute(
-            f"""CREATE TABLE "{tmp_name}" (
-                id INTEGER PRIMARY KEY,
-                path TEXT NOT NULL,
-                manifest TEXT,
-                tenant_id TEXT NOT NULL DEFAULT 'default'{extra_ddl},
-                UNIQUE(path, tenant_id){extra_unique_ddl}
-            )"""
-        )
-        con.execute(
-            f'INSERT INTO "{tmp_name}" (id, path, manifest, tenant_id{extra_col_sql}) '
-            f"SELECT id, path, manifest, COALESCE(tenant_id, 'default'){extra_col_sql} FROM tools"
-        )
-        after_count = con.execute(f'SELECT COUNT(*) FROM "{tmp_name}"').fetchone()[0]
-        if after_count != before_count:
-            raise RuntimeError(f"tools migration row count mismatch: before={before_count} after={after_count}")
-        con.execute("DROP TABLE tools")
-        con.execute(f'ALTER TABLE "{tmp_name}" RENAME TO tools')
-        for idx_sql in saved_indexes:
-            con.execute(idx_sql)
-        for trg_sql in saved_triggers:
-            con.execute(trg_sql)
-        con.execute("COMMIT")
-    except Exception:
-        if con.in_transaction:
-            con.execute("ROLLBACK")
-        raise
-    finally:
-        con.execute("PRAGMA foreign_keys = ON")
+    # Caller (connect) holds BEGIN IMMEDIATE with foreign_keys OFF, so the
+    # checks above and this rebuild are atomic against concurrent processes.
+    before_count = con.execute("SELECT COUNT(*) FROM tools").fetchone()[0]
+    con.execute(
+        f"""CREATE TABLE "{tmp_name}" (
+            id INTEGER PRIMARY KEY,
+            path TEXT NOT NULL,
+            manifest TEXT,
+            tenant_id TEXT NOT NULL DEFAULT 'default'{extra_ddl},
+            UNIQUE(path, tenant_id){extra_unique_ddl}
+        )"""
+    )
+    con.execute(
+        f'INSERT INTO "{tmp_name}" (id, path, manifest, tenant_id{extra_col_sql}) '
+        f"SELECT id, path, manifest, COALESCE(tenant_id, 'default'){extra_col_sql} FROM tools"
+    )
+    after_count = con.execute(f'SELECT COUNT(*) FROM "{tmp_name}"').fetchone()[0]
+    if after_count != before_count:
+        raise RuntimeError(f"tools migration row count mismatch: before={before_count} after={after_count}")
+    con.execute("DROP TABLE tools")
+    con.execute(f'ALTER TABLE "{tmp_name}" RENAME TO tools')
+    for idx_sql in saved_indexes:
+        con.execute(idx_sql)
+    for trg_sql in saved_triggers:
+        con.execute(trg_sql)
 
 
 @contextmanager
 def connect():
     dbp = _active_db_path()
+    if dbp.is_symlink():
+        raise DatabaseCryptoError("refusing symlinked database file")
     dbp.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(dbp, timeout=10, isolation_level=None)
     con.row_factory = sqlite3.Row
     try:
         _harden_db_permissions(dbp)
-        con.execute("PRAGMA foreign_keys = ON")
         con.execute("PRAGMA busy_timeout = 10000")
         con.execute("PRAGMA journal_mode = WAL")
-        con.executescript(SCHEMA)
-        if "blocked" not in [c["name"] for c in con.execute("PRAGMA table_info(events)")]:
-            con.execute("ALTER TABLE events ADD COLUMN blocked INTEGER DEFAULT 0")  # older database
-        if "tenant_id" not in [c["name"] for c in con.execute("PRAGMA table_info(tools)")]:
-            con.execute("ALTER TABLE tools ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
-        if "tenant_id" not in [c["name"] for c in con.execute("PRAGMA table_info(runs)")]:
-            con.execute("ALTER TABLE runs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
-        _migrate_tools_unique_constraint(con)
+        # Schema creation/migration in ONE immediate transaction (no
+        # executescript, which implicitly commits): concurrent processes
+        # cannot race ALTER TABLE / the tools-table rebuild, and a failure
+        # leaves the original schema untouched. foreign_keys must be OFF
+        # before BEGIN for the tools rebuild and is restored after COMMIT.
+        con.execute("PRAGMA foreign_keys = OFF")
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            for stmt in SCHEMA.split(";"):
+                if stmt.strip():
+                    con.execute(stmt)
+            if "blocked" not in [c["name"] for c in con.execute("PRAGMA table_info(events)")]:
+                con.execute("ALTER TABLE events ADD COLUMN blocked INTEGER DEFAULT 0")
+            if "tenant_id" not in [c["name"] for c in con.execute("PRAGMA table_info(tools)")]:
+                con.execute("ALTER TABLE tools ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+            if "tenant_id" not in [c["name"] for c in con.execute("PRAGMA table_info(runs)")]:
+                con.execute("ALTER TABLE runs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+            _migrate_tools_unique_constraint(con)
+            con.execute("COMMIT")
+        except Exception:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
+        con.execute("PRAGMA foreign_keys = ON")
         con.execute("BEGIN IMMEDIATE")
         try:
             yield con
             con.execute("COMMIT")
         except Exception:
-            con.execute("ROLLBACK")
+            if con.in_transaction:
+                con.execute("ROLLBACK")
             raise
     finally:
         con.close()
@@ -359,8 +484,18 @@ def _migrate_field(raw_val: str | None, *, table: str, record_id: int | str, fie
     if raw_val is None:
         return None, False
     s = str(raw_val)
+    if len(s) > MAX_FIELD_CHARS * 2:
+        raise DatabaseCryptoError(f"stored field {table}.{field} exceeds size limit")
     if s.startswith(_ENC_PREFIX):
-        return s, False
+        try:
+            _decrypt_text(s, table=table, record_id=record_id, field=field, _primary_only=True)
+            return s, False
+        except DatabaseCryptoError:
+            # Encrypted under the legacy env-derived key: re-encrypt under
+            # the domain-separated primary key (plaintext was redacted at
+            # write time). If neither key works this raises, failing closed.
+            plain = _decrypt_text(s, table=table, record_id=record_id, field=field)
+            return _encrypt_text(plain, table=table, record_id=record_id, field=field), True
     if s.startswith(_ENC_V1_PREFIX):
         plain = _decrypt_legacy_v1(s)
     else:
@@ -380,36 +515,45 @@ def migrate_plaintext_records() -> dict[str, int | bool]:
     migrated_runs = 0
     migrated_events = 0
     migrated_tools = 0
+    def _batches(con, sql):
+        last_id = 0
+        while True:
+            rows = con.execute(sql, (last_id,)).fetchall()
+            if not rows:
+                return
+            yield rows
+            last_id = rows[-1]["id"]
+
     with connect() as con:
-        tool_rows = con.execute("SELECT id, manifest FROM tools").fetchall()
-        for trow in tool_rows:
-            enc_man, changed = _migrate_field(
-                trow["manifest"], table="tools", record_id=trow["id"], field="manifest", is_json=True
-            )
-            if changed:
-                con.execute("UPDATE tools SET manifest = ? WHERE id = ?", (enc_man, trow["id"]))
-                migrated_tools += 1
-
-        rows = con.execute("SELECT id, args, result, error FROM runs").fetchall()
-        for row in rows:
-            enc_args, ch_a = _migrate_field(row["args"], table="runs", record_id=row["id"], field="args", is_json=True)
-            enc_res, ch_r = _migrate_field(row["result"], table="runs", record_id=row["id"], field="result", is_json=True)
-            enc_err, ch_e = _migrate_field(row["error"], table="runs", record_id=row["id"], field="error", is_json=False)
-            if ch_a or ch_r or ch_e:
-                con.execute(
-                    "UPDATE runs SET args = ?, result = ?, error = ? WHERE id = ?",
-                    (enc_args, enc_res, enc_err, row["id"]),
+        for tool_rows in _batches(con, "SELECT id, manifest FROM tools WHERE id > ? ORDER BY id LIMIT 500"):
+            for trow in tool_rows:
+                enc_man, changed = _migrate_field(
+                    trow["manifest"], table="tools", record_id=trow["id"], field="manifest", is_json=True
                 )
-                migrated_runs += 1
+                if changed:
+                    con.execute("UPDATE tools SET manifest = ? WHERE id = ?", (enc_man, trow["id"]))
+                    migrated_tools += 1
 
-        ev_rows = con.execute("SELECT id, target FROM events").fetchall()
-        for erow in ev_rows:
-            enc_tgt, changed = _migrate_field(
-                erow["target"], table="events", record_id=erow["id"], field="target", is_json=False
-            )
-            if changed:
-                con.execute("UPDATE events SET target = ? WHERE id = ?", (enc_tgt, erow["id"]))
-                migrated_events += 1
+        for rows in _batches(con, "SELECT id, args, result, error FROM runs WHERE id > ? ORDER BY id LIMIT 500"):
+            for row in rows:
+                enc_args, ch_a = _migrate_field(row["args"], table="runs", record_id=row["id"], field="args", is_json=True)
+                enc_res, ch_r = _migrate_field(row["result"], table="runs", record_id=row["id"], field="result", is_json=True)
+                enc_err, ch_e = _migrate_field(row["error"], table="runs", record_id=row["id"], field="error", is_json=False)
+                if ch_a or ch_r or ch_e:
+                    con.execute(
+                        "UPDATE runs SET args = ?, result = ?, error = ? WHERE id = ?",
+                        (enc_args, enc_res, enc_err, row["id"]),
+                    )
+                    migrated_runs += 1
+
+        for ev_rows in _batches(con, "SELECT id, target FROM events WHERE id > ? ORDER BY id LIMIT 500"):
+            for erow in ev_rows:
+                enc_tgt, changed = _migrate_field(
+                    erow["target"], table="events", record_id=erow["id"], field="target", is_json=False
+                )
+                if changed:
+                    con.execute("UPDATE events SET target = ? WHERE id = ?", (enc_tgt, erow["id"]))
+                    migrated_events += 1
     # Checkpoint WAL so old plaintext frames are flushed/truncated from the WAL file.
     dbp = _active_db_path()
     con2 = sqlite3.connect(dbp, timeout=10)
@@ -454,9 +598,15 @@ def verify_db_encryption() -> bool:
 
 
 def save_tool(path, manifest, tenant_id: str | None = None):
+    if not isinstance(path, str) or not path or len(path) > 512 or "\x00" in path:
+        raise ValueError("invalid tool path")
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest must be an object")
     safe_manifest = redact.redact_value(manifest, redact_keys=True)
     man_json = json.dumps(safe_manifest)
-    eff_tenant = (tenant_id or "default").strip() or "default"
+    if len(man_json) > MAX_MANIFEST_CHARS:
+        raise ValueError("manifest too large")
+    eff_tenant = _resolve_tenant(tenant_id, write=True)
     with connect() as con:
         existing = con.execute(
             "SELECT id FROM tools WHERE path = ? AND tenant_id = ?",
@@ -475,22 +625,39 @@ def save_tool(path, manifest, tenant_id: str | None = None):
 
 
 def get_tool(tool_id, tenant_id: str | None = None):
+    eff_tenant = _resolve_tenant(tenant_id)
     with connect() as con:
-        if tenant_id is not None:
-            row = con.execute("SELECT * FROM tools WHERE id = ? AND tenant_id = ?", (tool_id, tenant_id)).fetchone()
-        else:
-            row = con.execute("SELECT * FROM tools WHERE id = ?", (tool_id,)).fetchone()
+        row = con.execute(
+            "SELECT * FROM tools WHERE id = ? AND tenant_id = ?", (tool_id, eff_tenant)
+        ).fetchone()
     if not row:
         return None
     raw_man = _decrypt_text(row["manifest"], table="tools", record_id=row["id"], field="manifest")
+    if raw_man is not None and len(raw_man) > MAX_MANIFEST_CHARS:
+        raise DatabaseCryptoError("stored manifest exceeds size limit")
     return dict(row, manifest=json.loads(raw_man) if raw_man else {})
 
 
 def save_run(tool_id, args, report, tenant_id: str | None = None):
+    if not isinstance(report, dict):
+        raise ValueError("report must be an object")
+    events = report.get("events", [])
+    if not isinstance(events, list) or len(events) > MAX_EVENTS_PER_RUN:
+        raise ValueError(f"report events must be a list of at most {MAX_EVENTS_PER_RUN}")
+    for e in events:
+        if not isinstance(e, dict):
+            raise ValueError("report events must be objects")
+        for field_name in ("time", "event", "target"):
+            if field_name not in e:
+                raise ValueError(f"report event missing {field_name!r}")
+            if len(str(e[field_name])) > 4096:
+                raise ValueError(f"report event {field_name} too long")
     safe_args = redact.redact_value(args, redact_keys=True)
     safe_result = redact.redact_value(report.get("result"), redact_keys=True)
     safe_error = redact.redact_text(str(report["error"])) if report.get("error") else None
-    eff_tenant = (tenant_id or "default").strip() or "default"
+    if safe_error is not None and len(safe_error) > 16384:
+        safe_error = safe_error[:16384]
+    eff_tenant = _resolve_tenant(tenant_id, write=True)
     with connect() as con:
         tool_row = con.execute("SELECT tenant_id FROM tools WHERE id = ?", (tool_id,)).fetchone()
         if not tool_row:
@@ -508,10 +675,12 @@ def save_run(tool_id, args, report, tenant_id: str | None = None):
             "UPDATE runs SET args = ?, result = ?, error = ? WHERE id = ?",
             (enc_args, enc_result, enc_error, run_id),
         )
-        for e in report.get("events", []):
+        for e in events:
             ev_id = con.execute(
                 "INSERT INTO events (run_id, time, event, target, decoy, mode, blocked) VALUES (?, ?, ?, NULL, ?, ?, ?)",
-                (run_id, e["time"], e["event"], e["decoy"], e.get("mode"), e.get("blocked", False)),
+                (run_id, str(e["time"])[:64], str(e["event"])[:128],
+                 bool(e.get("decoy")), str(e["mode"])[:64] if e.get("mode") is not None else None,
+                 bool(e.get("blocked", False))),
             ).lastrowid
             enc_tgt = _encrypt_text(redact.redact_text(str(e["target"])), table="events", record_id=ev_id, field="target")
             con.execute("UPDATE events SET target = ? WHERE id = ?", (enc_tgt, ev_id))
@@ -537,41 +706,44 @@ def _run_dict(row):
 
 
 def list_runs(limit=200, tenant_id: str | None = None):
+    # Clamp: a negative SQLite LIMIT means "unlimited".
+    try:
+        eff_limit = int(limit)
+    except (TypeError, ValueError):
+        eff_limit = MAX_LIST_LIMIT
+    eff_limit = max(1, min(eff_limit, MAX_LIST_LIMIT))
+    eff_tenant = _resolve_tenant(tenant_id)
     with connect() as con:
-        if tenant_id is not None:
-            rows = con.execute(
-                "SELECT * FROM runs WHERE tenant_id = ? ORDER BY id DESC LIMIT ?",
-                (tenant_id, int(limit)),
-            )
-        else:
-            rows = con.execute("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (int(limit),))
+        rows = con.execute(
+            "SELECT * FROM runs WHERE tenant_id = ? ORDER BY id DESC LIMIT ?",
+            (eff_tenant, eff_limit),
+        )
         return [_run_dict(r) for r in rows]
 
 
 def get_run(run_id, tenant_id: str | None = None):
+    eff_tenant = _resolve_tenant(tenant_id)
     with connect() as con:
-        if tenant_id is not None:
-            row = con.execute(
-                "SELECT * FROM runs WHERE id = ? AND tenant_id = ?",
-                (run_id, tenant_id),
-            ).fetchone()
-        else:
-            row = con.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        row = con.execute(
+            "SELECT * FROM runs WHERE id = ? AND tenant_id = ?",
+            (run_id, eff_tenant),
+        ).fetchone()
     return _run_dict(row) if row else None
 
 
 def get_events(run_id, tenant_id: str | None = None):
+    eff_tenant = _resolve_tenant(tenant_id)
     with connect() as con:
-        if tenant_id is not None:
-            owned = con.execute(
-                "SELECT 1 FROM runs WHERE id = ? AND tenant_id = ?",
-                (run_id, tenant_id),
-            ).fetchone()
-            if not owned:
-                return []
+        owned = con.execute(
+            "SELECT 1 FROM runs WHERE id = ? AND tenant_id = ?",
+            (run_id, eff_tenant),
+        ).fetchone()
+        if not owned:
+            return []
         rows = con.execute(
-            "SELECT id, time, event, target, decoy, mode, blocked FROM events WHERE run_id = ? ORDER BY id",
-            (run_id,),
+            "SELECT id, time, event, target, decoy, mode, blocked FROM events "
+            "WHERE run_id = ? ORDER BY id LIMIT ?",
+            (run_id, MAX_EVENTS_PER_RUN),
         )
         out = []
         for r in rows:

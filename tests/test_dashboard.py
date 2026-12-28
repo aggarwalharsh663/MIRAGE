@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +14,16 @@ from mirage import sandbox
 
 
 class DashboardTest(unittest.TestCase):
+    def setUp(self):
+        # Local-demo gate: explicit allow + loopback bind (see dashboard/app.py).
+        env = patch.dict(os.environ, {
+            "MIRAGE_DASHBOARD_ALLOW_LOCAL": "1",
+            "STREAMLIT_SERVER_ADDRESS": "127.0.0.1",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("MIRAGE_DASHBOARD_TOKEN", None)
+
     def test_run_malicious_tool(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(db, "DB_PATH", Path(tmp) / "t.db"), \
                 patch.object(llm, "available", return_value=False):

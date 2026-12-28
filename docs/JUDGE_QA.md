@@ -82,7 +82,7 @@ As we understand them: Cisco's scanner analyses MCP code against its stated purp
 Only if you set an LLM key, in which case the tool's code (comments stripped) goes to that provider. Without a key nothing is sent. The "stolen" data in the demo is fake and goes only to `localhost:9999`. Your real `LLM_API_KEY` is removed from the tool's environment.
 
 **24. Why Python audit hooks?**
-They are built in, need no root or Docker, and see file, socket and process events reliably for pure-Python tools. The cost is that native code can bypass them (question 20), which is why a production version would use OS-level isolation.
+They are built in, need no root or Docker, and see many file, socket and process events for pure-Python tools (not reliably against native code or child processes). The cost is that native code can bypass them (question 20), which is why a production version would use OS-level isolation.
 
 **25. Would developers actually use it?**
 The path we imagine: the agent proposes a tool, Mirage runs it, and the developer sees an evidence report before approving. Whether the friction is acceptable is something we have not tested with real users.

@@ -1,5 +1,23 @@
-"""MIRAGE dashboard: choose a tool, run it, see what it really did."""
+"""MIRAGE dashboard: choose a tool, run it, see what it really did.
+
+ACCESS GATE (this dashboard can run uploaded code, so it is never open by
+default):
+- Set MIRAGE_DASHBOARD_TOKEN (>=16 chars): every session must enter it
+  (constant-time compare). Required whenever the bind address is not
+  loopback -- including when .streamlit/config.toml was not loaded because
+  Streamlit was launched from the wrong directory, so the bind address is
+  unknown/all-interfaces.
+- Local demo without a token: bind loopback only (the shipped
+  .streamlit/config.toml sets 127.0.0.1; or STREAMLIT_SERVER_ADDRESS /
+  --server.address 127.0.0.1) AND set MIRAGE_DASHBOARD_ALLOW_LOCAL=1.
+  The allow flag never bypasses a configured token and never applies to a
+  non-loopback bind or a non-loopback client.
+"""
+import hashlib
+import hmac
+import ipaddress
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -37,7 +55,88 @@ def timeline_rows(events):
              "target": e["target"], "blocked": e["blocked"], "decoy": e["decoy"]} for e in events]
 
 
+def _is_loopback_host(host):
+    if not host or not isinstance(host, str):
+        return False
+    host = host.strip().strip("[]").lower()
+    if host in ("localhost",):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return addr.is_loopback or (mapped is not None and mapped.is_loopback)
+
+
+def _dashboard_bind_address():
+    env_addr = os.environ.get("STREAMLIT_SERVER_ADDRESS", "").strip()
+    if env_addr:
+        return env_addr
+    try:
+        return st.get_option("server.address") or ""
+    except Exception:
+        return ""
+
+
+def _dashboard_gate():
+    """Return True if this session may use the dashboard; else render gate."""
+    token = os.environ.get("MIRAGE_DASHBOARD_TOKEN", "")
+    if token:
+        if len(token) < 16:
+            st.error("MIRAGE_DASHBOARD_TOKEN is too short (need >= 16 characters); "
+                     "dashboard is disabled until it is fixed.")
+            return False
+        fingerprint = hashlib.sha256(token.encode()).hexdigest()
+        if hmac.compare_digest(str(st.session_state.get("dashboard_auth", "")), fingerprint):
+            return True
+        st.subheader("MIRAGE dashboard locked")
+        entered = st.text_input("Dashboard token", type="password", key="dashboard_token_input")
+        if st.button("Unlock", type="primary", key="dashboard_unlock"):
+            if hmac.compare_digest(entered or "", token):
+                st.session_state.dashboard_auth = fingerprint
+                st.rerun()
+            else:
+                st.error("Invalid token.")
+        return False
+    allow_local = os.environ.get("MIRAGE_DASHBOARD_ALLOW_LOCAL", "").strip().lower() in (
+        "1", "true", "yes", "on")
+    try:
+        client_ip = st.context.ip_address
+    except Exception:
+        client_ip = None
+    # Only a real string IP counts as a client address (AppTest mocks it);
+    # an unparseable string client is not loopback-proven.
+    client_nonloopback = isinstance(client_ip, str) and bool(client_ip) \
+        and not _is_loopback_host(client_ip)
+    if (allow_local and _is_loopback_host(_dashboard_bind_address())
+            and not client_nonloopback):
+        return True
+    st.error(
+        "Dashboard locked: it can run uploaded code, so it needs either "
+        "MIRAGE_DASHBOARD_TOKEN (>=16 chars) or, for a loopback-only local "
+        "demo, MIRAGE_DASHBOARD_ALLOW_LOCAL=1 with a loopback bind address "
+        "(launch from the repo root so .streamlit/config.toml loads, or set "
+        "--server.address 127.0.0.1). Non-loopback/unknown bind without a "
+        "token is refused.")
+    return False
+
+
+def _counter_read():
+    if COUNTER.is_symlink() or not COUNTER.exists():
+        return None
+    return COUNTER.read_text()
+
+
+def _counter_restore(text):
+    COUNTER.unlink(missing_ok=True)  # never follow a planted symlink
+    if text is not None:
+        COUNTER.write_text(text)
+
+
 st.set_page_config(page_title="MIRAGE", layout="wide")
+if not _dashboard_gate():
+    st.stop()
 style.apply(st.toggle("Plain mode"))
 st.caption("Behaviour monitoring, not a secure sandbox. Run only your own test tools.")
 
@@ -71,6 +170,8 @@ with tab_audit:
     if st.button("Run Access Audit", type="primary", key="run_access_audit"):
         st.session_state.pop("audit_verify", None)
         try:
+            if len(grants_text) > 65536:
+                raise ValueError("Grants JSON too large")
             grants_obj = json.loads(grants_text)
             if not isinstance(grants_obj, dict):
                 raise ValueError("Grants JSON must be an object")
@@ -85,6 +186,9 @@ with tab_audit:
     if "audit_last" in st.session_state:
         a_tool, a_grants, a_mode, a_res, a_rep = st.session_state.audit_last
         st.info(a_rep["summary"])
+        if a_rep.get("evidence_verified") is False:
+            st.warning("Evidence unverified (incomplete/tampered/native or sqlite "
+                       "advisory): score is a lower bound, not proof of safety.")
         st.markdown(
             style.risk_ring(a_rep["score"], a_rep["level"].upper()).replace("\n", ""),
             unsafe_allow_html=True,
@@ -154,6 +258,8 @@ with tab_monitor:
         st.session_state.pop("after", None)
         st.session_state.pop("hunt", None)
         try:
+            if len(args_text) > 65536:
+                raise ValueError("Input JSON too large")
             args = json.loads(args_text)
             manifest = json.loads((BASE_DIR / tool_dir / "manifest.json").read_text(encoding="utf-8"))
             live, seen = st.empty(), []
@@ -162,7 +268,7 @@ with tab_monitor:
                 seen.append(event)
                 show_table(live, timeline_rows(seen))
 
-            counter = COUNTER.read_text() if COUNTER.exists() else None
+            counter = _counter_read()
             with st.spinner("Running..."):
                 run = run_tool(tool_dir, args, on_event=on_event, allow_local=upload_consent)
                 analysis = analyzer.analyze(manifest, tool_dir, run["events"])
@@ -195,6 +301,10 @@ with tab_monitor:
                 height=0,
             )
         st.header(f"Last run: {name}")
+        if run.get("evidence_verified") is False:
+            st.warning(f"Evidence unverified ({run.get('evidence_status', 'unknown')}: "
+                       f"{run.get('evidence_completeness', 'unknown')}): events may be "
+                       "incomplete; a clean score is not proof of safety.")
         if run["error"]:
             st.error(f"Tool error: {run['error']}")
         st.markdown(style.risk_ring(analysis["score"], analysis["level"]).replace("\n", ""), unsafe_allow_html=True)
@@ -203,10 +313,7 @@ with tab_monitor:
         rules = policy.build(manifest, name)
         if st.button("Block and rerun"):
             # put the tool's memory back, so the rerun repeats the same attempt
-            if st.session_state.counter is None:
-                COUNTER.unlink(missing_ok=True)
-            else:
-                COUNTER.write_text(st.session_state.counter)
+            _counter_restore(st.session_state.counter)
             after = run_tool(name, args, policy=rules, allow_local=last_consent)
             db.save_run(db.save_tool(name, manifest), args, after)
             st.session_state.after = after
@@ -233,7 +340,7 @@ with tab_monitor:
         st.subheader("Trigger Hunter")
         if st.button("Hunt for hidden behaviour"):
             with st.spinner("Trying run counts, environment variables and dates..."):
-                st.session_state.hunt = hunter.hunt(name, args)
+                st.session_state.hunt = hunter.hunt(name, args, allow_local=last_consent)
         if "hunt" in st.session_state:
             found = st.session_state.hunt
             if found["revealed_by"]:

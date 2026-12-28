@@ -31,21 +31,26 @@ CSRF_HEADER_NAME = "x-csrf-token"
 DEFAULT_TTL_SECONDS = 3600
 CSRF_TTL_SECONDS = 3600
 
+# Strict localhost defaults: only the demo port is trusted. Portless
+# localhost/127.0.0.1 would also trust any other local service on port 80.
 DEFAULT_ALLOWED_HOSTS: frozenset[str] = frozenset({
     "127.0.0.1:8000",
     "localhost:8000",
     "[::1]:8000",
-    "127.0.0.1",
-    "localhost",
-    "[::1]",
 })
 DEFAULT_ALLOWED_ORIGINS: frozenset[str] = frozenset({
     "http://127.0.0.1:8000",
     "http://localhost:8000",
     "http://[::1]:8000",
-    "http://127.0.0.1",
-    "http://localhost",
-    "http://[::1]",
+})
+MAX_TOKEN_CHARS = 8192
+MAX_TTL_SECONDS = 86400
+MAX_REVOCATION_ENTRIES = 10000
+MAX_REVOCATION_FILE_BYTES = 4 * 1024 * 1024
+# Shared/generic subjects must never double as a tenant: every holder of a
+# shared env credential would otherwise land in the same tenant.
+_GENERIC_SUBJECTS: frozenset[str] = frozenset({
+    "api-token", "operator", "operator-launch", "browser-session",
 })
 
 _REVOKED_LOCK = threading.RLock()
@@ -92,9 +97,70 @@ def deployment_profile() -> str:
 def validate_deployment_config() -> dict[str, object]:
     """Fail-closed preflight checks for external and multi-tenant deployments."""
     profile = deployment_profile()
-    if profile == "local":
-        return {"profile": profile, "strict": False, "warnings": []}
     errors: list[str] = []
+    warnings: list[str] = []
+    # Checks that apply in every profile: an explicitly dangerous value must
+    # fail closed even locally instead of being silently ignored/clamped.
+    import ipaddress as _ip
+    for _var in ("MIRAGE_ALLOWED_HOSTS", "MIRAGE_ALLOWED_ORIGINS"):
+        if "*" in os.getenv(_var, ""):
+            errors.append(f"{_var} must not contain wildcards ('*')")
+    _proxies = os.getenv("MIRAGE_TRUSTED_PROXIES", "").strip()
+    if _proxies:
+        for _part in _proxies.split(","):
+            _tok = _part.strip()
+            if not _tok:
+                errors.append("MIRAGE_TRUSTED_PROXIES contains an empty entry")
+                break
+            try:
+                _net = _ip.ip_network(_tok, strict=False)
+            except ValueError:
+                errors.append(f"MIRAGE_TRUSTED_PROXIES contains invalid CIDR: {_tok!r}")
+                break
+            if _net.prefixlen == 0:
+                errors.append("MIRAGE_TRUSTED_PROXIES must not trust all proxies (0.0.0.0/0 or ::/0)")
+                break
+    for _var, _hi in (
+        ("MIRAGE_RATE_LIMIT_AUTH", 10000), ("MIRAGE_RATE_LIMIT_AUTH_FAIL", 10000),
+        ("MIRAGE_RATE_LIMIT_RUNS", 10000), ("MIRAGE_RATE_LIMIT_TOOLS", 10000),
+        ("MIRAGE_RATE_LIMIT_READ", 100000), ("MIRAGE_RATE_LIMIT_RESET", 10000),
+        ("MIRAGE_MAX_RATE_BUCKETS", 100000),
+    ):
+        _raw = os.getenv(_var, "").strip()
+        if _raw:
+            try:
+                _val = int(_raw)
+            except ValueError:
+                errors.append(f"{_var} must be a positive integer")
+                continue
+            if not (1 <= _val <= _hi):
+                errors.append(f"{_var} must be between 1 and {_hi}")
+    for _var in ("MIRAGE_API_TOKEN", "MIRAGE_LAUNCH_TOKEN"):
+        _tok = os.getenv(_var, "")
+        if _tok and len(_tok) < 16:
+            (errors if profile != "local" else warnings).append(
+                f"{_var} is shorter than 16 characters"
+            )
+        if profile != "local" and _tok and len(_tok) < 32:
+            errors.append(f"{_var} must be >= 32 chars in strict profiles")
+    if profile == "local":
+        if errors:
+            raise RuntimeError(
+                "MIRAGE_DEPLOYMENT_PROFILE='local' failed security preflight checks: "
+                + "; ".join(errors)
+            )
+        return {"profile": profile, "strict": False, "warnings": warnings}
+    if profile == "multi-tenant" and os.getenv("MIRAGE_ALLOW_GLOBAL_RESET", "").strip() == "1":
+        errors.append(
+            "MIRAGE_ALLOW_GLOBAL_RESET=1 is not allowed in multi-tenant profile "
+            "(global reset crosses tenant boundaries)"
+        )
+    _api_scopes = os.getenv("MIRAGE_API_SCOPES", "").strip()
+    if _api_scopes:
+        try:
+            validate_scopes([x.strip() for x in _api_scopes.split(",") if x.strip()])
+        except ValueError:
+            errors.append("MIRAGE_API_SCOPES contains an invalid scope")
 
     sess_secret = os.getenv("MIRAGE_SESSION_SECRET", "")
     if len(sess_secret) < 32:
@@ -146,6 +212,12 @@ def validate_deployment_config() -> dict[str, object]:
             errors.append("MIRAGE_REDIS_URL must be a valid redis:// or rediss:// URL with hostname and valid port")
         elif parsed_redis.scheme == "redis" and os.getenv("MIRAGE_ALLOW_INSECURE_REDIS", "").strip() != "1":
             errors.append("MIRAGE_REDIS_URL must use rediss:// (TLS) in strict profile (or set MIRAGE_ALLOW_INSECURE_REDIS=1)")
+        if parsed_redis.query or parsed_redis.fragment:
+            errors.append("MIRAGE_REDIS_URL must not contain a query string or fragment")
+        try:
+            import redis as _redis_pkg  # noqa: F401
+        except ImportError:
+            errors.append("redis package is required in strict profiles (install requirements.txt)")
 
     if os.getenv("MIRAGE_COOKIE_SECURE", "").strip() != "1":
         errors.append("MIRAGE_COOKIE_SECURE=1 (HTTPS-only cookies required)")
@@ -237,7 +309,7 @@ def validate_deployment_config() -> dict[str, object]:
             f"MIRAGE_DEPLOYMENT_PROFILE={profile!r} failed security preflight checks: "
             + "; ".join(errors)
         )
-    return {"profile": profile, "strict": True, "warnings": []}
+    return {"profile": profile, "strict": True, "warnings": warnings}
 
 
 def validate_tenant_id(tenant: str) -> str:
@@ -267,9 +339,19 @@ def principal_tenant(principal: dict | None) -> str:
     """
     if not isinstance(principal, dict):
         raise PermissionError("authenticated principal required for tenant resolution")
-    raw_val = principal.get("tenant") or principal.get("sub")
+    raw_val = principal.get("tenant")
+    if not (isinstance(raw_val, str) and raw_val.strip()):
+        # Subject fallback only for a specific (non-shared) subject; generic
+        # subjects belong to shared env credentials and must fail closed.
+        sub = principal.get("sub")
+        raw_val = sub if isinstance(sub, str) and sub.strip().lower() not in _GENERIC_SUBJECTS else None
     if not isinstance(raw_val, str) or not raw_val.strip():
-        raise PermissionError("authenticated principal missing tenant identity")
+        raise PermissionError(
+            "authenticated principal missing tenant identity "
+            "(mint a token with an explicit --tenant for strict profiles)"
+        )
+    if len(raw_val) > 256:
+        raise PermissionError("authenticated principal tenant identity too long")
     raw = raw_val.strip()
     if raw.lower() == "default":
         raise PermissionError("reserved tenant ID 'default' cannot be derived from claims")
@@ -320,7 +402,7 @@ def _sign_payload(payload: dict) -> str:
 
 
 def _verify_signed_blob(token: str) -> dict | None:
-    if not token or token.count(".") != 1:
+    if not isinstance(token, str) or not token or len(token) > MAX_TOKEN_CHARS or token.count(".") != 1:
         return None
     body, sig_b64 = token.split(".", 1)
     if not body or not sig_b64:
@@ -339,7 +421,12 @@ def _verify_signed_blob(token: str) -> dict | None:
     if not isinstance(payload, dict):
         return None
     exp = payload.get("exp")
-    if not isinstance(exp, (int, float)) or exp <= time.time():
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or exp <= time.time():
+        return None
+    if exp > time.time() + MAX_TTL_SECONDS + 300:
+        return None  # no credential we issue lives longer than MAX_TTL_SECONDS
+    iat = payload.get("iat")
+    if iat is not None and (isinstance(iat, bool) or not isinstance(iat, (int, float))):
         return None
     return payload
 
@@ -431,6 +518,8 @@ def _read_revocations_locked(path: Path) -> dict:
     secrets_store.validate_secret_file(path)
     if not path.exists():
         return {"version": 2, "seq": 0, "min_iat": 0.0, "jti": {}, "sid": {}}
+    if path.stat().st_size > MAX_REVOCATION_FILE_BYTES:
+        raise RevocationStoreError("revocation store too large")
     raw = path.read_text(encoding="utf-8")
     if not raw.strip():
         raise RevocationStoreError("revocation store is empty/truncated")
@@ -471,6 +560,8 @@ def _read_revocations_locked(path: Path) -> dict:
             }
         except (TypeError, ValueError) as exc:
             raise RevocationStoreError("corrupted revocation store entries") from exc
+        if len(norm["jti"]) + len(norm["sid"]) > MAX_REVOCATION_ENTRIES:
+            raise RevocationStoreError("revocation store has too many entries")
         if not hmac.compare_digest(mac, _revocation_hmac(norm)):
             raise RevocationStoreError("revocation store HMAC verification failed")
         return norm
@@ -508,6 +599,8 @@ def _write_revocations_locked(path: Path, state: dict) -> None:
 
 
 def _mutate_revocations(kind: str, ident: str, exp: float | None = None) -> None:
+    if not isinstance(ident, str) or not ident or len(ident) > 256:
+        raise RevocationStoreError("invalid revocation identifier")
     path = _revocations_path()
     lock_path = path.parent / f".{path.name}.lock"
     with _REVOKED_LOCK:
@@ -519,6 +612,10 @@ def _mutate_revocations(kind: str, ident: str, exp: float | None = None) -> None
             state["jti"] = {k: v for k, v in state["jti"].items() if v > now}
             state["sid"] = {k: v for k, v in state["sid"].items() if v > now}
             ttl_exp = float(exp) if exp is not None and float(exp) > now else (now + DEFAULT_TTL_SECONDS * 24)
+            if ident not in state[kind] and len(state["jti"]) + len(state["sid"]) >= MAX_REVOCATION_ENTRIES:
+                raise RevocationStoreError(
+                    "revocation store full; run recover-revocations to invalidate prior credentials"
+                )
             state[kind][ident] = max(state[kind].get(ident, 0.0), ttl_exp)
             state["seq"] = int(state.get("seq", 0)) + 1
             _write_revocations_locked(path, state)
@@ -558,6 +655,10 @@ def _prune_mem_revocations(now: float | None = None) -> None:
         expired = [k for k, exp in store.items() if exp <= ts]
         for k in expired:
             del store[k]
+        # Bound memory; evicting soonest-to-expire is safe because the
+        # on-disk revocation store is still consulted on every verify.
+        while len(store) > MAX_REVOCATION_ENTRIES:
+            del store[min(store, key=store.get)]
 
 
 def _is_revoked(kind: str, ident: str | None, *, iat: float | int | None = None) -> bool:
@@ -594,6 +695,22 @@ def revoke_token(jti: str | None, exp: float | None = None) -> None:
     _mutate_revocations("jti", jti, exp=ttl_exp)
 
 
+def _validate_ttl(ttl_seconds: int) -> int:
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
+        raise ValueError("ttl_seconds must be an integer")
+    if ttl_seconds > MAX_TTL_SECONDS:
+        raise ValueError(f"ttl_seconds must not exceed {MAX_TTL_SECONDS} (24h)")
+    return ttl_seconds
+
+
+def _validate_subject(sub: str) -> str:
+    if not isinstance(sub, str) or not sub.strip() or len(sub) > 128:
+        raise ValueError("subject must be a non-empty string of at most 128 characters")
+    if any(ord(c) < 32 or ord(c) == 127 for c in sub):
+        raise ValueError("subject must not contain control characters")
+    return sub
+
+
 def issue_token(
     sub: str,
     scopes: Iterable[str],
@@ -603,6 +720,8 @@ def issue_token(
 ) -> str:
     """Issue a signed, expiring scoped bearer token with optional explicit tenant claim."""
     valid_scopes = validate_scopes(scopes)
+    _validate_subject(sub)
+    ttl_seconds = _validate_ttl(ttl_seconds)
     now_f = time.time()
     now = int(now_f)
     payload = {
@@ -620,7 +739,7 @@ def issue_token(
 
 def verify_bearer_token(raw_token: str) -> dict | None:
     """Verify either MIRAGE_API_TOKEN (if configured) or a signed mirage_tok."""
-    if not isinstance(raw_token, str) or not raw_token:
+    if not isinstance(raw_token, str) or not raw_token or len(raw_token) > MAX_TOKEN_CHARS:
         return None
     configured = os.getenv("MIRAGE_API_TOKEN", "")
     if configured and hmac.compare_digest(raw_token, configured):
@@ -636,7 +755,11 @@ def verify_bearer_token(raw_token: str) -> dict | None:
         payload = _verify_signed_blob(raw_token[len("mirage_tok."):])
         if payload and payload.get("typ") == "bearer":
             jti = payload.get("jti")
-            if isinstance(jti, str) and jti and _is_revoked("jti", jti, iat=payload.get("iat")):
+            if not isinstance(jti, str) or not (8 <= len(jti) <= 256):
+                return None
+            if not isinstance(payload.get("iat"), (int, float)):
+                return None
+            if _is_revoked("jti", jti, iat=payload.get("iat")):
                 return None
             try:
                 payload["scopes"] = validate_scopes(payload.get("scopes"))
@@ -947,12 +1070,15 @@ def authorize_session_bootstrap(raw_token: str) -> dict | None:
     3. Per-process ephemeral fallback (`_EPHEMERAL_LAUNCH_TOKEN`) is only valid
        when neither `MIRAGE_LAUNCH_TOKEN` nor a file-backed operator token exists.
     """
-    if not isinstance(raw_token, str) or not raw_token:
+    if not isinstance(raw_token, str) or not raw_token or len(raw_token) > MAX_TOKEN_CHARS:
         return None
     # 1. Signed bearer/file tokens and MIRAGE_API_TOKEN: always preserve exact validated scopes.
     principal = verify_bearer_token(raw_token)
     if principal is not None:
-        raw_tenant = principal.get("tenant") or principal.get("sub")
+        raw_tenant = principal.get("tenant")
+        if not raw_tenant:
+            _sub = principal.get("sub")
+            raw_tenant = _sub if isinstance(_sub, str) and _sub.strip().lower() not in _GENERIC_SUBJECTS else None
         return {
             "sub": str(principal.get("sub", "api-token")),
             "tenant": str(raw_tenant) if raw_tenant is not None else None,
@@ -1005,6 +1131,13 @@ def issue_session(
 ) -> tuple[str, dict]:
     """Issue a signed session cookie value bound to a random session ID, trusted host, tenant, and explicit scopes."""
     valid_scopes = validate_scopes(scopes)
+    _validate_subject(sub)
+    ttl_seconds = _validate_ttl(ttl_seconds)
+    if tenant is not None and (not isinstance(tenant, str) or len(tenant) > 256
+                                or tenant.strip().lower() == "default"):
+        raise ValueError("invalid session tenant")
+    if parent_jti is not None and (not isinstance(parent_jti, str) or len(parent_jti) > 256):
+        raise ValueError("invalid parent_jti")
     now_f = time.time()
     now = int(now_f)
     payload = {
@@ -1024,14 +1157,15 @@ def issue_session(
 
 
 def verify_session(cookie_val: str | None, expected_host: str | None = None) -> dict | None:
-    if not isinstance(cookie_val, str) or not cookie_val:
+    if not isinstance(cookie_val, str) or not cookie_val or len(cookie_val) > MAX_TOKEN_CHARS:
         return None
     payload = _verify_signed_blob(cookie_val)
     if (
         payload
         and payload.get("typ") == "session"
         and isinstance(payload.get("sid"), str)
-        and len(payload["sid"]) >= 16
+        and 16 <= len(payload["sid"]) <= 256
+        and isinstance(payload.get("iat"), (int, float))
     ):
         if _is_revoked("sid", payload["sid"], iat=payload.get("iat")):
             return None
@@ -1051,6 +1185,7 @@ def verify_session(cookie_val: str | None, expected_host: str | None = None) -> 
 
 def issue_csrf_token(sid: str, ttl_seconds: int = CSRF_TTL_SECONDS) -> str:
     """Create a session-bound HMAC CSRF token."""
+    ttl_seconds = _validate_ttl(ttl_seconds)
     exp = int(time.time()) + int(ttl_seconds)
     nonce = secrets.token_urlsafe(16)
     msg = f"{sid}:{exp}:{nonce}".encode("utf-8")
@@ -1060,7 +1195,7 @@ def issue_csrf_token(sid: str, ttl_seconds: int = CSRF_TTL_SECONDS) -> str:
 
 def verify_csrf_token(sid: str, token: str | None) -> bool:
     """Validate that the CSRF token is well-formed, unexpired, and bound to `sid`."""
-    if not sid or not token or token.count(".") != 2:
+    if not sid or not isinstance(token, str) or len(token) > 512 or token.count(".") != 2:
         return False
     exp_s, nonce, sig = token.split(".", 2)
     if not exp_s.isdigit() or not nonce or not sig:
@@ -1076,7 +1211,10 @@ def allowed_hosts() -> frozenset[str]:
     env_hosts = os.getenv("MIRAGE_ALLOWED_HOSTS", "")
     if not env_hosts.strip():
         return DEFAULT_ALLOWED_HOSTS
-    extra = {h.strip().lower() for h in env_hosts.split(",") if h.strip()}
+    extra = {h.strip().lower() for h in env_hosts.split(",") if h.strip() and "*" not in h}
+    if deployment_profile() != "local":
+        # Strict profiles: the explicit allowlist replaces localhost defaults.
+        return frozenset(extra)
     return DEFAULT_ALLOWED_HOSTS | frozenset(extra)
 
 
@@ -1095,10 +1233,20 @@ def validate_host_headers(raw_hosts: list[str]) -> str | None:
 def _normalize_origin(raw: str) -> str | None:
     if not raw or raw.strip().lower() == "null":
         return None
+    if len(raw) > 512:
+        return None
     parsed = urlparse(raw.strip())
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return None
-    if parsed.username or parsed.password:
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return None
+    if parsed.path not in ("", "/"):
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
         return None
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
 
@@ -1113,6 +1261,8 @@ def allowed_origins() -> frozenset[str]:
         norm = _normalize_origin(item)
         if norm:
             extra.add(norm)
+    if deployment_profile() != "local":
+        return frozenset(extra)
     return DEFAULT_ALLOWED_ORIGINS | frozenset(extra)
 
 
@@ -1233,6 +1383,8 @@ def _cli() -> int:
     sub.add_parser("recover-revocations", help="Back up corrupt revocations.json and advance min_iat to invalidate prior tokens")
 
     ns = parser.parse_args()
+    if getattr(ns, "ttl", 0) and ns.ttl > MAX_TTL_SECONDS:
+        parser.error(f"--ttl must not exceed {MAX_TTL_SECONDS} seconds (24h)")
     if ns.cmd == "status":
         print(json.dumps(startup_auth_status(), indent=2))
         return 0

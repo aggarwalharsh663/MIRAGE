@@ -314,13 +314,15 @@ def _local_untrusted_override() -> bool:
     One aligned override everywhere (runner and sandbox): the canonical
     ``MIRAGE_ALLOW_LOCAL_UNTRUSTED`` plus legacy ``MIRAGE_ALLOW_LOCAL``.
     """
-    for var in ("MIRAGE_ALLOW_LOCAL_UNTRUSTED", "MIRAGE_ALLOW_LOCAL"):
-        raw = os.environ.get(var, "").strip().lower()
-        if raw in ("1", "true", "yes", "on"):
-            return True
-        if raw not in ("", "0", "false", "no", "off"):
-            return False
-    return False
+    # Canonical var, when set at all, decides alone: an explicit
+    # MIRAGE_ALLOW_LOCAL_UNTRUSTED=false must win over a legacy
+    # MIRAGE_ALLOW_LOCAL=1 left in the environment (and vice versa a
+    # malformed canonical value fails closed, never falls through).
+    raw = os.environ.get("MIRAGE_ALLOW_LOCAL_UNTRUSTED", "").strip().lower()
+    if raw:
+        return raw in ("1", "true", "yes", "on")
+    raw = os.environ.get("MIRAGE_ALLOW_LOCAL", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def effective_untrusted(tool_dir: str, untrusted: bool | None = None,
@@ -429,6 +431,8 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
     accepted_events = 0
     events_capped = False
     spawn_states: dict[str, dict] = {}
+    native_load_unmonitored = False
+    sqlite_unmonitored = False
     ipc_premature_eof = False
     ipc_state = STATE_INITIALIZING
     ipc_authenticated = False
@@ -464,6 +468,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
 
     def _receive_events():
         nonlocal accepted_events, events_capped, ipc_premature_eof, ipc_authenticated, ipc_finalized
+        nonlocal native_load_unmonitored, sqlite_unmonitored
         unauth_conns = 0
         while not stop_accepting.is_set():
             try:
@@ -614,6 +619,20 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                         with ev_lock:
                             events.append(norm_ev)
                             pending_callbacks.append(norm_ev)
+                        # Unblocked native load / sqlite use: subsequent
+                        # native behaviour is unobserved, so evidence can
+                        # never be verified-clean (incomplete, below).
+                        if norm_ev.get("op") == "native_load" and not norm_ev.get("blocked"):
+                            native_load_unmonitored = True
+                        if norm_ev.get("op") == "sqlite3.connect" and not norm_ev.get("blocked"):
+                            sqlite_unmonitored = True
+                        if norm_ev.get("op") == "tamper":
+                            # Any child tamper signal (closure flip, IPC fd,
+                            # shell, sqlite authorizer/load_extension, log
+                            # access) downgrades evidence to failed; the
+                            # blocked label is supervisor-inferred and a
+                            # tamper signal means it cannot be trusted.
+                            _record_tamper("child_tamper_signal")
                         # Fail closed on any unblocked child-process creation in monitor mode:
                         # forked/spawned/exec'd children are unsupported for verified monitoring.
                         ev_target = str(norm_ev.get("target", ""))
@@ -690,7 +709,28 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         )
         for secret_key in ("LLM_API_KEY", "MIRAGE_API_TOKEN", "MIRAGE_SESSION_SECRET", "MIRAGE_EVIDENCE_KEY", "MIRAGE_EVIDENCE_KEY_FILE", "MIRAGE_DB_KEY", "MIRAGE_DB_KEY_FILE", "MIRAGE_DB_PATH", "MIRAGE_LAUNCH_TOKEN", "MIRAGE_OPERATOR_TOKEN_FILE", "MIRAGE_SECRETS_DIR"):
             env.pop(secret_key, None)
+        # Reserved names a caller/grant must never override: fake-home and
+        # supervisor identity, PATH/loader/interpreter search (native code
+        # injection before the monitor installs), and MIRAGE_* control vars
+        # (except the decoy-name list local_run passes through).
+        _reserved_env = {
+            "HOME", "USERPROFILE", "MIRAGE_FAKE_HOME", "_MIRAGE_TREE_ID",
+            "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR",
+            "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
+            "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+            "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONBREAKPOINT",
+            "NODE_OPTIONS", "RUBYOPT", "PERL5OPT", "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "BASH_ENV",
+        }
+        for _loader_key in list(env):
+            if _loader_key.upper() in _reserved_env and _loader_key.upper() not in (
+                    "HOME", "USERPROFILE", "MIRAGE_FAKE_HOME", "_MIRAGE_TREE_ID",
+                    "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR"):
+                env.pop(_loader_key, None)
         for name, value in (extra_env or {}).items():
+            upper = str(name).upper()
+            if upper in _reserved_env or (upper.startswith("MIRAGE_") and upper != "MIRAGE_DECOY_ENV"):
+                continue
             env.pop(name, None) if value is None else env.update({name: value})
         # Enforce validated SQLite local-mode policy after extra_env so callers cannot override it.
         env["MIRAGE_DENY_SQLITE_LOCAL"] = "1" if sqlite_local_mode != "advisory_allowed" else "0"
@@ -821,12 +861,16 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             fin_status = "failed"
         elif worker_crashed or ipc_premature_eof or not ipc_finalized or ipc_state != STATE_FINALIZING:
             fin_status = "incomplete"
-        elif unmonitored_allowed_child:
-            # Policy authorized the executable, but in-process hooks cannot observe file,
-            # network, or env accesses inside the child or its descendants. Downgrade
-            # completeness without conflating authorization with tampering.
+        elif native_load_unmonitored or sqlite_unmonitored or unmonitored_allowed_child:
+            # Policy authorized the executable / native load / sqlite use,
+            # but in-process hooks cannot observe what native code, SQLite,
+            # or a child process does next. Downgrade completeness without
+            # conflating authorization with tampering.
             fin_status = "incomplete"
-            _set_state(STATE_INCOMPLETE, "unmonitored_allowed_child")
+            _set_state(STATE_INCOMPLETE,
+                       "native_load_unmonitored" if native_load_unmonitored
+                       else "sqlite_advisory_unmonitored" if sqlite_unmonitored
+                       else "unmonitored_allowed_child")
         else:
             fin_status = "ok"
         writer.finalize(status=fin_status)
@@ -913,9 +957,16 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         "unresolved_spawn_count": len(unresolved_spawns),
         "policy_allowed_spawn_count": len(policy_allowed_spawns),
         "unmonitored_allowed_child": unmonitored_allowed_child,
+        "native_load_unmonitored": native_load_unmonitored,
+        "sqlite_unmonitored": sqlite_unmonitored,
+        # "blocked" per event is derived by the supervisor from policy; it
+        # is observed only insofar as the in-process monitor raised before
+        # the access. Tamper signals downgrade evidence to failed above.
+        "blocked_enforcement": "advisory_in_process_policy_inferred",
         "evidence_completeness": (
-            "incomplete_unmonitored_allowed_child"
-            if unmonitored_allowed_child
+            "incomplete_native_load" if native_load_unmonitored
+            else "incomplete_sqlite_advisory" if sqlite_unmonitored
+            else "incomplete_unmonitored_allowed_child" if unmonitored_allowed_child
             else ("complete_in_process_advisory" if evidence_verified else "incomplete_or_tampered")
         ),
         "evidence_trust": "advisory_in_process_ipc",

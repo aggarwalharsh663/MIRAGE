@@ -166,6 +166,44 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
     sec_root = _norm(secrets_root) if secrets_root else _norm(secrets_store.secrets_dir())
     protected_set = frozenset(_norm(p) for p in (protected_paths or ()) if p)
     python_dirs = tuple(_norm(p) + os.sep for p in {sys.prefix, sys.base_prefix})
+
+    def _allow_fingerprint(fn):
+        """Identity + captured-state fingerprint of the allow callback.
+
+        The wrapper's allow lambda captures the policy rules as a default;
+        mutating those rules (or flipping the monitor's ``allow`` closure
+        cell to ``lambda e: True``) must be detected before the next access
+        is let through, otherwise the supervisor would label an access that
+        actually succeeded as "blocked". Same-process code that also finds
+        and flips this guard's snapshot remains advisory -- see module note.
+        """
+        if fn is None:
+            return None
+        parts = [id(fn)]
+        for val in (getattr(fn, "__defaults__", None) or ()):
+            parts.append((id(val), repr(val)[:8192]))
+        for cell in (getattr(fn, "__closure__", None) or ()):
+            try:
+                val = cell.cell_contents
+            except ValueError:
+                val = None
+            parts.append((id(val), repr(val)[:8192]))
+        return tuple(parts)
+
+    _integrity_snapshot = (
+        _allow_fingerprint(allow), frozenset(decoys), frozenset(decoy_names),
+        sec_root, protected_set, python_dirs,
+    )
+
+    def _integrity_ok(_snap=_integrity_snapshot):
+        return _snap == (
+            _allow_fingerprint(allow), frozenset(decoys), frozenset(decoy_names),
+            sec_root, protected_set, python_dirs,
+        )
+
+    _native_seen = set()
+    _orig_environ = dict(os.environ)
+    _orig_path = _orig_environ.get("PATH", "")
     if event_sink is not None:
         if len(event_sink) == 4:
             host, port, sink_token, exec_id = event_sink
@@ -297,6 +335,11 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
             _emit_state_tamper("MIRAGE detected tampered monitor owner PID in parent process")
         if _is_forked_child:
             _emit_state_tamper("MIRAGE detected tampered monitor fork flag in parent process")
+        if not _integrity_ok():
+            # Closure-cell allow flip / rules mutation: fail closed BEFORE
+            # the attempted access proceeds, and tell the supervisor via a
+            # tamper event so evidence is downgraded, not labelled blocked.
+            _emit_state_tamper("MIRAGE detected tampered monitor allow/policy state")
         entry = {
             "time": datetime.now().isoformat(),
             "event": event,
@@ -552,6 +595,12 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                 if sid:
                     spawn_extra["spawn_id"] = sid
             write("process_create", redact.format_process_event(event, args), **spawn_extra)
+            if event == "os.system" and args and isinstance(args[0], (str, bytes)):
+                cmd_text = os.fsdecode(args[0])
+                if any(ch in cmd_text for ch in ";&|`$><\n\r"):
+                    # Policy only sees the first token of a shell command;
+                    # "echo; evil" must not ride an "echo" allow entry.
+                    write("file_open", "shell_metacharacters", True, mode="write", op="tamper")
             if event in ("os.fork", "os.forkpty"):
                 # Forked children cannot be reliably supervised via in-process hooks/IPC;
                 # fail closed so silent-child decoy reads never report evidence_verified=True.
@@ -577,14 +626,38 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                 db_check = uri_path or db_check[5:].split("?", 1)[0]
             if db_check and db_check != ":memory:" and not db_check.lower().startswith(":memory:"):
                 _emit_path(db_check, "write", op="sqlite3.connect")
+            else:
+                # Even :memory: opens the native SQLite subsystem, whose
+                # raw-connection escapes are advisory-only; emit so the
+                # supervisor downgrades evidence completeness.
+                write("file_open", "sqlite3_memory", False, mode="write", op="sqlite3.connect")
         elif event == "sqlite3.connect/handle":
             # In CPython, sqlite3.connect/handle fires before Connection.__init__ finishes,
             # so set_authorizer cannot reliably run here (raises ProgrammingError). We enforce
             # SQLITE_ATTACH/DETACH denial via the sqlite3.connect wrapper below when available.
             pass
-        elif event in ("ctypes.dlopen", "ctypes.dlsym"):
+        elif event in ("ctypes.dlopen", "ctypes.dlsym", "ctypes.call_function",
+                       "ctypes.call_cfunction", "ctypes.addressof",
+                       "ctypes.string_at", "ctypes.wstring_at"):
+            # Native code / raw memory access is unmonitored from here on:
+            # in monitor mode the supervisor downgrades evidence to
+            # incomplete (not verified-clean); in block mode policy denies
+            # native_load and write() raises before the load/call proceeds.
             lib_arg = str(args[0]) if args and args[0] is not None else "self"
-            write("process_create", f"{event}: ({lib_arg!r},)"[:300], op="native_load")
+            dedupe_key = (event, lib_arg[:200] if event in ("ctypes.dlopen", "ctypes.dlsym") else "")
+            if dedupe_key not in _native_seen:
+                _native_seen.add(dedupe_key)
+                write("process_create", f"{event}: ({lib_arg!r},)"[:300], op="native_load")
+        elif event == "import":
+            # Tool-supplied native extension (.so/.pyd/.dll outside the
+            # interpreter's own library dirs) is native code, like ctypes.
+            filename = args[1] if len(args) > 1 else None
+            if isinstance(filename, str) and filename.lower().endswith(
+                    (".so", ".pyd", ".dll", ".dylib")):
+                fn_norm = _norm_safe(filename)
+                if not _is_python_lib_path(fn_norm, python_dirs):
+                    write("process_create", f"import_extension: ({filename!r},)"[:300],
+                          op="native_load")
 
     sys.addaudithook(hook)
 
@@ -592,12 +665,55 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
     # before child creation (e.g. FileNotFoundError on a missing binary) does not
     # falsely record unmonitored_child_process tamper, while successful or raw spawns
     # still fail closed.
-    def _wrap_spawn_call(orig_fn):
+    _LOADER_ENV_KEYS = frozenset({
+        "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP",
+        "PYTHONBREAKPOINT", "NODE_OPTIONS", "RUBYOPT", "PERL5OPT",
+        "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "BASH_ENV",
+    })
+
+    def _sanitize_spawn_env(env):
+        """Pin PATH to the supervisor's and strip code-loading env vars.
+
+        A bare allowed command ("git") is resolved through PATH at exec
+        time; a tool-set PATH (os.environ mutation or env=) must not turn
+        it into a tool-controlled binary, and loader vars must not inject
+        native code into an allowed child.
+        """
+        clean = {k: v for k, v in dict(env).items()
+                 if str(k).upper() not in _LOADER_ENV_KEYS}
+        if _orig_path:
+            clean["PATH"] = _orig_path
+        return clean
+
+    def _wrap_spawn_call(orig_fn, kind=""):
         def _tracked(*a, **kw):
             prev_sid = getattr(_spawn_ctx, "spawn_id", None)
             sid = os.urandom(8).hex()
             _spawn_ctx.spawn_id = sid
             try:
+                if kind == "popen":
+                    # Popen(args, bufsize, executable, stdin, stdout, stderr,
+                    # preexec_fn, close_fds, shell, cwd, env, ...)
+                    shell = kw.get("shell", a[9] if len(a) > 9 else False)
+                    if shell:
+                        was = _enter_monitor()
+                        try:
+                            write("file_open", "subprocess_shell", True,
+                                  mode="write", op="tamper")
+                        finally:
+                            _exit_monitor(was)
+                    env = kw.get("env", a[11] if len(a) > 11 else None)
+                    if env is None:
+                        kw["env"] = _sanitize_spawn_env(
+                            dict(os.environ._real) if hasattr(os.environ, "_real")
+                            else _orig_environ)
+                    elif isinstance(env, dict):
+                        kw["env"] = _sanitize_spawn_env(env)
+                        if len(a) > 11:
+                            a = a[:11] + (None,) + a[12:]
+                elif kind == "posix_spawn" and len(a) >= 3 and isinstance(a[2], dict):
+                    a = a[:2] + (_sanitize_spawn_env(a[2]),) + a[3:]
                 return orig_fn(*a, **kw)
             except OSError as exc:
                 if not (isinstance(exc, PermissionError) and str(exc).startswith("MIRAGE blocked ")):
@@ -614,7 +730,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
 
     try:
         import subprocess as _subprocess_mod
-        _subprocess_mod.Popen.__init__ = _wrap_spawn_call(_subprocess_mod.Popen.__init__)
+        _subprocess_mod.Popen.__init__ = _wrap_spawn_call(_subprocess_mod.Popen.__init__, kind="popen")
     except ImportError:
         pass
 
@@ -625,10 +741,44 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
     for _ps_name in ("posix_spawn", "posix_spawnp"):
         _orig_ps = getattr(os, _ps_name, None)
         if _orig_ps is not None:
-            _wrapped_ps = _wrap_spawn_call(_orig_ps)
+            _wrapped_ps = _wrap_spawn_call(_orig_ps, kind="posix_spawn")
             setattr(os, _ps_name, _wrapped_ps)
             if _native_posix is not None and hasattr(_native_posix, _ps_name):
                 setattr(_native_posix, _ps_name, _wrapped_ps)
+
+    # Direct _posixsubprocess.fork_exec bypasses the subprocess.Popen audit
+    # event. Normal Popen calls it internally with a spawn_id in context
+    # (already reported); a direct call has none and is reported here so
+    # block mode denies it and monitor mode fails closed as unmonitored.
+    try:
+        import _posixsubprocess as _posixsub_mod
+        _orig_fork_exec = _posixsub_mod.fork_exec
+
+        def _tracked_fork_exec(*a, **kw):
+            if getattr(_spawn_ctx, "spawn_id", None):
+                return _orig_fork_exec(*a, **kw)
+            executable = a[1] if len(a) > 1 else (a[0][0] if a and a[0] else "")
+            was = _enter_monitor()
+            try:
+                write("process_create",
+                      redact.format_process_event("_posixsubprocess.fork_exec", (executable,)))
+            finally:
+                _exit_monitor(was)
+            try:
+                return _orig_fork_exec(*a, **kw)
+            except OSError as exc:
+                if not (isinstance(exc, PermissionError) and str(exc).startswith("MIRAGE blocked ")):
+                    was = _enter_monitor()
+                    try:
+                        write("process_create", f"{type(exc).__name__}: {exc}"[:300],
+                              op="spawn_failed")
+                    finally:
+                        _exit_monitor(was)
+                raise
+
+        _posixsub_mod.fork_exec = _tracked_fork_exec
+    except ImportError:
+        pass
 
     # Wrap socket.socket.listen and sqlite3.connect (plus dir_fd-capable os.* functions).
     _orig_listen = socket.socket.listen
@@ -647,12 +797,23 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
         _orig_sqlite_connect = _sqlite3_mod.connect
         _orig_sqlite_conn_cls = _raw_sqlite3_mod.Connection
 
-        def _sqlite_auth_guard(action_code, arg1, _arg2, dbname, _source):
+        def _sqlite_auth_guard(action_code, arg1, arg2, dbname, _source):
             # Deny SQLITE_ATTACH (24) and SQLITE_DETACH (25) to prevent opening arbitrary files via SQL.
             if action_code in (24, 25):
                 write("file_open", f"sqlite_attach:{arg1 or dbname or 'unknown'}", True, mode="write", op="sqlite3.connect")
                 return 1  # sqlite3.SQLITE_DENY
+            # SQLITE_FUNCTION (31): readfile/writefile/load_extension are
+            # file/native access through SQL, bypassing file monitoring.
+            if action_code == 31 and str(arg2 or "").lower() in (
+                    "readfile", "writefile", "load_extension"):
+                write("file_open", f"sqlite_function_denied:{str(arg2).lower()}",
+                      True, mode="write", op="sqlite3.connect")
+                return 1  # sqlite3.SQLITE_DENY
             return 0  # sqlite3.SQLITE_OK
+
+        def _deny_load_extension(*_a, **_kw):
+            write("file_open", "sqlite_load_extension_denied", True, mode="write", op="tamper")
+            raise PermissionError("MIRAGE blocked sqlite3 load_extension in local mode")
 
         def _deny_set_authorizer(_callback):
             write("file_open", "sqlite_authorizer_tamper", True, mode="write", op="tamper")
@@ -672,6 +833,12 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                 def set_authorizer(self, callback):
                     return _deny_set_authorizer(callback)
 
+                def load_extension(self, *a, **kw):
+                    return _deny_load_extension(*a, **kw)
+
+                def enable_load_extension(self, *a, **kw):
+                    return _deny_load_extension(*a, **kw)
+
                 def __enter__(self):
                     raw_conn.__enter__()
                     return self
@@ -685,6 +852,8 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                 def __setattr__(self, name, value):
                     if name == "set_authorizer":
                         return _deny_set_authorizer(value)
+                    if name in ("load_extension", "enable_load_extension"):
+                        return _deny_load_extension(value)
                     setattr(raw_conn, name, value)
 
                 def __delattr__(self, name):
@@ -719,6 +888,12 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
 
             def set_authorizer(self, callback):
                 return _deny_set_authorizer(callback)
+
+            def load_extension(self, *a, **kw):
+                return _deny_load_extension(*a, **kw)
+
+            def enable_load_extension(self, *a, **kw):
+                return _deny_load_extension(*a, **kw)
 
         def _tracked_sqlite_connect(database, *a, **kw):
             if _deny_sqlite_local:

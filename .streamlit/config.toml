@@ -1,6 +1,11 @@
 # Only this computer can open the dashboard (it can run uploaded code).
+# This file only loads when Streamlit is launched from the repo root;
+# dashboard/app.py therefore also fails closed unless MIRAGE_DASHBOARD_TOKEN
+# is set, or MIRAGE_DASHBOARD_ALLOW_LOCAL=1 with this loopback bind.
 [server]
 address = "127.0.0.1"
+enableCORS = true
+enableXsrfProtection = true
 
 [theme]
 base = "dark"

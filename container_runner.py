@@ -262,9 +262,10 @@ def main() -> int:
                 if isinstance(raw_addr, tuple) and len(raw_addr) >= 2:
                     host, port = str(raw_addr[0]), raw_addr[1]
                     is_mock = port == 9999 and host in mock_hosts
+                _target = f"mock-server:{raw_addr[1]}" if is_mock else str(raw_addr)
                 emit(
                     "net_connect",
-                    str(raw_addr),
+                    _target,
                     decoy=is_mock,
                     decoy_id="net:mock-server" if is_mock else None,
                 )

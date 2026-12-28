@@ -21,6 +21,9 @@ OPTIONAL_BOOL_TRUST_FIELDS = (
     "sqlite_blocked_attempt_observed",
     "sqlite_confinement_verified",
     "unmonitored_allowed_child",
+    "native_load_unmonitored",
+    "sqlite_unmonitored",
+    "tamper_detected",
 )
 OPTIONAL_STR_TRUST_FIELDS = (
     "host_observed_network_reconciliation",
@@ -85,6 +88,29 @@ def project_trust_fields(
     ev_auth = _strict_token(source.get("event_authenticity"), "unknown")
     ev_comp = _strict_token(source.get("evidence_completeness"), "unknown")
     ev_corr = _strict_token(source.get("host_observed_network_corroboration"), "not_observed")
+    # Consistency: a self-claiming / legacy / container-authored result must
+    # not project contradictory trust. Incomplete completeness, a failed /
+    # incomplete / timeout status, tamper, or an unmonitored native / sqlite
+    # / child subsystem downgrades verified -- projection never upgrades.
+    status = _strict_token(source.get("evidence_status"), "")
+    downgrade = (
+        ev_comp.startswith("incomplete")
+        or status in ("failed", "incomplete", "timeout", "invalid", "verification_error")
+        or source.get("tamper_detected") is True
+        or source.get("unmonitored_allowed_child") is True
+        or source.get("native_load_unmonitored") is True
+        or source.get("sqlite_unmonitored") is True
+    )
+    if downgrade:
+        ev_ver = False
+    # Note: completeness may legitimately be "complete_snapshot_only" while
+    # verified is False (snapshot complete, events unauthenticated) -- that
+    # is not a contradiction and is preserved.
+    if _strict_token(source.get("evidence_trust_class"), "").startswith("advisory") and ev_auth == "host_authenticated":
+        # Advisory in-process events are forgeable by same-process code;
+        # they cannot also be host-authenticated.
+        ev_auth = "advisory_in_process_unverified"
+        ev_unforgeable = False
     out: dict[str, Any] = {
         "evidence_verified": ev_ver,
         "evidence_trust_class": trust_class,
@@ -100,4 +126,9 @@ def project_trust_fields(
     for key in OPTIONAL_STR_TRUST_FIELDS:
         if key in source:
             out[key] = _strict_token(source[key], "unknown")
+    if out.get("sqlite_confinement_verified") is True and out.get("sqlite_confinement") not in (
+        "os_container_isolated", "host_isolated",
+    ):
+        # Advisory/unknown SQLite confinement is never "verified".
+        out["sqlite_confinement_verified"] = False
     return out

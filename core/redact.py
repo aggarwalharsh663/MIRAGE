@@ -81,6 +81,10 @@ SENSITIVE_FIELD_REGISTRY: dict[str, tuple[str, ...]] = {
         "aws_session_token", "connection_string", "database_url", "db_url",
         "dsn", "pg_dsn",
     ),
+    "codes_and_recovery": (
+        "jwt", "otp", "pin", "cvv", "ssn", "seed_phrase", "mnemonic",
+        "recovery_code", "auth_code", "verification_code", "totp_secret",
+    ),
 }
 
 _SENSITIVE_FIELD_NAMES = frozenset(
@@ -93,8 +97,10 @@ SENSITIVE_FIELD_RE = re.compile(
     r"access_key_id|secret_access_key|secret_keys?|auth_keys?|auth_tokens?|authorization|proxy_authorization|"
     r"credential|credentials|creds|private_keys?|signing_keys?|encryption_keys?|master_keys?|ssh_keys?|"
     r"hmac_keys?|session|session_id|session_keys?|sid|cookie|cookies|cookie_values?|set_cookie|www_authenticate|"
-    r"connection_string|database_url|db_url|dsn|api_secret|pgpassword)"
-    r"(?:_hash|_lists*)?$"
+    r"connection_string|database_url|db_url|dsn|api_secret|pgpassword|"
+    r"jwt|otp|pin|cvv|ssn|seed_phrase|mnemonic|recovery_codes?|auth_codes?|"
+    r"verification_codes?|totp_secret)"
+    r"(?:_hash|_lists*|_values?)?$"
 )
 
 
@@ -145,14 +151,23 @@ def collect_runtime_secrets(
 
 
 _TEXT_KEY_GROUP = (
-    r"(?:[A-Za-z0-9_-]{0,32}(?:passwords?(?:[_-]?hash)?|passwd|passphrase|secrets?|tokens?|bearers?|"
+    # Multi-word forms first ("api key = ...", "private key: ...").
+    r"(?:(?:api|private|secret|access|signing|encryption|master|ssh|hmac|auth)[ ]keys?|"
+    r"(?:access|refresh|auth|bearer|session|id|csrf|oauth)[ ]tokens?|"
+    r"client[ ]secret|seed[ ]phrase|recovery[ ]codes?|verification[ ]codes?|"
+    r"database[ ]url|connection[ ]string|"
+    r"[A-Za-z0-9_-]{0,32}(?:passwords?(?:[_-]?hash)?|passwd|passphrase|secrets?|tokens?|bearers?|"
     r"api[_-]?keys?(?:[_-]?list)?|apikeys?|access[_-]?keys?(?:[_-]?id)?|secret[_-]?access[_-]?key|"
     r"secret[_-]?keys?|auth[_-]?keys?|private[_-]?keys?|signing[_-]?keys?|encryption[_-]?keys?|"
     r"master[_-]?keys?|ssh[_-]?keys?|hmac[_-]?keys?|auth[_-]?tokens?|credential(?:s)?|"
-    r"session(?:[_-]?id|[_-]?keys?)?|connection[_-]?string|database[_-]?url|db[_-]?url)|"
+    r"session(?:[_-]?id|[_-]?keys?)?|connection[_-]?string|database[_-]?url|db[_-]?url|"
+    r"seed[_-]?phrase|mnemonic|recovery[_-]?codes?|auth[_-]?codes?|"
+    r"verification[_-]?codes?|totp[_-]?secret)|"
     r"authorization|proxy[_-]?authorization|www[_-]?authenticate|x-api-key|"
     r"x-auth-token|x-access-token|x-csrf-token|set[_-]?cookie|cookie(?:[_-]?values?|s)?|"
-    r"pwd|pgpassword|pg[_-]?dsn|dsn|creds|sid)(?:[_-]?lists*)?"
+    # Short names need a separator/start boundary so "spin"/"shipping" stay readable.
+    r"(?:[A-Za-z0-9_-]{1,32}[_-])?(?:jwt|otp|pin|cvv|ssn)|"
+    r"pwd|pgpassword|pg[_-]?dsn|dsn|creds|sid)(?:[_-]?(?:lists*|values?))?"
 )
 
 _SECRET_PATTERNS = (
@@ -168,6 +183,10 @@ _SECRET_PATTERNS = (
     (re.compile(rf"(?i)(?<![A-Za-z0-9_])([\"']?{_TEXT_KEY_GROUP}[\"']?\s*[=:]\s*')((?:\\.|[^'\\])+)(')"), rf"\1{REDACTED}\3"),
     # Unquoted key=value or key: value fallback (never consumes quotes or surrounding punctuation)
     (re.compile(rf"(?i)\b({_TEXT_KEY_GROUP}\s*[=:]\s*)([^\s,;\"'}}\]]+)"), rf"\1{REDACTED}"),
+    # CLI flags with space-separated values: --password SECRET / --api-key SECRET
+    (re.compile(r"(?i)(--(?:password|passwd|passphrase|api[-_]?key|access[-_]?key|secret|token|auth|credential|private[-_]?key)[A-Za-z0-9_-]*[ \t]+)([^\s'\"]+)"), rf"\1{REDACTED}"),
+    # "password is SECRET" prose form
+    (re.compile(rf"(?i)\b({_TEXT_KEY_GROUP}\s+is\s+)([^\s,;\"'}}\]]+)"), rf"\1{REDACTED}"),
     (re.compile(r"(?i)((?:Set-)?Cookie\s*:\s*)([^\r\n]+)"), rf"\1{REDACTED}"),
     (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,})\b"), REDACTED),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), REDACTED),

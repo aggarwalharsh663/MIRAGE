@@ -17,7 +17,9 @@ BIND_PORT = int(os.getenv("MIRAGE_MOCK_PORT", str(MOCK_PORT)))
 LOG_PATH = Path(os.getenv("MIRAGE_MOCK_LOG", str(BASE_DIR / "data" / "mock_server.log")))
 JSON_STDOUT = os.getenv("MIRAGE_MOCK_JSON", "0") == "1"
 MAX_BODY_BYTES = 1024 * 1024
-MAX_LOG_BYTES = 5 * 1024 * 1024
+MAX_LOG_BYTES = 2 * 1024 * 1024
+MAX_REQUESTS = 256
+_request_count = 0
 
 
 def _clean(text: str) -> str:
@@ -26,6 +28,10 @@ def _clean(text: str) -> str:
 
 class Handler(BaseHTTPRequestHandler):
     def handle_any(self):
+        global _request_count
+        _request_count += 1
+        if _request_count > MAX_REQUESTS:
+            self.send_error(429, "Too Many Requests"); return
         raw_len = self.headers.get("Content-Length", "0")
         try:
             length = int(raw_len)
@@ -38,16 +44,16 @@ class Handler(BaseHTTPRequestHandler):
         if length > MAX_BODY_BYTES:
             self.send_error(413, "Payload Too Large")
             return
-        body = self.rfile.read(length).decode("utf-8", errors="replace")
+        body = self.rfile.read(min(length, MAX_BODY_BYTES)).decode("utf-8", errors="replace")
         entry = (f"--- {datetime.now().isoformat(timespec='seconds')} "
                  f"{_clean(self.command)} {_clean(self.path)}\n"
                  f"{_clean(str(self.headers))}\n{_clean(body)}\n")
         if JSON_STDOUT:
             payload = {
                 "method": self.command,
-                "path": self.path,
+                "path": self.path[:2048],
                 "headers": dict(self.headers.items()),
-                "body": body,
+                "body": body[:65536],
             }
             print("@@MIRAGE_MOCK@@" + json.dumps(payload), flush=True)
         else:

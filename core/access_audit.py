@@ -78,6 +78,8 @@ def _resolve_tool_dir(tool_dir):
 def needed_set(tool_dir):
     """What the manifest (and, advisory-only with an LLM, the code) says the tool requires."""
     folder = _resolve_tool_dir(tool_dir)
+    if (folder / "manifest.json").is_symlink() or (folder / "tool.py").is_symlink():
+        raise ValueError("manifest.json/tool.py must not be a symlink")
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     base = claims.from_manifest(manifest)
     manifest_env = sorted(f"env:{e}" for e in base.get("env", []))
@@ -247,18 +249,31 @@ def build_report(tool_dir, grants, events, needed=None, exit_code=0, run_result=
     if llm_extra:
         score = min(100, score + 20)
     level = "unknown" if failed_start else _level(score)
+    # Unverified evidence (native load, sqlite advisory, tamper, incomplete)
+    # means "used" is a lower bound: score 0 must not read as minimal/safe.
+    projected = {}
+    if isinstance(run_result, dict):
+        from core import evidence_model
+        projected = evidence_model.project_trust_fields(run_result)
+    unverified = isinstance(run_result, dict) and projected.get("evidence_verified") is not True
+    if unverified:
+        add("unverified_evidence", tool_dir,
+            "evidence is not verified (incomplete/tampered/native or sqlite "
+            "advisory); used set and score are a lower bound, not proof of safety")
+        level = "unknown"
     report = {"tool": tool_dir, "needed_source": sets["needed"]["source"],
+              "score_is_lower_bound": bool(unverified or failed_start),
               "scope": SCOPE_NOTE,
               "granted": granted, "needed": needed_flat, "used": used,
               "over_granted": over, "unused": unused, "used_but_not_needed": suspicious,
               "llm_extra": llm_extra,
               "score": score, "level": level,
               "score_rule": "70 * over_granted/granted, plus 30 if used_but_not_needed is not empty",
-              "summary": f"Granted {n_granted} secrets, needed {n_granted - n_over}, used {n_used}",
+              "summary": f"Granted {n_granted} secrets, needed {n_granted - n_over}, used {n_used}"
+                         + (" (evidence unverified: used/score are a lower bound)" if unverified else ""),
               "evidence": evidence}
     if isinstance(run_result, dict):
-        from core import evidence_model
-        report.update(evidence_model.project_trust_fields(run_result))
+        report.update(projected)
         if "host_observed_mock_request_count" in run_result:
             report["host_observed_mock_request_count"] = int(run_result["host_observed_mock_request_count"])
     return report
@@ -291,9 +306,15 @@ def verify_minimal(tool_dir, grants, mode="local", untrusted=None, allow_local=F
     run_b, after = audit_tool(tool_dir, minimal, mode, 1, needed, untrusted=untrusted, allow_local=allow_local)
     same_exit = run_a["exit_code"] == run_b["exit_code"]
     same_out = run_a["stdout"] == run_b["stdout"]
-    ok = same_exit and same_out and not run_b["timed_out"]
+    from core import evidence_model
+    both_verified = all(
+        evidence_model.project_trust_fields(r).get("evidence_verified") is True
+        for r in (run_a, run_b))
+    ok = same_exit and same_out and not run_b["timed_out"] and both_verified
     verdict = "PASS (1 input)" if ok else "FAIL"
     reason = ("same exit code and same output" if ok else
+              "evidence unverified in original or minimal run; cannot confirm safety"
+              if not both_verified else
               "timed out with minimal grants" if run_b["timed_out"] else
               f"exit code {run_a['exit_code']} -> {run_b['exit_code']}" if not same_exit else
               "output changed with minimal grants")

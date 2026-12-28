@@ -23,7 +23,9 @@ from typing import Any, TypedDict
 import fake_env
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-IMAGE_NAME = os.environ.get("MIRAGE_DOCKER_IMAGE", "mirage-sandbox:latest")
+IMAGE_NAME = os.environ.get("MIRAGE_DOCKER_IMAGE", "mirage-sandbox:local-pinned")
+MAX_LOG_BYTES = 2 * 1024 * 1024
+MAX_MOCK_REQUESTS = 256
 DEFAULT_TIMEOUT = int(os.environ.get("MIRAGE_TIMEOUT", "10"))
 MEMORY_LIMIT = os.environ.get("MIRAGE_MEMORY_LIMIT", "256m")
 CPU_LIMIT = os.environ.get("MIRAGE_CPU_LIMIT", "1.0")
@@ -68,21 +70,29 @@ def _ensure_docker_ready() -> None:
         )
 
 
+def _image_source_hash() -> str:
+    h = hashlib.sha256()
+    for rel in ("Dockerfile", "container_runner.py", "mock_server.py", "requirements.txt", "fake_env.py", "config.py"):
+        fp = REPO_ROOT / rel
+        h.update(rel.encode()); h.update(fp.read_bytes() if fp.is_file() else b"missing")
+    return h.hexdigest()
+
 def _ensure_image_built() -> None:
-    """Build the mirage-sandbox Docker image if it does not exist locally."""
+    """Build pinned local image if missing/stale; never pull implicitly."""
+    if IMAGE_NAME.endswith(":latest") or ":" not in IMAGE_NAME.rsplit("/",1)[-1] and "@sha256:" not in IMAGE_NAME:
+        raise RuntimeError("Refusing unpinned Docker image (set MIRAGE_DOCKER_IMAGE to a pinned tag or digest)")
+    want = _image_source_hash()
     inspect = subprocess.run(
-        ["docker", "image", "inspect", IMAGE_NAME],
-        capture_output=True,
-        text=True,
-        timeout=10,
+        ["docker", "image", "inspect", "--format", '{{index .Config.Labels "mirage.source-sha256"}}', IMAGE_NAME],
+        capture_output=True, text=True, timeout=10,
     )
-    if inspect.returncode == 0:
+    if inspect.returncode == 0 and inspect.stdout.strip() == want:
         return
+    if "@sha256:" in IMAGE_NAME:
+        raise RuntimeError(f"Pinned Docker image {IMAGE_NAME} missing/stale; pull/build it explicitly (no implicit pull)")
     build = subprocess.run(
-        ["docker", "build", "-t", IMAGE_NAME, str(REPO_ROOT)],
-        capture_output=True,
-        text=True,
-        timeout=300,
+        ["docker", "build", "--pull=false", "--label", f"mirage.source-sha256={want}", "-t", IMAGE_NAME, str(REPO_ROOT)],
+        capture_output=True, text=True, timeout=300,
     )
     if build.returncode != 0:
         raise RuntimeError(
@@ -544,7 +554,7 @@ def _validate_docker_cmd(
         bool_flags.add("-d")
     single_value_flags = {
         "--name", "--user", "--memory", "--memory-swap", "--cpus",
-        "--pids-limit", "--network", "--tmpfs",
+        "--pids-limit", "--network", "--tmpfs", "--pull",
     }
     if is_mock_server:
         single_value_flags |= {"--network-alias", "--entrypoint"}
@@ -610,8 +620,8 @@ def _validate_docker_cmd(
     else:
         if len(tail) != 3 or tail[1:] != ["/tool/tool.py", "/out/events.jsonl"]:
             _fail(f"Refusing unexpected tool command tail: {tail!r}")
-    if not _re.fullmatch(r"[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+|@sha256:[0-9a-f]{64})?", tail[0]) or ".." in tail[0]:
-        _fail(f"Refusing invalid Docker image name: {tail[0]!r}")
+    if tail[0] != IMAGE_NAME or tail[0].endswith(":latest"):
+        _fail(f"Refusing unpinned/unexpected Docker image: {tail[0]!r}")
 
     if "--read-only" not in seen_bool or "--init" not in seen_bool:
         _fail("Refusing Docker run without --read-only and --init")
@@ -635,10 +645,12 @@ def _validate_docker_cmd(
         _fail("Refusing Docker run without --security-opt no-new-privileges")
     if len(seccomp_vals) != 1 or not seccomp_vals[0] or seccomp_vals[0].lower() == "unconfined":
         _fail(f"Refusing Docker run with invalid seccomp profile: {seccomp_vals!r}")
-    if expected_seccomp is not None and seccomp_vals[0] != expected_seccomp:
+    if expected_seccomp is None:
+        _fail("Refusing Docker run with unpinned seccomp profile")
+    if seccomp_vals[0] != expected_seccomp:
         _fail("Refusing Docker run with unexpected seccomp profile path")
 
-    for req_flag in ("--name", "--user", "--pids-limit", "--memory", "--cpus", "--network", "--tmpfs"):
+    for req_flag in ("--name", "--user", "--pids-limit", "--memory", "--memory-swap", "--cpus", "--network", "--tmpfs", "--pull"):
         if req_flag not in seen_single:
             _fail(f"Refusing Docker run missing required isolation flag: {req_flag}")
 
@@ -697,7 +709,9 @@ def _validate_docker_cmd(
     mem = _mem_bytes("--memory")
     if not (16 * 1024**2 <= mem <= 4 * 1024**3):
         _fail(f"Refusing Docker run with out-of-bounds memory limit: {seen_single['--memory']!r}")
-    if "--memory-swap" in seen_single and _mem_bytes("--memory-swap") != mem:
+    if seen_single.get("--pull") != "never":
+        _fail("Refusing Docker run without --pull never")
+    if _mem_bytes("--memory-swap") != mem:
         _fail("Refusing Docker run where --memory-swap differs from --memory")
 
     cpus_raw = seen_single["--cpus"]
@@ -729,6 +743,8 @@ def _validate_docker_cmd(
             _fail(f"Refusing Docker run with out-of-bounds ulimit: {raw!r}")
     if is_mock_server and ulimits:
         _fail("Refusing mock-server run with ulimits")
+    if not is_mock_server and seen_ulimit != {"nofile", "fsize"}:
+        _fail("Refusing tool run without both nofile and fsize ulimits")
 
     if not is_mock_server:
         env_file = seen_single.get("--env-file")
@@ -909,8 +925,11 @@ def _run_docker(
                 text=True,
                 timeout=15,
             )
+            _net_inspect = subprocess.run(["docker","network","inspect","--format","{{.Internal}} {{.Driver}}",net_name],capture_output=True,text=True,timeout=10)
+            if _net_inspect.returncode != 0 or _net_inspect.stdout.strip() != "true bridge":
+                raise RuntimeError("Refusing mock network: not proven internal bridge (mock-only)")
             mock_cmd = [
-                "docker", "run", "-d",
+                "docker", "run", "--pull", "never", "-d",
                 "--name", mock_name,
                 "--network", net_name,
                 "--network-alias", "mock-server",
@@ -945,7 +964,7 @@ def _run_docker(
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
                 logs = subprocess.run(
-                    ["docker", "logs", mock_name],
+                    ["docker", "logs", "--tail", "512", mock_name],
                     capture_output=True,
                     text=True,
                     timeout=5,
@@ -955,7 +974,7 @@ def _run_docker(
                 time.sleep(0.15)
 
         cmd = [
-            "docker", "run",
+            "docker", "run", "--pull", "never",
             "--name", tool_name,
             "--user", container_user,
             "--init",
@@ -990,6 +1009,19 @@ def _run_docker(
             expected_env_file=str(env_file),
         )
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        import threading as _th
+        _bufs: dict[str, list[str]] = {"out": [], "err": []}
+        def _drain(stream, key):
+            total = 0
+            try:
+                for chunk in iter(lambda: stream.read(65536), ""):
+                    if total < MAX_STDOUT_BYTES:
+                        _bufs[key].append(chunk[: MAX_STDOUT_BYTES - total]); total += len(chunk)
+            except Exception:
+                pass
+        _threads = [_th.Thread(target=_drain, args=(proc.stdout, "out"), daemon=True),
+                    _th.Thread(target=_drain, args=(proc.stderr, "err"), daemon=True)]
+        for _t in _threads: _t.start()
         deadline = time.monotonic() + timeout
         prev_lines = 0
         prev_size = 0
@@ -1026,10 +1058,11 @@ def _run_docker(
             time.sleep(0.1)
 
         try:
-            out_str, err_str = proc.communicate(timeout=15)
+            proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            out_str, err_str = proc.communicate()
+            proc.kill(); proc.wait()
+        for _t in _threads: _t.join(timeout=2)
+        out_str, err_str = "".join(_bufs["out"]), "".join(_bufs["err"])
         stdout = (out_str or "")[:MAX_STDOUT_BYTES]
         stderr = (err_str or "")[:MAX_STDOUT_BYTES]
         try:
@@ -1044,7 +1077,7 @@ def _run_docker(
         if use_mock_net:
             try:
                 mock_logs = subprocess.run(
-                    ["docker", "logs", mock_name],
+                    ["docker", "logs", "--tail", "512", mock_name],
                     capture_output=True,
                     text=True,
                     timeout=10,
@@ -1059,7 +1092,9 @@ def _run_docker(
                     rec_reason = "docker_logs_nonzero"
                     mock_requests = []
                 else:
-                    raw_mock = mock_logs.stdout or ""
+                    raw_mock = (mock_logs.stdout or "")[:MAX_LOG_BYTES]
+                    if len(mock_logs.stdout or "") > MAX_LOG_BYTES:
+                        tampered = True; rec_reason = "mock_log_too_large"
                     for ln in raw_mock.splitlines():
                         if ln.startswith(MOCK_PREFIX):
                             try:
@@ -1067,7 +1102,7 @@ def _run_docker(
                             except json.JSONDecodeError:
                                 tampered = True
                                 rec_reason = "malformed_mock_log"
-                    mock_requests = _parse_mock_logs(raw_mock)
+                    mock_requests = _parse_mock_logs(raw_mock)[:MAX_MOCK_REQUESTS]
             # Cross-check host-observed mock-server requests against container-reported events:
             # always reconcile when mock networking is enabled (even when observed == 0) so
             # forged container-authored net_connect lines cannot slip past unchecked.
@@ -1152,7 +1187,7 @@ def _run_docker(
         "evidence_path": str(evidence_path),
         "exec_id": exec_id,
         "run_id": run_id,
-        "evidence_verified": bool(attest["verified"]),
+        "evidence_verified": bool(attest["verified"]) and rec_reason != "ok_host_port_only_paths_unverified",
         "snapshot_integrity_verified": bool(attest["verified"]),
         "evidence_completeness": "complete_snapshot_only" if (not tampered and not timed_out) else "incomplete_or_tampered",
         "evidence_status": str(attest["status"]),

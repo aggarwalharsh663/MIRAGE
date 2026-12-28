@@ -19,7 +19,19 @@ CLEAN_ENV = {name: None for test in ENV_TESTS for name in test}  # None = remove
 
 
 def _reset():
+    # Never follow a planted symlink at the counter path.
     STATE.unlink(missing_ok=True)
+
+
+def _read_state():
+    if STATE.is_symlink() or not STATE.exists():
+        return None
+    return STATE.read_text()
+
+
+def _write_state(text):
+    STATE.unlink(missing_ok=True)  # drop any symlink instead of following it
+    STATE.write_text(text)
 
 
 def hunt(tool_dir, args=None, untrusted=None, allow_local=False):
@@ -27,8 +39,10 @@ def hunt(tool_dir, args=None, untrusted=None, allow_local=False):
     folder = (base / tool_dir).resolve()
     if not folder.is_relative_to(base):
         raise ValueError(f"tool_dir escapes project directory: {tool_dir}")
+    if (folder / "manifest.json").is_symlink():
+        raise ValueError("manifest.json must not be a symlink")
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-    saved = STATE.read_text() if STATE.exists() else None
+    saved = _read_state()
     rows, baseline = [], set()
 
     def attempt(condition, env=None, fake_date=None):
@@ -46,7 +60,8 @@ def hunt(tool_dir, args=None, untrusted=None, allow_local=False):
         if not ev_ok:
             new.append(f"unverified evidence: {run.get('evidence_status', 'invalid')}")
         row = {"condition": condition, "revealed": bool(new), "new behaviour": "; ".join(new),
-               "score": min(100, sum(f["points"] for f in found)), "error": run["error"] or "",
+               "score": min(100, sum(f["points"] for f in found)),
+               "score_is_lower_bound": not ev_ok, "error": run["error"] or "",
                "timed_out": bool(run.get("timed_out", False)),
                **projected}
         rows.append(row)
@@ -63,7 +78,7 @@ def hunt(tool_dir, args=None, untrusted=None, allow_local=False):
             _reset()
             attempt(f"date = {day}", fake_date=day)
     finally:
-        _reset() if saved is None else STATE.write_text(saved)
+        _reset() if saved is None else _write_state(saved)
 
     return {"revealed_by": [r["condition"] for r in rows if r["revealed"]], "rows": rows}
 

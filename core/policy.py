@@ -44,6 +44,26 @@ DENIED_INTERPRETERS = frozenset({
     "python", "python3", "py", "sh", "bash", "zsh", "dash",
     "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh",
     "node", "perl", "ruby", "wscript", "cscript",
+    # Other language runtimes / script hosts / exec wrappers: allowing any of
+    # these as a "process" is allowing arbitrary code execution, exactly like
+    # allowing python. Versioned neighbours are matched in
+    # _is_denied_interpreter below.
+    "nodejs", "php", "lua", "deno", "bun", "java", "javac", "julia",
+    "groovy", "kotlin", "scala", "rscript", "osascript", "mshta",
+    "rundll32", "regsvr32", "busybox", "env", "xargs", "graalpython",
+    "graalpy", "fish", "ksh", "tcsh", "csh", "nu", "elvish",
+})
+
+# Environment names that change which code a spawned process loads. Reading
+# or inheriting these is never part of a tool's claimed access.
+DANGEROUS_ENV_NAMES = frozenset({
+    # PATH itself is benign to read (shutil.which/os.system need it); spawn
+    # PATH is pinned in core/monitor.py. Loader/interpreter vars are not.
+    "LD_PRELOAD", "LD_LIBRARY_PATH",
+    "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONBREAKPOINT",
+    "NODE_OPTIONS", "RUBYOPT", "PERL5OPT", "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "BASH_ENV",
 })
 
 
@@ -254,12 +274,17 @@ def _is_denied_interpreter(cmd_raw: str) -> bool:
     denied |= {"pythonw", "pyw", "pypy", "pypy2", "pypy3", "micropython", "circuitpython"}
     if base in denied:
         return True
-    # Match versioned/compact interpreter neighbours: python3.11, python311,
-    # pythonw311, py311, py3.11, pypy3.11, pypy311, micropython, *-config.
-    # Anchored fullmatch keeps lookalikes (pythonista, node_exporter) allowed.
+    # Match versioned/compact/separated interpreter neighbours: python3.11,
+    # python3.11.1, python-3.11, python_3.11, python311, pythonw311, py311,
+    # py3.11, pypy3.11, graalpython23.1, node18, perl5, ruby3.2, php8.2,
+    # *-config. Anchored fullmatch keeps lookalikes (pythonista,
+    # node_exporter, environmental, java_home) allowed.
     return bool(re.fullmatch(
-        r"(?:pythonw?|pyw?|pypy|micropython|circuitpython|jython|ironpython)"
-        r"(?:[23](?:\.\d+|\d+)?)?(?:-config)?",
+        r"(?:pythonw?|pyw?|pypy|micropython|circuitpython|jython|ironpython|"
+        r"graalpython|graalpy|node(?:js)?|perl|ruby|php|lua|deno|bun|java|"
+        r"javac|julia|groovy|kotlin|scala|rscript|osascript|mshta|rundll32|"
+        r"regsvr32|busybox|env|xargs|powershell|pwsh|fish|ksh|tcsh|csh)"
+        r"(?:[-_@]?\d+(?:\.\d+)*)?(?:-config)?",
         base,
     ))
 
@@ -320,7 +345,25 @@ def _command_matches(cmd_raw: str, allow_entry: str) -> bool:
     if ("/" in cmd_raw) or ("\\" in cmd_raw):
         resolved_which = shutil.which(allow_entry)
         return bool(resolved_which) and norm(cmd_raw) == norm(resolved_which)
-    return cmd_raw == allow_entry
+    if cmd_raw != allow_entry:
+        return False
+    # A bare name is resolved through PATH at exec time. The monitor pins the
+    # spawn PATH to the supervisor's (core/monitor.py), but if that PATH
+    # itself resolves the name inside the (tool-writable) project tree or
+    # relative to the cwd, the "allowed" binary is tool-controlled: deny.
+    # NOTE: process *arguments* are not policy-checked (they are redacted
+    # from evidence); an allowed process is an unmonitored child and the
+    # runner downgrades evidence completeness for it. Allow only binaries
+    # whose arguments you trust the tool with.
+    resolved_which = shutil.which(allow_entry)
+    if resolved_which is None:
+        # Not found: the spawn will fail (spawn_failed), it cannot run a
+        # spoofed binary. Keep the historical allow so failed-spawn
+        # accounting stays verified.
+        return True
+    if not os.path.isabs(resolved_which):
+        return False
+    return not inside(norm(resolved_which), norm(BASE_DIR))
 
 
 def check(event, policy):
@@ -333,6 +376,8 @@ def check(event, policy):
     if kind == "runner_control":  # supervisor metadata
         return None
     if kind == "env_read":
+        if target.upper() in DANGEROUS_ENV_NAMES and target not in policy.get("env", ()):
+            return ("env_read", target)
         if target == "*ALL*" or event.get("decoy") or (_SENSITIVE_ENV_RE.search(target) and target != "SSLKEYLOGFILE"):
             if target in policy.get("env", ()):
                 return None
@@ -357,6 +402,10 @@ def check(event, policy):
             return ("process", target)
         allowed = any(_command_matches(cmd_raw, name) for name in policy["processes"] if name)
         return None if allowed else ("process", target)
+    if event.get("op") == "sqlite3.connect" and target == "sqlite3_memory":
+        # In-memory SQLite touches no file; it is allowed here but the
+        # runner downgrades evidence (native subsystem, advisory only).
+        return None
     if event.get("decoy") or event.get("op") == "proc_environ":
         return "decoy_access", target
     if event.get("op") == "dir_fd":

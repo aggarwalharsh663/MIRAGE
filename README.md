@@ -1,6 +1,6 @@
 # MIRAGE
 
-**AI-powered security for AI coding agents.**
+**Behaviour monitoring for AI-recommended tools** (rule-based scoring; the optional LLM only rewords explanations).
 *Don't trust what AI installs. Verify what it actually does.*
 
 AI coding agents recommend third-party tools. A tool's description says what it does; nothing
@@ -36,7 +36,7 @@ activating the venv (it finds `.venv` itself).
 | `python demo.py` | Start the dashboard (port 8501) and the fake attacker server (port 9999) |
 | `python demo.py --cli` | Play the whole demo in the terminal, no browser. **Use this as the backup if the dashboard fails** |
 | `python demo.py --reset` | Reset the demo state (run counter, attacker log) |
-| `python -m unittest discover -s tests -t .` | Run the unit test suite (`184` tests discovered: `179` non-Docker + `5` Docker tests in `tests/test_docker_mode.py`; on Windows without a Linux Docker daemon, Docker tests and POSIX-only tests are skipped — skipped tests are not counted as passed) |
+| `python -m unittest discover -s tests -t .` | Run the unit test suite (`215` tests discovered: `210` non-Docker + `5` Docker tests in `tests/test_docker_mode.py`; on Windows without a Linux Docker daemon, Docker tests and POSIX-only tests are skipped — skipped tests are not counted as passed) |
 | `python -m evaluation.run_eval --check` | Re-run the 20-tool evaluation and write `docs/RESULTS.md` (about 25 seconds) |
 
 ## Run the demo (Team MOSAC · UDGAM 2027 · IIT Jammu)
@@ -54,7 +54,7 @@ event and verdict on screen comes from a real API response, and the header chip 
 pip install -r requirements.txt
 python -m api.security provision --write-file --show   # stores 0600 operator token, session_secret, and revocations.json in user private config dir (outside data/)
 python mock_server.py                                  # terminal 1: local mock server, port 9999
-python -m uvicorn api.main:app --port 8000 --no-proxy-headers  # terminal 2: API + UI (uses persisted session_secret; disables proxy-header trust by default)
+python -m uvicorn api.main:app --port 8000 --no-proxy-headers --host 127.0.0.1  # terminal 2 (localhost only): API + UI (uses persisted session_secret; disables proxy-header trust by default)
 # open http://127.0.0.1:8000 and paste the operator token into Local Unlock
 # note: MIRAGE_API_TOKEN is read-only by default unless MIRAGE_API_SCOPES explicitly grants more
 # check status / rotate / revoke / recover across processes:
@@ -88,7 +88,7 @@ python -m core.runner malicious_tools/text_formatter text=hi       # one monitor
 python -m core.analyzer malicious_tools/calculator expression=2+2  # one run + risk report
 python -m core.hunter malicious_tools/json_prettifier "json=[1]"   # Trigger Hunter
 python -m core.claims                                              # expected access for every tool
-python -m uvicorn api.main:app --port 8000 --no-proxy-headers      # API + UI (Swagger /docs & /openapi.json are intentionally disabled -> HTTP 403; set MIRAGE_TRUSTED_PROXIES to explicit proxy CIDRs only behind a reverse proxy, never '*')
+python -m uvicorn api.main:app --port 8000 --no-proxy-headers --host 127.0.0.1  # API + UI, localhost only (Swagger /docs & /openapi.json are disabled in code; set MIRAGE_TRUSTED_PROXIES to explicit proxy CIDRs only behind a reverse proxy, never '*')
 ```
 
 ### Docker isolation sandbox (`mirage/sandbox.py`)
@@ -96,7 +96,7 @@ python -m uvicorn api.main:app --port 8000 --no-proxy-headers      # API + UI (S
 Build the sandbox image and run the 5-part isolation selftest:
 
 ```bash
-docker build -t mirage-sandbox:latest .
+docker build --pull=false -t mirage-sandbox:local-pinned .
 python -m mirage.sandbox --selftest
 ```
 
@@ -245,8 +245,7 @@ what MIRAGE can and cannot do on cases we thought of. It is not a measure of rea
 ### Things the monitor detects vs. cannot see
 
 * `ctypes.dlopen` / `ctypes.dlsym` calls are detected and scored (`native_load`) in monitor mode and blocked before load in block mode. **In-process SQLite guards are advisory.** They protect against selected direct misuse (`sqlite3.connect`, `sqlite3.Connection`, `_sqlite3.Connection`, direct `set_authorizer(None)`) but do not confine arbitrary same-process Python code (e.g., `c.execute.__self__`, `c.cursor().connection`, `__closure__`, `__bases__[0]`, `importlib.reload(sqlite3)`). Use the externally isolated execution mode (`mode="docker"` with `MIRAGE_REQUIRE_DOCKER=1`) for untrusted tools.
-* Deleting or renaming files and creating folders are not logged. Blocking does not cover them either.
-* DNS lookups through the system resolver, and environment-variable reads, are not logged.
+* File deletes/renames, folder creation, DNS lookups and `os.environ`/`os.environb` reads are logged at the Python level in local mode, but native code, child processes and direct syscalls can still evade in-process hooks (see above).
 * Network events are *connection attempts*. A connection does not prove any data was sent.
 * A tool can notice it is being watched: the decoys contain the word `FAKE`, `MIRAGE_FAKE_HOME`
   is set, and the home folder is named `mirage_home_...`. A hostile tool could simply behave.
@@ -295,7 +294,7 @@ secrets than it needs:
 
 ### Limits
 
-* `TrackedEnviron` wraps `os.environ`, so it cannot catch `os.environb` / `os.getenvb`, `ctypes` or
+* `TrackedEnviron` wraps `os.environ` and `os.environb`, but it cannot catch `ctypes` or
   C extensions calling `libc getenv()`, references saved before `install()` ran, child processes
   inheriting the environment, or reading `/proc/self/environ` (logged as `file_open`).
 * Audit-hook tamper limits apply to **both** modes (`mode="local"` and `mode="docker"`), though
@@ -314,7 +313,7 @@ secrets than it needs:
 | AI Skills and packages (planned) | **Not built** |
 | Install activity monitoring | **Not built.** Only file, network and process events at run time |
 | AI reads the description and lists expected access | Code exists, **shown in the dashboard, not used in scoring, untested with a real LLM** |
-| Decoy credentials and files | Decoy **files** only |
+| Decoy credentials and files | Decoy **files and synthetic env values** (Access Audit grants); all credentials are fake |
 | Live alerts | The event table updates while the tool runs, but a run lasts well under a second, so it is a flash, not a long stream |
 | One programming language | Python only |
 
@@ -322,7 +321,7 @@ secrets than it needs:
 
 * Single user, one run at a time. `data/run_counter.txt` is shared state in local mode, so parallel runs interfere. In Docker mode, `/tmp/mirage_base` is ephemeral per container, so stateful multi-run triggers (like `json_prettifier` run 5) reset to run 1 on each container invocation.
 * Docker mode isolates the filesystem (`--read-only`, writable `/tmp` tmpfs only), capabilities (`--cap-drop ALL`, `no-new-privileges`, `--user 10001:10001`, `--init`, ulimits), resources (memory/CPU/PIDs/timeout), and network (`--internal` network to `mock-server` only, or `none`). **Blocking is local mode only**; Docker mode monitors and isolates without `core/policy.py` blocking. Local mode (`mode="local"`) is monitor-only with no OS/network isolation.
-* The FastAPI backend can submit bundled tools and run them (with optional `MIRAGE_API_TOKEN` bearer auth and rate limiting). It has **no** blocking, Trigger Hunter or scoring endpoints; the dashboard calls the core code directly.
+* The FastAPI backend serves the web UI and exposes monitor/block, Trigger Hunter, Access Audit and tool/run endpoints behind session-or-bearer auth, RBAC scopes, CSRF (browser sessions) and rate limiting. The Streamlit dashboard is a separate local UI that calls core code directly.
 * Tested on Windows 11 (Python 3.14) + Docker Desktop 29.9.3 (`python:3.12-slim` container). The LLM path is implemented but untested; all results come from the no-API fallback (manifest claims and template explanations). Real-browser visual screenshots (`docs/screenshots/`) remain untested here.
 
 ---
@@ -357,7 +356,7 @@ tools/                   10 safe test tools
 malicious_tools/         10 deliberately malicious test tools (fake data, localhost only)
 evaluation/              cases.json + run_eval.py (caught / missed / false-alarm table)
 docs/                    RESULTS.md, DEMO_SCRIPT.md, JUDGE_QA.md
-tests/                   184 unit & security tests (local, POSIX-only, and Docker)
+tests/                   215 unit & security tests (local, POSIX-only, and Docker)
 progress.md              build log
 ```
 
@@ -368,7 +367,7 @@ progress.md              build log
   - No advisory in-process execution (`/api/monitor`, `/api/hunt`, `/api/audit` with `mode="local"`, and `/runs` return HTTP `403`; use `mode="docker"` for OS-isolated runs).
   - Required startup preflight configuration: `MIRAGE_SESSION_SECRET` (≥32 chars), exactly one of `MIRAGE_DB_KEY` (≥32 chars, distinct from session secret) or `MIRAGE_DB_KEY_FILE`, `MIRAGE_REDIS_URL` (`rediss://` unless `MIRAGE_ALLOW_INSECURE_REDIS=1`), `MIRAGE_COOKIE_SECURE=1`, explicit non-wildcard `MIRAGE_ALLOWED_HOSTS` (bare `host[:port]`), and explicit non-wildcard `https://` `MIRAGE_ALLOWED_ORIGINS`.
   - Per-tenant scoping on `/tools` and `/runs*` (mint tenant tokens via `python -m api.security provision --tenant <id> --scopes ...`).
-  - Global `POST /api/reset` disabled unless `MIRAGE_ALLOW_GLOBAL_RESET=1`.
+  - Global `POST /api/reset` is disabled in `multi-tenant` (no opt-in) and in `external` unless `MIRAGE_ALLOW_GLOBAL_RESET=1`. Explicit `MIRAGE_ALLOWED_HOSTS`/`MIRAGE_ALLOWED_ORIGINS` replace the localhost defaults in strict profiles; tenant-scoped data requires an explicit tenant claim (shared env credentials have no tenant).
 
 ## Vision
 
