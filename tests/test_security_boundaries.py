@@ -182,6 +182,21 @@ class RedactionBoundaryTests(unittest.TestCase):
         self.assertNotIn(sentinel, redact.redact_text(f"{key}={sentinel}"))
         self.assertEqual(redact.redact_value({"user_lists": "keep"})["user_lists"], "keep")
 
+    def test_format_process_event_preserves_quoted_paths_with_spaces(self):
+        out = redact.format_process_event(
+            "subprocess.Popen",
+            (None, '"C:\\Program Files\\Git\\cmd\\git.EXE" --secret-token=ABC123', None),
+        )
+        self.assertIn("git.EXE", out)
+        self.assertNotIn("ABC123", out)
+        self.assertIn("[REDACTED]", out)
+        out_cp = redact.format_process_event(
+            "_winapi.CreateProcess",
+            (None, '"C:\\Program Files\\Git\\cmd\\git.EXE" --version', None),
+        )
+        self.assertIn("git.EXE", out_cp)
+        self.assertNotIn("--version", out_cp)
+
 
 if __name__ == "__main__":
     unittest.main()

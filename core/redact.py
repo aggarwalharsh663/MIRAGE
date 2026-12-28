@@ -270,6 +270,21 @@ def _decode_token(val: Any) -> str:
     return str(val)
 
 
+def _extract_first_cmdline_token(text: str) -> tuple[str, bool]:
+    """Extract the first executable token from a command line, preserving quoted paths with spaces."""
+    s = text.strip()
+    if not s:
+        return "", False
+    if s[0] in ('"', "'"):
+        q = s[0]
+        end = s.find(q, 1)
+        if end != -1:
+            return s[1:end], bool(s[end + 1:].strip())
+        return s[1:], False
+    parts = s.split(None, 1)
+    return parts[0], len(parts) > 1
+
+
 def format_process_event(event_name: str, args: tuple[Any, ...], secrets: Iterable[str] = ()) -> str:
     """Format a PROCESS_EVENTS target keeping only the command/executable and redacting all arguments.
 
@@ -283,20 +298,19 @@ def format_process_event(event_name: str, args: tuple[Any, ...], secrets: Iterab
         if event_name == "_winapi.CreateProcess":
             app = _decode_token(first) if first else ""
             cmd_line = _decode_token(args[1]) if len(args) > 1 and args[1] else ""
-            tok = app or (cmd_line.strip().split()[0] if cmd_line.strip() else "")
+            tok = app or (_extract_first_cmdline_token(cmd_line)[0] if cmd_line.strip() else "")
             sanitized_args = (f"{tok} {REDACTED}".strip(),) if tok else (REDACTED,)
         elif isinstance(first, (list, tuple)) and first:
             cmd = _decode_token(first[0])
             sanitized_args = ([cmd, REDACTED] if len(first) > 1 else [cmd],)
         elif isinstance(first, (str, bytes)):
-            text = _decode_token(first).strip()
-            parts = text.split(None, 1)
-            if not parts:
+            cmd, has_more = _extract_first_cmdline_token(_decode_token(first))
+            if not cmd:
                 sanitized_args = ("",)
-            elif len(parts) > 1:
-                sanitized_args = (f"{parts[0]} {REDACTED}",)
+            elif has_more:
+                sanitized_args = (f"{cmd} {REDACTED}",)
             else:
-                sanitized_args = (parts[0],)
+                sanitized_args = (cmd,)
         else:
             sanitized_args = (REDACTED,)
     return redact_text(f"{event_name}: {sanitized_args!r}"[:300], secrets)
