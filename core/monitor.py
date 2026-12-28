@@ -199,8 +199,38 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
 
     def write(event, target, decoy=False, **extra):
         nonlocal ipc_seq
-        if _is_forked_child or os.getpid() != _owner_pid:
+        if os.getpid() != _owner_pid:
             return
+        if _is_forked_child:
+            # In a real forked child os.getpid() != _owner_pid already returned above.
+            # Seeing _is_forked_child=True in the parent indicates in-process state tampering;
+            # never silently suppress monitoring or policy checks.
+            entry_t = {
+                "time": datetime.now().isoformat(),
+                "event": "file_open",
+                "target": "monitor_state_tamper",
+                "decoy": True,
+                "mode": "write",
+                "op": "tamper",
+                "blocked": True,
+            }
+            if event_sink is not None and log is not None:
+                with _ipc_lock:
+                    body_json = json.dumps(entry_t, sort_keys=True, separators=(",", ":"))
+                    msg = f"{exec_id}:{ipc_seq}:{body_json}".encode("utf-8")
+                    ipc_mac = hmac.new(ipc_key, msg, hashlib.sha256).hexdigest()
+                    frame = {"exec_id": exec_id, "seq": ipc_seq, "event": entry_t, "ipc_mac": ipc_mac}
+                    try:
+                        log.write(json.dumps(frame) + "\n")
+                        log.flush()
+                        ipc_seq += 1
+                    except OSError:
+                        pass
+            elif log is not None:
+                with _ipc_lock:
+                    log.write(json.dumps(entry_t) + "\n")
+                    log.flush()
+            raise PermissionError("MIRAGE detected tampered monitor fork flag in parent process")
         entry = {
             "time": datetime.now().isoformat(),
             "event": event,
@@ -237,7 +267,7 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
 
     def _finalize_ipc():
         nonlocal ipc_seq, _ipc_finalized
-        if _is_forked_child or os.getpid() != _owner_pid:
+        if os.getpid() != _owner_pid:
             return
         with _ipc_lock:
             is_duplicate = _ipc_finalized

@@ -249,9 +249,9 @@ def validate_tenant_id(tenant: str) -> str:
         raise ValueError("tenant ID must not be empty")
     if cleaned != tenant:
         raise ValueError("tenant ID must not have leading or trailing whitespace")
-    if cleaned == "default":
+    if cleaned.lower() == "default":
         raise ValueError("tenant ID 'default' is reserved")
-    if cleaned.startswith("h-"):
+    if cleaned.lower().startswith("h-"):
         raise ValueError("tenant ID prefix 'h-' is reserved for internal fallback identifiers")
     if not _TENANT_ID_RE.match(cleaned):
         raise ValueError(
@@ -271,9 +271,9 @@ def principal_tenant(principal: dict | None) -> str:
     if not isinstance(raw_val, str) or not raw_val.strip():
         raise PermissionError("authenticated principal missing tenant identity")
     raw = raw_val.strip()
-    if raw == "default":
+    if raw.lower() == "default":
         raise PermissionError("reserved tenant ID 'default' cannot be derived from claims")
-    if _TENANT_ID_RE.match(raw) and not raw.startswith("h-"):
+    if _TENANT_ID_RE.match(raw) and not raw.lower().startswith("h-"):
         return raw
     return "h-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:22]
 
@@ -847,8 +847,12 @@ def rotate_operator_token(
         existing = load_operator_token_file(token_file)
         if existing and existing.get("tenant"):
             eff_tenant = str(existing["tenant"])
-            # Grandfather pre-validation legacy tenant IDs (e.g., 'h-abc123') during rotate.
-            legacy_preserve = True
+            if eff_tenant.strip().lower() == "default":
+                raise ValueError(
+                    "cannot preserve reserved 'default' tenant during rotation; supply an explicit --tenant"
+                )
+            # Grandfather non-default pre-validation legacy tenant IDs (e.g., 'h-abc123') during rotate.
+            legacy_preserve = eff_tenant.strip().lower().startswith("h-")
     return provision_operator_token(
         scopes=scopes,
         ttl_seconds=ttl_seconds,

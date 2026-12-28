@@ -747,7 +747,12 @@ def _run_docker(
         "snapshot_integrity": "verified" if bool(attest["verified"]) else "failed",
         "event_schema_valid": not tampered and not timed_out,
         "event_authenticity": "container_authored_unverified",
-        "host_observed_network_corroboration": "corroborated" if (use_mock_net and mock_requests and not tampered) else ("not_observed" if not mock_requests else "failed"),
+        "host_observed_network_corroboration": (
+            "matched_container_report_unverified"
+            if (use_mock_net and mock_requests and not tampered)
+            else ("not_observed" if not mock_requests else "failed")
+        ),
+        "host_observed_mock_request_count": len(mock_requests),
         "events_origin": "container_writable_out_dir",
         "events_unforgeable": False,
         "tamper_resistant": False,

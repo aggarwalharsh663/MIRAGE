@@ -388,6 +388,11 @@ async def add_security_headers(request: Request, call_next):
     response.headers["Cache-Control"] = "no-store"
     response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    if path.startswith(("/runs", "/api/monitor", "/api/hunt", "/api/audit")):
+        response.headers.setdefault("X-MIRAGE-Trust-Class", _ADVISORY_TRUST_BOUNDARY["evidence_trust_class"])
+        response.headers.setdefault("X-MIRAGE-Events-Unforgeable", "false")
+        response.headers.setdefault("X-MIRAGE-Tamper-Resistant", "false")
+        response.headers.setdefault("X-MIRAGE-Hostile-Code-Contained", "false")
     return response
 
 

@@ -554,15 +554,19 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                         # forked/spawned/exec'd children are unsupported for verified monitoring.
                         ev_target = str(norm_ev.get("target", ""))
                         if (
-                            (norm_ev.get("op") == "tamper" and ev_target == "process_fork_unmonitored")
+                            (norm_ev.get("op") == "tamper" and ev_target in ("process_fork_unmonitored", "monitor_state_tamper"))
                             or (
                                 norm_ev.get("event") == "process_create"
                                 and not norm_ev.get("blocked")
                                 and ev_target.startswith(("os.fork:", "os.forkpty:"))
                             )
                         ):
-                            _record_tamper("unmonitored_fork_child")
-                        elif norm_ev.get("event") == "process_create" and not norm_ev.get("blocked"):
+                            _record_tamper("monitor_state_tamper" if ev_target == "monitor_state_tamper" else "unmonitored_fork_child")
+                        elif (
+                            norm_ev.get("event") == "process_create"
+                            and not norm_ev.get("blocked")
+                            and norm_ev.get("op") != "native_load"
+                        ):
                             _record_tamper("unmonitored_child_process")
                 except OSError:
                     if not ipc_finalized:

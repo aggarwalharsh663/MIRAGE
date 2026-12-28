@@ -5430,7 +5430,8 @@ def run(args):
         mon_src = (config.BASE_DIR / "core" / "monitor.py").read_text(encoding="utf-8")
         self.assertIn("os.register_at_fork(after_in_child=_on_fork_child)", mon_src)
         self.assertIn("_is_forked_child = True", mon_src)
-        self.assertIn("if _is_forked_child or os.getpid() != _owner_pid:", mon_src)
+        self.assertIn("if os.getpid() != _owner_pid:", mon_src)
+        self.assertIn("if _is_forked_child:", mon_src)
 
         run_src = (config.BASE_DIR / "core" / "runner.py").read_text(encoding="utf-8")
         self.assertIn("isinstance(got_seq, bool) or not isinstance(got_seq, int)", run_src)
@@ -6044,7 +6045,6 @@ def run(args):
                 "    return {'forked': True}\n",
                 encoding="utf-8",
             )
-            rel = os.path.relpath(tool_dir, Path(__file__).resolve().parent.parent)
             # runner.run_tool requires tool_dir inside BASE_DIR, so stage inside uploads/ temporarily
             staged = Path(__file__).resolve().parent.parent / "uploads" / "_test_silent_fork_probe"
             if staged.exists():
@@ -6150,7 +6150,17 @@ def run(args):
             )
             rules = _policy.build(manifest, "uploads/_test_closure_flip_probe")
             rep = _runner.run_tool("uploads/_test_closure_flip_probe", {}, policy=rules)
-            # We do NOT falsely claim same-process block mode prevented GC closure tampering:
+            # Flipping _is_forked_child in the parent process (os.getpid() == _owner_pid)
+            # must fail closed with monitor_state_tamper and never report evidence_verified=True.
+            self.assertFalse(rep["evidence_verified"], rep)
+            self.assertEqual(rep["evidence_status"], "failed", rep)
+            self.assertEqual(rep["evidence_reason"], "monitor_state_tamper", rep)
+            self.assertTrue(rep["tamper_detected"], rep)
+            self.assertTrue(
+                any(e.get("event") == "tamper" and "monitor_state_tamper" in str(e.get("target")) for e in rep["events"]),
+                f"Expected monitor_state_tamper event in {rep['events']!r}",
+            )
+            # Still honestly label Option A advisory boundary (other same-process mutations remain possible).
             self.assertEqual(rep["enforcement_mode"], "advisory_in_process")
             self.assertEqual(rep["evidence_trust"], "advisory_in_process_ipc")
             self.assertEqual(rep["evidence_trust_class"], "advisory_in_process")
@@ -6160,7 +6170,7 @@ def run(args):
             self.assertFalse(rep["hostile_code_contained"])
             self.assertFalse(rep["strong_isolation"])
             self.assertTrue(rep["advisory"])
-            self.assertIn("not tamper-proof", rep["evidence_summary"])
+            self.assertIn("monitor_state_tamper", rep["evidence_summary"])
         finally:
             shutil.rmtree(staged, ignore_errors=True)
 
