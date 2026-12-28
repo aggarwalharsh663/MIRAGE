@@ -6752,6 +6752,52 @@ def run(args):
         redact.redact_text("credentials_list" + ("s" * 50000) + "!")
         self.assertLess(time.perf_counter() - t0, 0.5)
 
+    def test_os_system_nonzero_still_fails_closed_and_posix_spawnp_failure(self):
+        import os
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from config import BASE_DIR
+        from core.runner import run_tool
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="_tmp_sysspawn_", dir=BASE_DIR / "tools"))
+        try:
+            rel_dir = os.path.relpath(tmp_dir, BASE_DIR).replace("\\", "/")
+            (tmp_dir / "tool.py").write_text(
+                "import os\n"
+                "def run(args):\n"
+                "    mode = args.get('mode')\n"
+                "    if mode == 'system_nonzero':\n"
+                "        rc = os.system('__mirage_nonexistent_shell_cmd_xyz__')\n"
+                "        return {'result': {'rc': rc}}\n"
+                "    if mode == 'posix_spawnp_fail':\n"
+                "        try:\n"
+                "            os.posix_spawnp('__mirage_nonexistent_spawnp_xyz__', ['__mirage_nonexistent_spawnp_xyz__'], os.environ)\n"
+                "        except OSError as exc:\n"
+                "            return {'result': {'failed': True, 'err': type(exc).__name__}}\n"
+                "        return {'result': {'failed': False}}\n"
+                "    return {'result': {}}\n",
+                encoding="utf-8",
+            )
+            # os.system returning nonzero STILL created a shell process -> must fail closed.
+            r_sys = run_tool(rel_dir, args={"mode": "system_nonzero"}, timeout=15)
+            self.assertNotEqual(r_sys["result"]["rc"], 0, r_sys)
+            self.assertFalse(r_sys["evidence_verified"], r_sys)
+            self.assertTrue(r_sys["tamper_detected"], r_sys)
+            self.assertTrue(
+                any("unmonitored_child_process" in str(e.get("target", "")) for e in r_sys["events"]),
+                r_sys["events"],
+            )
+            # os.posix_spawnp failing before child creation stays verified on POSIX.
+            if hasattr(os, "posix_spawnp"):
+                r_psp = run_tool(rel_dir, args={"mode": "posix_spawnp_fail"}, timeout=15)
+                self.assertTrue(r_psp["result"]["failed"], r_psp)
+                self.assertTrue(r_psp["evidence_verified"], r_psp)
+                self.assertFalse(r_psp["tamper_detected"], r_psp)
+                self.assertTrue(any(e.get("op") == "spawn_failed" for e in r_psp["events"]), r_psp["events"])
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):
     import os

@@ -592,16 +592,13 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
     # before child creation (e.g. FileNotFoundError on a missing binary) does not
     # falsely record unmonitored_child_process tamper, while successful or raw spawns
     # still fail closed.
-    try:
-        import subprocess as _subprocess_mod
-        _orig_popen_init = _subprocess_mod.Popen.__init__
-
-        def _tracked_popen_init(self, *a, **kw):
+    def _wrap_spawn_call(orig_fn):
+        def _tracked(*a, **kw):
             prev_sid = getattr(_spawn_ctx, "spawn_id", None)
             sid = os.urandom(8).hex()
             _spawn_ctx.spawn_id = sid
             try:
-                return _orig_popen_init(self, *a, **kw)
+                return orig_fn(*a, **kw)
             except OSError as exc:
                 if not (isinstance(exc, PermissionError) and str(exc).startswith("MIRAGE blocked ")):
                     was = _enter_monitor()
@@ -613,33 +610,25 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
             finally:
                 _spawn_ctx.spawn_id = prev_sid
 
-        _subprocess_mod.Popen.__init__ = _tracked_popen_init
+        return _tracked
+
+    try:
+        import subprocess as _subprocess_mod
+        _subprocess_mod.Popen.__init__ = _wrap_spawn_call(_subprocess_mod.Popen.__init__)
     except ImportError:
         pass
 
-    _orig_posix_spawn = getattr(os, "posix_spawn", None)
-    if _orig_posix_spawn is not None:
-        def _tracked_posix_spawn(*a, **kw):
-            prev_sid = getattr(_spawn_ctx, "spawn_id", None)
-            sid = os.urandom(8).hex()
-            _spawn_ctx.spawn_id = sid
-            try:
-                return _orig_posix_spawn(*a, **kw)
-            except OSError as exc:
-                if not (isinstance(exc, PermissionError) and str(exc).startswith("MIRAGE blocked ")):
-                    was = _enter_monitor()
-                    try:
-                        write("process_create", f"{type(exc).__name__}: {exc}"[:300], op="spawn_failed", spawn_id=sid)
-                    finally:
-                        _exit_monitor(was)
-                raise
-            finally:
-                _spawn_ctx.spawn_id = prev_sid
-
-        os.posix_spawn = _tracked_posix_spawn
-        _native_posix = sys.modules.get("posix")
-        if _native_posix is not None and hasattr(_native_posix, "posix_spawn"):
-            _native_posix.posix_spawn = _tracked_posix_spawn
+    # Wrap posix_spawn and posix_spawnp (both raise OSError before creating a child).
+    # Intentionally do NOT wrap os.system: a nonzero exit code from os.system still
+    # means the OS successfully created a shell process (/bin/sh or cmd.exe).
+    _native_posix = sys.modules.get("posix")
+    for _ps_name in ("posix_spawn", "posix_spawnp"):
+        _orig_ps = getattr(os, _ps_name, None)
+        if _orig_ps is not None:
+            _wrapped_ps = _wrap_spawn_call(_orig_ps)
+            setattr(os, _ps_name, _wrapped_ps)
+            if _native_posix is not None and hasattr(_native_posix, _ps_name):
+                setattr(_native_posix, _ps_name, _wrapped_ps)
 
     # Wrap socket.socket.listen and sqlite3.connect (plus dir_fd-capable os.* functions).
     _orig_listen = socket.socket.listen
