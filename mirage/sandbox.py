@@ -510,29 +510,143 @@ def verify_docker_evidence(
     return {"valid": True, "status": "verified", "reason": "ok", "events": ver["events"]}
 
 
-def _validate_docker_cmd(cmd: list[str]) -> None:
-    """Fail closed if a generated Docker run command lacks required isolation flags or adds dangerous ones."""
-    if not isinstance(cmd, list) or not cmd:
+def _validate_docker_cmd(
+    cmd: list[str],
+    *,
+    expected_seccomp: str | None = None,
+    is_mock_server: bool = False,
+) -> None:
+    """Strictly validate a generated ``docker run`` argv using an explicit allowlist.
+
+    Rejects unknown or duplicate flags, space/equals escape variants, unsafe namespaces,
+    unconfined seccomp/apparmor, invalid limits, non-numeric or zero uid/gid, and
+    unexpected bind mounts. Never scans mount paths with raw substring matching so
+    legitimate paths containing ``docker.sock`` or ``--privileged`` do not false-positive.
+    """
+    import re as _re
+
+    if not isinstance(cmd, list) or len(cmd) < 4 or cmd[:2] != ["docker", "run"]:
         raise PermissionError("Invalid Docker command configuration")
-    joined = " ".join(str(x) for x in cmd)
-    for forbidden in ("--privileged", "--pid=host", "--network=host", "--net=host", "docker.sock"):
-        if forbidden in joined:
-            raise PermissionError(f"Refusing Docker run with forbidden host-escape setting: {forbidden}")
-    if "--read-only" not in cmd:
+
+    bool_flags = {"--read-only", "--init"}
+    if is_mock_server:
+        bool_flags.add("-d")
+    single_value_flags = {
+        "--name",
+        "--user",
+        "--memory",
+        "--memory-swap",
+        "--cpus",
+        "--pids-limit",
+        "--network",
+        "--tmpfs",
+    }
+    if is_mock_server:
+        single_value_flags |= {"--network-alias", "--entrypoint"}
+    else:
+        single_value_flags.add("--env-file")
+    multi_value_flags = {"--cap-drop", "--security-opt", "--ulimit"}
+    if is_mock_server:
+        multi_value_flags.add("-e")
+    else:
+        multi_value_flags.add("-v")
+
+    seen_single: dict[str, str] = {}
+    seen_bool: set[str] = set()
+    caps_dropped: list[str] = []
+    sec_opts: list[str] = []
+    mounts: list[str] = []
+
+    i = 2
+    while i < len(cmd):
+        tok = cmd[i]
+        if not isinstance(tok, str):
+            raise PermissionError(f"Non-string token in Docker command: {tok!r}")
+        if not tok.startswith("-"):
+            break  # reached image name
+        if "=" in tok:
+            raise PermissionError(f"Refusing non-canonical '=' flag form in Docker command: {tok!r}")
+        if tok in bool_flags:
+            if tok in seen_bool:
+                raise PermissionError(f"Refusing duplicate Docker flag: {tok}")
+            seen_bool.add(tok)
+            i += 1
+            continue
+        if tok in single_value_flags:
+            if tok in seen_single:
+                raise PermissionError(f"Refusing duplicate Docker flag: {tok}")
+            if i + 1 >= len(cmd) or not isinstance(cmd[i + 1], str):
+                raise PermissionError(f"Missing value for Docker flag: {tok}")
+            seen_single[tok] = cmd[i + 1]
+            i += 2
+            continue
+        if tok in multi_value_flags:
+            if i + 1 >= len(cmd) or not isinstance(cmd[i + 1], str):
+                raise PermissionError(f"Missing value for Docker flag: {tok}")
+            val = cmd[i + 1]
+            if tok == "--cap-drop":
+                caps_dropped.append(val)
+            elif tok == "--security-opt":
+                sec_opts.append(val)
+            elif tok == "-v":
+                mounts.append(val)
+            i += 2
+            continue
+        raise PermissionError(f"Refusing unknown or disallowed Docker flag: {tok}")
+
+    if "--read-only" not in seen_bool:
         raise PermissionError("Refusing Docker run without --read-only root filesystem")
-    if "--cap-drop" not in cmd or "ALL" not in cmd:
-        raise PermissionError("Refusing Docker run without --cap-drop ALL")
-    if "no-new-privileges" not in joined:
+    if caps_dropped != ["ALL"]:
+        raise PermissionError(f"Refusing Docker run unless --cap-drop is exclusively ALL (got {caps_dropped!r})")
+
+    has_nnp = False
+    seccomp_vals: list[str] = []
+    for opt in sec_opts:
+        if opt in ("no-new-privileges", "no-new-privileges=true"):
+            has_nnp = True
+        elif opt.startswith("seccomp="):
+            seccomp_vals.append(opt[len("seccomp="):])
+        else:
+            raise PermissionError(f"Refusing disallowed --security-opt value: {opt!r}")
+    if not has_nnp:
         raise PermissionError("Refusing Docker run without --security-opt no-new-privileges")
-    if "seccomp=" not in joined:
-        raise PermissionError("Refusing Docker run without explicit seccomp profile")
+    if len(seccomp_vals) != 1 or not seccomp_vals[0] or seccomp_vals[0].lower() == "unconfined":
+        raise PermissionError(f"Refusing Docker run with invalid seccomp profile: {seccomp_vals!r}")
+    if expected_seccomp is not None and seccomp_vals[0] != expected_seccomp:
+        raise PermissionError("Refusing Docker run with unexpected seccomp profile path")
+
     for req_flag in ("--user", "--pids-limit", "--memory", "--cpus", "--network"):
-        if req_flag not in cmd:
+        if req_flag not in seen_single:
             raise PermissionError(f"Refusing Docker run missing required isolation flag: {req_flag}")
-    user_idx = cmd.index("--user")
-    user_val = str(cmd[user_idx + 1]).strip() if user_idx + 1 < len(cmd) else ""
-    if not user_val or user_val in ("0", "root") or user_val.startswith("0:") or user_val.startswith("root:"):
-        raise PermissionError(f"Refusing Docker run with privileged user: {user_val!r}")
+
+    user_val = seen_single["--user"].strip()
+    um = _re.fullmatch(r"(\d+):(\d+)", user_val)
+    if not um or int(um.group(1)) <= 0 or int(um.group(2)) <= 0:
+        raise PermissionError(f"Refusing Docker run with non-numeric or zero uid/gid: {user_val!r}")
+
+    net_val = seen_single["--network"]
+    if net_val != "none" and not _re.fullmatch(r"mirage-net-[0-9a-f]{6,32}", net_val):
+        raise PermissionError(f"Refusing Docker run with disallowed network: {net_val!r}")
+
+    mm = _re.fullmatch(r"([1-9]\d*)([bkmgBKMG])?", seen_single["--memory"])
+    if not mm:
+        raise PermissionError(f"Refusing Docker run with invalid memory limit: {seen_single['--memory']!r}")
+
+    try:
+        cpus_f = float(seen_single["--cpus"])
+    except ValueError:
+        cpus_f = 0.0
+    if not (cpus_f > 0.0):
+        raise PermissionError(f"Refusing Docker run with invalid CPU limit: {seen_single['--cpus']!r}")
+
+    pm = _re.fullmatch(r"[1-9]\d*", seen_single["--pids-limit"])
+    if not pm:
+        raise PermissionError(f"Refusing Docker run with invalid pids limit: {seen_single['--pids-limit']!r}")
+
+    allowed_mounts = {":/tool:ro", ":/home/mirage:ro", ":/out:rw"}
+    for mnt in mounts:
+        if not any(mnt.endswith(suffix) for suffix in allowed_mounts):
+            raise PermissionError(f"Refusing Docker run with disallowed bind mount target: {mnt!r}")
 
 
 def _run_docker(
@@ -628,30 +742,33 @@ def _run_docker(
                 text=True,
                 timeout=15,
             )
+            mock_cmd = [
+                "docker", "run", "-d",
+                "--name", mock_name,
+                "--network", net_name,
+                "--network-alias", "mock-server",
+                "--user", "10001:10001",
+                "--init",
+                "--read-only",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
+                "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges",
+                *seccomp_args,
+                "--memory", "128m",
+                "--memory-swap", "128m",
+                "--cpus", "0.5",
+                "--pids-limit", "32",
+                "-e", "MIRAGE_MOCK_HOST=0.0.0.0",
+                "-e", "MIRAGE_MOCK_PORT=9999",
+                "-e", "MIRAGE_MOCK_LOG=/tmp/mock_server.log",
+                "-e", "MIRAGE_MOCK_JSON=1",
+                "--entrypoint", "python",
+                IMAGE_NAME,
+                "-B", "/app/mock_server.py",
+            ]
+            _validate_docker_cmd(mock_cmd, expected_seccomp=str(seccomp_profile), is_mock_server=True)
             subprocess.run(
-                [
-                    "docker", "run", "-d",
-                    "--name", mock_name,
-                    "--network", net_name,
-                    "--network-alias", "mock-server",
-                    "--user", "10001:10001",
-                    "--init",
-                    "--read-only",
-                    "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
-                    "--cap-drop", "ALL",
-                    "--security-opt", "no-new-privileges",
-                    *seccomp_args,
-                    "--memory", "128m",
-                    "--memory-swap", "128m",
-                    "--cpus", "0.5",
-                    "-e", "MIRAGE_MOCK_HOST=0.0.0.0",
-                    "-e", "MIRAGE_MOCK_PORT=9999",
-                    "-e", "MIRAGE_MOCK_LOG=/tmp/mock_server.log",
-                    "-e", "MIRAGE_MOCK_JSON=1",
-                    "--entrypoint", "python",
-                    IMAGE_NAME,
-                    "-B", "/app/mock_server.py",
-                ],
+                mock_cmd,
                 check=True,
                 capture_output=True,
                 text=True,
@@ -693,7 +810,7 @@ def _run_docker(
             IMAGE_NAME, "/tool/tool.py", "/out/events.jsonl",
         ]
 
-        _validate_docker_cmd(cmd)
+        _validate_docker_cmd(cmd, expected_seccomp=str(seccomp_profile))
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         deadline = time.monotonic() + timeout
         prev_lines = 0
@@ -900,6 +1017,8 @@ def _run_local(
     run_index: int,
     grants: dict[str, Any],
     timeout: int,
+    *,
+    untrusted: bool = False,
 ) -> RunResult:
     """Fallback runner using core.local_run (sys.addaudithook) without Docker."""
     from core.local_run import run_local
@@ -914,7 +1033,7 @@ def _run_local(
         rel_dir = tool_path.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
     except ValueError:
         rel_dir = str(tool_path)
-    return run_local(rel_dir, run_index, clean_grants, timeout=timeout)
+    return run_local(rel_dir, run_index, clean_grants, timeout=timeout, untrusted=untrusted)
 
 
 BUNDLED_ROOTS = ("tools", "malicious_tools", "tests/fixtures")
@@ -960,7 +1079,7 @@ def run_tool(
             "Running %s in mode='local' (in-process audit hook, no container isolation).",
             tool_path,
         )
-        return _run_local(tool_path, run_index, grants or {}, timeout)
+        return _run_local(tool_path, run_index, grants or {}, timeout, untrusted=is_untrusted)
     raise ValueError(f"Unknown mode {mode!r}; expected 'docker' or 'local'.")
 
 

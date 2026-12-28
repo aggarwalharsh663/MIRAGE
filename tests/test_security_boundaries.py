@@ -391,15 +391,53 @@ class UntrustedBoundaryEnforcementTests(unittest.TestCase):
             "mirage-sandbox:latest",
         ]
         sb._validate_docker_cmd(good)
-        for bad_flag in ("--privileged", "--pid=host", "--network=host", "/var/run/docker.sock:/var/run/docker.sock"):
-            with self.assertRaises(PermissionError, msg=bad_flag):
-                sb._validate_docker_cmd(good + [bad_flag])
-        root_cmd = list(good)
-        root_cmd[root_cmd.index("10001:10001")] = "0:0"
-        with self.assertRaises(PermissionError):
-            sb._validate_docker_cmd(root_cmd)
+        # Disallowed single/equals/space flags, namespaces, mounts, caps, devices, gpus, unconfined opts.
+        for bad_extra in (
+            ["--privileged"],
+            ["--privileged=true"],
+            ["--pid=host"],
+            ["--pid", "host"],
+            ["--network=host"],
+            ["--network", "host"],
+            ["--net", "host"],
+            ["--ipc=host"],
+            ["--uts=host"],
+            ["--cgroupns=host"],
+            ["--cap-add", "SYS_ADMIN"],
+            ["--cap-drop", "NET_RAW"],
+            ["--device", "/dev/sda"],
+            ["-v", "/:/host:rw"],
+            ["--mount", "type=bind,src=/,dst=/host"],
+            ["--security-opt", "seccomp=unconfined"],
+            ["--security-opt", "apparmor=unconfined"],
+            ["--security-opt", "no-new-privileges=false"],
+            ["--security-opt", "seccomp="],
+            ["--gpus", "all"],
+            ["--user", "0"],
+            ["--network", "host"],
+        ):
+            with self.assertRaises(PermissionError, msg=repr(bad_extra)):
+                sb._validate_docker_cmd(good[:-1] + bad_extra + [good[-1]])
+        # Bad uid/gid variants.
+        for bad_user in ("0:0", "10001:0", ":0", "00", "0000:0000", "root"):
+            u_cmd = list(good)
+            u_cmd[u_cmd.index("10001:10001")] = bad_user
+            with self.assertRaises(PermissionError, msg=bad_user):
+                sb._validate_docker_cmd(u_cmd)
+        # Invalid resource limits.
+        for flag, bad_val in (("--memory", "0"), ("--cpus", "0"), ("--pids-limit", "-1")):
+            l_cmd = list(good)
+            l_cmd[l_cmd.index(flag) + 1] = bad_val
+            with self.assertRaises(PermissionError, msg=f"{flag}={bad_val}"):
+                sb._validate_docker_cmd(l_cmd)
+        # Path containing 'docker.sock' inside an allowed :ro mount destination must NOT false-positive.
+        sb._validate_docker_cmd(good[:-1] + ["-v", "/tmp/my_docker.sock_test:/tool:ro", good[-1]])
+        # Missing --read-only rejected.
         with self.assertRaises(PermissionError):
             sb._validate_docker_cmd([x for x in good if x != "--read-only"])
+        # Compact and pypy interpreter names denied.
+        for interp in ("python311", "python312", "python311.exe", "pypy3", "python3.11-config"):
+            self.assertTrue(policy._is_denied_interpreter(interp), interp)
 
     def test_untrusted_local_refused_and_docker_unavailable_never_falls_back(self):
         with self.assertRaises(PermissionError):

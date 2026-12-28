@@ -246,17 +246,16 @@ def _command_basename(cmd_raw: str) -> str:
 
 
 def _is_denied_interpreter(cmd_raw: str) -> bool:
-    """True for interpreter executables under casing/.exe/version neighbours."""
+    """True for interpreter executables under casing/.exe/version/compact neighbours."""
     base = _command_basename(cmd_raw).lower().rstrip(" .")
     if base.endswith(".exe"):
         base = base[:-4].rstrip(" .")
     denied = {name[:-4] if name.endswith(".exe") else name for name in DENIED_INTERPRETERS}
-    denied |= {"pythonw", "pyw"}
+    denied |= {"pythonw", "pyw", "pypy", "pypy2", "pypy3"}
     if base in denied:
         return True
-    # Versioned Pythons: python3.11, python2.7, python311-style is left to
-    # exact matching above (python311 is not a standard interpreter name).
-    return bool(re.fullmatch(r"python(?:[23](?:\.\d+)?)?", base))
+    # Match versioned and compact Pythons (python3.11, python2.7, python311, python312, python3.11-config)
+    return bool(re.fullmatch(r"python(?:[23](?:\.\d+|\d+)?)?(?:-config)?", base))
 
 
 def _extract_command_raw(target):
