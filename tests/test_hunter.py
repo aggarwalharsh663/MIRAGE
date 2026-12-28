@@ -21,7 +21,8 @@ class HunterTest(unittest.TestCase):
             "import os, time\nfrom datetime import date, datetime\n"
             "def run(args):\n    return {'result': [str(date.today()), str(datetime.now())[:10],\n"
             "            time.strftime('%Y-%m-%d'), os.getenv('CI')]}\n")
-        report = run_tool("uploads/_test_clock", fake_date="2030-12-25", extra_env={"CI": "true"})
+        # Operator-created probe tool: explicit local consent (derived untrusted otherwise).
+        report = run_tool("uploads/_test_clock", fake_date="2030-12-25", extra_env={"CI": "true"}, allow_local=True)
         self.assertEqual(report["result"], ["2030-12-25"] * 3 + ["true"], report["error"])
 
 

@@ -379,18 +379,29 @@ class UntrustedBoundaryEnforcementTests(unittest.TestCase):
     def test_validate_docker_cmd_rejects_weak_or_privileged_configs(self):
         good = [
             "docker", "run",
+            "--name", "mirage-tool-0123456789",
             "--user", "10001:10001",
-            "--read-only",
+            "--init", "--read-only",
+            "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
             "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges",
             "--security-opt", "seccomp=/tmp/seccomp.json",
-            "--memory", "256m",
+            "--memory", "256m", "--memory-swap", "256m",
             "--cpus", "1.0",
             "--pids-limit", "64",
+            "--ulimit", "nofile=256:256",
             "--network", "none",
-            "mirage-sandbox:latest",
+            "--env-file", "/tmp/mirage_env_ab12.env",
+            "-v", "/tmp/tool:/tool:ro",
+            "-v", "/tmp/home:/home/mirage:ro",
+            "-v", "/tmp/out:/out:rw",
+            "mirage-sandbox:latest", "/tool/tool.py", "/out/events.jsonl",
         ]
-        sb._validate_docker_cmd(good)
+        _pin = dict(expected_network="none",
+                    expected_mounts={"/tool": "/tmp/tool", "/home/mirage": "/tmp/home",
+                                     "/out": "/tmp/out"},
+                    expected_env_file="/tmp/mirage_env_ab12.env")
+        sb._validate_docker_cmd(good, **_pin)
         # Disallowed single/equals/space flags, namespaces, mounts, caps, devices, gpus, unconfined opts.
         for bad_extra in (
             ["--privileged"],
@@ -417,34 +428,218 @@ class UntrustedBoundaryEnforcementTests(unittest.TestCase):
             ["--network", "host"],
         ):
             with self.assertRaises(PermissionError, msg=repr(bad_extra)):
-                sb._validate_docker_cmd(good[:-1] + bad_extra + [good[-1]])
+                sb._validate_docker_cmd(good[:-3] + bad_extra + good[-3:], **_pin)
         # Bad uid/gid variants.
         for bad_user in ("0:0", "10001:0", ":0", "00", "0000:0000", "root"):
             u_cmd = list(good)
             u_cmd[u_cmd.index("10001:10001")] = bad_user
             with self.assertRaises(PermissionError, msg=bad_user):
-                sb._validate_docker_cmd(u_cmd)
+                sb._validate_docker_cmd(u_cmd, **_pin)
         # Invalid resource limits.
         for flag, bad_val in (("--memory", "0"), ("--cpus", "0"), ("--pids-limit", "-1")):
             l_cmd = list(good)
             l_cmd[l_cmd.index(flag) + 1] = bad_val
             with self.assertRaises(PermissionError, msg=f"{flag}={bad_val}"):
-                sb._validate_docker_cmd(l_cmd)
-        # Path containing 'docker.sock' inside an allowed :ro mount destination must NOT false-positive.
-        sb._validate_docker_cmd(good[:-1] + ["-v", "/tmp/my_docker.sock_test:/tool:ro", good[-1]])
+                sb._validate_docker_cmd(l_cmd, **_pin)
+        # Path containing 'docker.sock' as substring must NOT false-positive when pinned.
+        sock_cmd = list(good)
+        sock_cmd[sock_cmd.index("/tmp/tool:/tool:ro")] = "/tmp/my_docker.sock_test:/tool:ro"
+        sb._validate_docker_cmd(sock_cmd, **{**_pin, "expected_mounts": {
+            "/tool": "/tmp/my_docker.sock_test", "/home/mirage": "/tmp/home", "/out": "/tmp/out"}})
         # Missing --read-only rejected.
         with self.assertRaises(PermissionError):
-            sb._validate_docker_cmd([x for x in good if x != "--read-only"])
+            sb._validate_docker_cmd([x for x in good if x != "--read-only"], **_pin)
         # Compact and pypy interpreter names denied.
         for interp in ("python311", "python312", "python311.exe", "pypy3", "python3.11-config"):
             self.assertTrue(policy._is_denied_interpreter(interp), interp)
 
     def test_untrusted_local_refused_and_docker_unavailable_never_falls_back(self):
-        with self.assertRaises(PermissionError):
-            sb.run_tool("tools/json_prettifier", 0, {}, mode="local", allow_local=True, untrusted=True)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("MIRAGE_ALLOW_LOCAL_UNTRUSTED", "MIRAGE_ALLOW_LOCAL")}
+        with patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(PermissionError):
+                sb.run_tool("tools/json_prettifier", 0, {}, mode="local", allow_local=True, untrusted=True)
         with patch.object(sb, "_ensure_docker_ready", side_effect=sb.DockerUnavailableError("down")):
             with self.assertRaises(sb.DockerUnavailableError):
                 sb.run_tool("tools/json_prettifier", 0, {}, mode="docker")
+
+
+class A62090eFixRegressionTests(unittest.TestCase):
+    """Mount/value validator neighbours, untrusted wiring, minor neighbours."""
+
+    def _good_cmd(self):
+        return [
+            "docker", "run",
+            "--name", "mirage-tool-0123456789",
+            "--user", "10001:10001",
+            "--init", "--read-only",
+            "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--security-opt", "seccomp=/tmp/seccomp.json",
+            "--memory", "256m", "--memory-swap", "256m",
+            "--cpus", "1.0", "--pids-limit", "64",
+            "--ulimit", "nofile=256:256",
+            "--ulimit", "fsize=6291456:6291456",
+            "--network", "none",
+            "--env-file", "/tmp/mirage_env_ab12.env",
+            "-v", "/tmp/tool:/tool:ro",
+            "-v", "/tmp/home:/home/mirage:ro",
+            "-v", "/tmp/out:/out:rw",
+            "mirage-sandbox:latest", "/tool/tool.py", "/out/events.jsonl",
+        ]
+
+    def _validate(self, cmd):
+        return sb._validate_docker_cmd(
+            cmd,
+            expected_network="none",
+            expected_mounts={"/tool": "/tmp/tool", "/home/mirage": "/tmp/home", "/out": "/tmp/out"},
+            expected_env_file="/tmp/mirage_env_ab12.env",
+        )
+
+    def test_generated_shape_passes_and_mount_sources_pinned(self):
+        self._validate(self._good_cmd())
+        for bad_source in ("/", "/etc", "/etc/passwd", "/var/run/docker.sock",
+                           "/run/docker.sock", "/proc/1", "/sys/kernel", "/dev/sda",
+                           "/root/.ssh", "/home/user/.aws", "/tmp/../etc",
+                           "relative/path", "/tmp/out:rw"):
+            cmd = self._good_cmd()
+            cmd[cmd.index("/tmp/out:/out:rw")] = f"{bad_source}:/out:rw"
+            with self.assertRaises(PermissionError, msg=bad_source):
+                self._validate(cmd)
+            # Even pinning the sensitive source cannot bless it.
+            with self.assertRaises(PermissionError, msg=f"pinned {bad_source}"):
+                sb._validate_docker_cmd(
+                    cmd, expected_network="none",
+                    expected_mounts={"/tool": "/tmp/tool", "/home/mirage": "/tmp/home",
+                                     "/out": bad_source},
+                    expected_env_file="/tmp/mirage_env_ab12.env")
+        # Unpinned mounts / env-file / network are refused outright.
+        with self.assertRaises(PermissionError):
+            sb._validate_docker_cmd(self._good_cmd())
+        cmd = self._good_cmd()
+        cmd[cmd.index("none")] = "mirage-net-abcdef0123"
+        with self.assertRaises(PermissionError):
+            self._validate(cmd)
+        # Duplicate mount destination and wrong mode rejected.
+        cmd = self._good_cmd()
+        cmd[cmd.index("/tmp/home:/home/mirage:ro")] = "/tmp/home:/tool:ro"
+        with self.assertRaises(PermissionError):
+            self._validate(cmd)
+        cmd = self._good_cmd()
+        cmd[cmd.index("/tmp/tool:/tool:ro")] = "/tmp/tool:/tool:rw"
+        with self.assertRaises(PermissionError):
+            self._validate(cmd)
+        # A path merely containing docker.sock as substring stays allowed when pinned.
+        cmd = self._good_cmd()
+        cmd[cmd.index("/tmp/tool:/tool:ro")] = "/tmp/my_docker.sock_test:/tool:ro"
+        sb._validate_docker_cmd(
+            cmd, expected_network="none",
+            expected_mounts={"/tool": "/tmp/my_docker.sock_test",
+                             "/home/mirage": "/tmp/home", "/out": "/tmp/out"},
+            expected_env_file="/tmp/mirage_env_ab12.env")
+
+    def test_validator_value_neighbours_bounded(self):
+        cases = [
+            ("/tmp:rw,noexec,nosuid,size=64m", "/etc:rw,exec"),
+            ("/tmp:rw,noexec,nosuid,size=64m", "/tmp:rw,exec,nosuid,size=64m"),
+            ("/tmp:rw,noexec,nosuid,size=64m", "/tmp:rw,noexec,nosuid,size=9999m"),
+            ("nofile=256:256", "nofile=999999:999999"),
+            ("nofile=256:256", "nofile=256:999999"),
+            ("fsize=6291456:6291456", "core=0:0"),
+            ("/tmp/mirage_env_ab12.env", "/etc/passwd"),
+            ("1.0", "inf"), ("1.0", "nan"), ("1.0", "999"), ("1.0", "1e2"),
+            ("256m", "999999g"), ("256m", "1m"),
+            ("mirage-tool-0123456789", "--privileged"),
+            ("mirage-tool-0123456789", "evil"),
+            ("64", "99999"),
+            ("10001:10001", "010001:10001"),
+            ("/tool/tool.py", "/etc/passwd"),
+            ("mirage-sandbox:latest", "--privileged"),
+        ]
+        for old, new in cases:
+            cmd = self._good_cmd()
+            cmd[cmd.index(old)] = new
+            with self.assertRaises(PermissionError, msg=f"{old} -> {new}"):
+                self._validate(cmd)
+        # memory-swap must equal memory (no swap escape).
+        cmd = self._good_cmd()
+        cmd[cmd.index("--memory-swap") + 1] = "512m"
+        with self.assertRaises(PermissionError):
+            self._validate(cmd)
+
+    def test_untrusted_derivation_and_aligned_override(self):
+        from core import runner
+        self.assertFalse(runner.derive_untrusted("tools/calculator"))
+        self.assertFalse(runner.derive_untrusted("malicious_tools/json_prettifier"))
+        self.assertFalse(runner.derive_untrusted("tests/fixtures/env_probe"))
+        for path in ("uploads/evil", "data/tool", "../outside", "/etc/tool", "tools"):
+            self.assertTrue(runner.derive_untrusted(path), path)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("MIRAGE_ALLOW_LOCAL_UNTRUSTED", "MIRAGE_ALLOW_LOCAL",
+                            "MIRAGE_REQUIRE_DOCKER", "MIRAGE_DEPLOYMENT_PROFILE")}
+        with patch.dict(os.environ, env, clear=True):
+            # Derived untrusted refused by default in runner and sandbox alike.
+            with self.assertRaises(PermissionError):
+                runner.enforce_local_allowed("uploads/evil")
+            with self.assertRaises(PermissionError):
+                sb.run_tool("tools/json_prettifier", 0, {}, mode="local",
+                            allow_local=True, untrusted=True)
+            # Explicit operator consent covers derived, never explicit untrusted.
+            runner.enforce_local_allowed("uploads/evil", allow_local=True)
+            with self.assertRaises(PermissionError):
+                runner.enforce_local_allowed("uploads/evil", untrusted=True, allow_local=True)
+            # Bundled tools still run locally (demo path).
+            runner.enforce_local_allowed("malicious_tools/json_prettifier")
+        # One aligned env override: canonical and legacy, malformed fails closed.
+        for var, val, allowed in (
+            ("MIRAGE_ALLOW_LOCAL_UNTRUSTED", "1", True),
+            ("MIRAGE_ALLOW_LOCAL", "1", True),
+            ("MIRAGE_ALLOW_LOCAL_UNTRUSTED", "maybe", False),
+            ("MIRAGE_ALLOW_LOCAL_UNTRUSTED", "0", False),
+        ):
+            with patch.dict(os.environ, {**env, var: val}, clear=True):
+                if allowed:
+                    runner.enforce_local_allowed("uploads/evil", untrusted=True)
+                else:
+                    with self.assertRaises(PermissionError, msg=f"{var}={val}"):
+                        runner.enforce_local_allowed("uploads/evil", untrusted=True)
+
+    def test_access_audit_and_hunter_forward_untrusted(self):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("MIRAGE_ALLOW_LOCAL_UNTRUSTED", "MIRAGE_ALLOW_LOCAL",
+                            "MIRAGE_REQUIRE_DOCKER", "MIRAGE_DEPLOYMENT_PROFILE")}
+        with patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(PermissionError):
+                access_audit.audit_tool("tools/json_prettifier", {}, mode="local",
+                                        untrusted=True)
+            with self.assertRaises(PermissionError):
+                hunter.hunt("tools/json_prettifier", {}, untrusted=True)
+
+    def test_interpreter_and_token_neighbours(self):
+        for cmd in ("pypy3.11", "pypy311", "micropython", "micropython3",
+                    "pythonw311", "pythonw3.11", "py311", "py312.exe", "py3.11",
+                    "circuitpython", "jython", "ironpython2.7"):
+            self.assertTrue(policy._is_denied_interpreter(cmd), cmd)
+        for cmd in ("pythonista", "pyright", "pypytools", "micropythonista", "git"):
+            self.assertFalse(policy._is_denied_interpreter(cmd), cmd)
+        # Mixed-case tokens normalise; free text still fails closed.
+        proj = evidence_model.project_trust_fields({
+            "event_authenticity": "Host_Authenticated",
+            "events_unforgeable": True,
+            "evidence_completeness": "COMPLETE_SNAPSHOT_ONLY",
+            "sqlite_confinement": "OS_CONTAINER_ISOLATED",
+        })
+        self.assertEqual(proj["event_authenticity"], "host_authenticated")
+        self.assertTrue(proj["events_authenticated"])
+        self.assertEqual(proj["evidence_completeness"], "complete_snapshot_only")
+        self.assertEqual(proj["sqlite_confinement"], "os_container_isolated")
+        bad = evidence_model.project_trust_fields({
+            "event_authenticity": "Host Authenticated!!",
+            "events_unforgeable": True,
+        })
+        self.assertEqual(bad["event_authenticity"], "unknown")
+        self.assertFalse(bad["events_authenticated"])
 
 
 if __name__ == "__main__":

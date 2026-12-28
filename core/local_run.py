@@ -28,9 +28,9 @@ def to_contract(events, run_index):
     return out
 
 
-def run_local(tool_dir, run_index, grants, timeout=30, untrusted: bool = False):
+def run_local(tool_dir, run_index, grants, timeout=30, untrusted: bool | None = None, allow_local: bool = False):
     from core.runner import enforce_local_allowed
-    enforce_local_allowed(tool_dir, untrusted=untrusted)
+    enforce_local_allowed(tool_dir, untrusted=untrusted, allow_local=allow_local)
     base = BASE_DIR.resolve()
     folder = (base / tool_dir).resolve()
     if not folder.is_relative_to(base):
@@ -41,7 +41,7 @@ def run_local(tool_dir, run_index, grants, timeout=30, untrusted: bool = False):
                       extra_env={**env, "MIRAGE_DECOY_ENV": ",".join(env)},
                       home_files=access_audit.expand_files(grants.get("files", [])),
                       clean_env=True,
-                      untrusted=untrusted)
+                      untrusted=untrusted, allow_local=allow_local)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     safe_name = "".join(c if c.isalnum() or c in "-_." else "." for c in tool_dir.strip("/\\"))
     events_path = (LOG_DIR / f"audit.{safe_name}.run{int(run_index)}.jsonl").resolve()

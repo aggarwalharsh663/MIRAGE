@@ -251,11 +251,17 @@ def _is_denied_interpreter(cmd_raw: str) -> bool:
     if base.endswith(".exe"):
         base = base[:-4].rstrip(" .")
     denied = {name[:-4] if name.endswith(".exe") else name for name in DENIED_INTERPRETERS}
-    denied |= {"pythonw", "pyw", "pypy", "pypy2", "pypy3"}
+    denied |= {"pythonw", "pyw", "pypy", "pypy2", "pypy3", "micropython", "circuitpython"}
     if base in denied:
         return True
-    # Match versioned and compact Pythons (python3.11, python2.7, python311, python312, python3.11-config)
-    return bool(re.fullmatch(r"python(?:[23](?:\.\d+|\d+)?)?(?:-config)?", base))
+    # Match versioned/compact interpreter neighbours: python3.11, python311,
+    # pythonw311, py311, py3.11, pypy3.11, pypy311, micropython, *-config.
+    # Anchored fullmatch keeps lookalikes (pythonista, node_exporter) allowed.
+    return bool(re.fullmatch(
+        r"(?:pythonw?|pyw?|pypy|micropython|circuitpython|jython|ironpython)"
+        r"(?:[23](?:\.\d+|\d+)?)?(?:-config)?",
+        base,
+    ))
 
 
 def _extract_command_raw(target):

@@ -24,6 +24,10 @@ from mirage import sandbox
 class SecurityTests(unittest.TestCase):
     def setUp(self):
         api_main._rate_buckets.clear()
+        # This suite's probe tools live under uploads/ and derive untrusted;
+        # the test process is the operator explicitly opting in to run its
+        # own probes locally. Gate tests clear this env to verify refusal.
+        os.environ["MIRAGE_ALLOW_LOCAL_UNTRUSTED"] = "1"
 
     def test_api_security_headers_and_path_traversal(self):
         tmp = tempfile.TemporaryDirectory()

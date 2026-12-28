@@ -33,7 +33,19 @@ _TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_.:=/-]{0,119}$")
 
 
 def _strict_token(value: Any, default: str) -> str:
-    return value if isinstance(value, str) and _TOKEN_RE.fullmatch(value) else default
+    """Project a machine token, normalising case instead of dropping it.
+
+    Known tokens are lowercase; a mixed-case spelling of the same token
+    (``Host_Authenticated``) normalises to its canonical lowercase form so
+    downstream exact comparisons still work. Anything that is not a short
+    machine token after lowercasing (spaces, punctuation, free text) fails
+    closed to ``default`` -- normalisation never upgrades a value, it only
+    canonicalises its case.
+    """
+    if not isinstance(value, str):
+        return default
+    lowered = value.lower()
+    return lowered if _TOKEN_RE.fullmatch(lowered) else default
 
 
 def evidence_bool_status(result: Any) -> str:

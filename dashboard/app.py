@@ -127,6 +127,7 @@ with tab_audit:
 with tab_monitor:
 
     tool_dir = None
+    upload_consent = False
     if st.radio("Tool source", ["Pick", "Upload"], horizontal=True) == "Pick":
         uploaded = [p.parent.relative_to(BASE_DIR).as_posix() for p in BASE_DIR.glob("uploads/*/manifest.json")]
         tool_dir = st.selectbox("Tool", claims.all_tools() + sorted(uploaded))
@@ -138,6 +139,7 @@ with tab_monitor:
             "(it can read real files outside the fake home; blocking is local mode only)."
         )
         if code and info and mine:
+            upload_consent = True
             try:
                 tool_dir = save_upload(code.getvalue(), info.getvalue())
             except ValueError as exc:  # also covers bad JSON
@@ -162,11 +164,11 @@ with tab_monitor:
 
             counter = COUNTER.read_text() if COUNTER.exists() else None
             with st.spinner("Running..."):
-                run = run_tool(tool_dir, args, on_event=on_event)
+                run = run_tool(tool_dir, args, on_event=on_event, allow_local=upload_consent)
                 analysis = analyzer.analyze(manifest, tool_dir, run["events"])
             db.save_run(db.save_tool(tool_dir, manifest), args, run)
             live.empty()
-            st.session_state.last = (tool_dir, manifest, args, run, analysis)
+            st.session_state.last = (tool_dir, manifest, args, run, analysis, upload_consent)
             st.session_state.counter = counter
             st.session_state.just_ran = True
         except Exception as exc:
@@ -178,7 +180,8 @@ with tab_monitor:
                 st.json(claims.expected_access(tool_dir))
 
     if "last" in st.session_state:
-        name, manifest, args, run, analysis = st.session_state.last
+        name, manifest, args, run, analysis, *last_consent = st.session_state.last
+        last_consent = bool(last_consent and last_consent[0])
         rows = analyzer.compare(manifest, name, run["events"])
         st.markdown('<div id="mirage-results" class="mirage-results-in"></div>', unsafe_allow_html=True)
         if st.session_state.pop("just_ran", False):
@@ -204,7 +207,7 @@ with tab_monitor:
                 COUNTER.unlink(missing_ok=True)
             else:
                 COUNTER.write_text(st.session_state.counter)
-            after = run_tool(name, args, policy=rules)
+            after = run_tool(name, args, policy=rules, allow_local=last_consent)
             db.save_run(db.save_tool(name, manifest), args, after)
             st.session_state.after = after
         blocking = None

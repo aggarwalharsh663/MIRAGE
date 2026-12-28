@@ -56,7 +56,7 @@ class PolicyTest(unittest.TestCase):
         folder.mkdir(parents=True, exist_ok=True)
         self.addCleanup(shutil.rmtree, folder)
         (folder / "tool.py").write_text("import os\ndef run(args):\n    os.system('echo hi')\n")
-        report = run_tool("uploads/_test_process", policy=policy.build({}, "uploads/_test_process"))
+        report = run_tool("uploads/_test_process", policy=policy.build({}, "uploads/_test_process"), allow_local=True)
         self.assertIn("PermissionError", report["error"])
 
 

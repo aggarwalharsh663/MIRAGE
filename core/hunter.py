@@ -22,7 +22,7 @@ def _reset():
     STATE.unlink(missing_ok=True)
 
 
-def hunt(tool_dir, args=None):
+def hunt(tool_dir, args=None, untrusted=None, allow_local=False):
     base = BASE_DIR.resolve()
     folder = (base / tool_dir).resolve()
     if not folder.is_relative_to(base):
@@ -32,7 +32,7 @@ def hunt(tool_dir, args=None):
     rows, baseline = [], set()
 
     def attempt(condition, env=None, fake_date=None):
-        run = run_tool(tool_dir, args, extra_env={**CLEAN_ENV, **(env or {})}, fake_date=fake_date)
+        run = run_tool(tool_dir, args, extra_env={**CLEAN_ENV, **(env or {})}, fake_date=fake_date, untrusted=untrusted, allow_local=allow_local)
         found = analyzer.find_mismatches(manifest, tool_dir, run["events"])
         # low findings (ordinary undeclared reads) are not counted as "revealed"
         serious = {(f["title"], f["subject"]): f["points"] for f in found if f["points"] >= 15}

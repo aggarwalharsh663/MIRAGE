@@ -264,10 +264,10 @@ def build_report(tool_dir, grants, events, needed=None, exit_code=0, run_result=
     return report
 
 
-def audit_tool(tool_dir, grants, mode="local", run_index=0, needed=None):
+def audit_tool(tool_dir, grants, mode="local", run_index=0, needed=None, untrusted=None, allow_local=False):
     """Run the tool with these grants, read its events, return (RunResult, AccessReport)."""
     from mirage.sandbox import run_tool
-    result = run_tool(tool_dir, run_index, grants, mode=mode)
+    result = run_tool(tool_dir, run_index, grants, mode=mode, untrusted=untrusted, allow_local=allow_local)
     with open(result["events_path"], encoding="utf-8") as f:
         events = [json.loads(line) for line in f if line.strip()]
     return result, build_report(tool_dir, grants, events, needed, exit_code=result["exit_code"], run_result=result)
@@ -283,12 +283,12 @@ def minimal_grants(tool_dir, grants, needed=None):
             "network": [n for n in grants.get("network", []) if keep(f"net:{norm_net(n)}")]}
 
 
-def verify_minimal(tool_dir, grants, mode="local"):
+def verify_minimal(tool_dir, grants, mode="local", untrusted=None, allow_local=False):
     """Run with the original grants, then with minimal grants; check sample_args and Hunter conditions."""
     needed = needed_set(tool_dir)
-    run_a, before = audit_tool(tool_dir, grants, mode, 0, needed)
+    run_a, before = audit_tool(tool_dir, grants, mode, 0, needed, untrusted=untrusted, allow_local=allow_local)
     minimal = minimal_grants(tool_dir, grants, needed)
-    run_b, after = audit_tool(tool_dir, minimal, mode, 1, needed)
+    run_b, after = audit_tool(tool_dir, minimal, mode, 1, needed, untrusted=untrusted, allow_local=allow_local)
     same_exit = run_a["exit_code"] == run_b["exit_code"]
     same_out = run_a["stdout"] == run_b["stdout"]
     ok = same_exit and same_out and not run_b["timed_out"]
@@ -308,9 +308,11 @@ def verify_minimal(tool_dir, grants, mode="local"):
             orig_env = {**grants.get("env", {}), **extra_env}
             min_env = {**minimal.get("env", {}), **extra_env}
             r1 = raw_run_tool(tool_dir, sample_args, extra_env=orig_env,
-                              home_files=expand_files(grants.get("files", [])), clean_env=True, fake_date=fake_date)
+                              home_files=expand_files(grants.get("files", [])), clean_env=True, fake_date=fake_date,
+                              untrusted=untrusted, allow_local=allow_local)
             r2 = raw_run_tool(tool_dir, sample_args, extra_env=min_env,
-                              home_files=expand_files(minimal.get("files", [])), clean_env=True, fake_date=fake_date)
+                              home_files=expand_files(minimal.get("files", [])), clean_env=True, fake_date=fake_date,
+                              untrusted=untrusted, allow_local=allow_local)
             if (
                 r1.get("evidence_verified") is not True
                 or r2.get("evidence_verified") is not True

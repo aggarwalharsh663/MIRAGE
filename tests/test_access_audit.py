@@ -1,5 +1,7 @@
 import json
+import os
 import unittest
+from unittest.mock import patch
 
 from core import access_audit
 from mirage.sandbox import run_tool
@@ -138,8 +140,11 @@ class HardeningAuditTest(unittest.TestCase):
         self.addCleanup(lambda: __import__("shutil").rmtree(folder, ignore_errors=True))
         (folder / "tool.py").write_text('def run(args): return {"result": "ok"}\n', encoding="utf-8")
         (folder / "manifest.json").write_text('{"name": "_test_local_gate", "claimed_permissions": []}', encoding="utf-8")
-        with self.assertRaises(PermissionError):
-            run_tool("uploads/_test_local_gate", 0, {}, mode="local")
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("MIRAGE_ALLOW_LOCAL_UNTRUSTED", "MIRAGE_ALLOW_LOCAL")}
+        with patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(PermissionError):
+                run_tool("uploads/_test_local_gate", 0, {}, mode="local")
 
 
 if __name__ == "__main__":

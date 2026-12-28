@@ -286,14 +286,71 @@ def is_strict_isolation() -> bool:
     return is_docker_required() or deployment_profile() in ("multi-tenant", "external")
 
 
-def enforce_local_allowed(tool_dir: str, untrusted: bool = False) -> None:
-    """Fail closed when advisory in-process execution is disallowed for the active profile or caller."""
+BUNDLED_TOOL_ROOTS = ("tools", "malicious_tools", "tests/fixtures")
+
+
+def derive_untrusted(tool_dir: str) -> bool:
+    """True unless ``tool_dir`` is a bundled tool inside the repo.
+
+    Single source of truth for every production caller (API, dashboard,
+    access audit, hunter, sandbox): uploaded tools (``uploads/...``),
+    absolute paths, traversal, symlinked escapes and anything outside the
+    bundled roots are untrusted by default. Callers no longer pass a
+    hard-coded ``untrusted=False`` that silently bypasses the gate.
+    """
+    try:
+        base = BASE_DIR.resolve()
+        raw = Path(str(tool_dir))
+        folder = (raw if raw.is_absolute() else base / raw).resolve()
+        rel = folder.relative_to(base).as_posix()
+    except (ValueError, OSError):
+        return True
+    return not any(rel.startswith(prefix + "/") for prefix in BUNDLED_TOOL_ROOTS)
+
+
+def _local_untrusted_override() -> bool:
+    """Operator opt-in for local untrusted runs; malformed values fail closed.
+
+    One aligned override everywhere (runner and sandbox): the canonical
+    ``MIRAGE_ALLOW_LOCAL_UNTRUSTED`` plus legacy ``MIRAGE_ALLOW_LOCAL``.
+    """
+    for var in ("MIRAGE_ALLOW_LOCAL_UNTRUSTED", "MIRAGE_ALLOW_LOCAL"):
+        raw = os.environ.get(var, "").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw not in ("", "0", "false", "no", "off"):
+            return False
+    return False
+
+
+def effective_untrusted(tool_dir: str, untrusted: bool | None = None,
+                        allow_local: bool = False) -> bool:
+    """Resolve explicit flag / operator consent / derived trust.
+
+    Explicit ``untrusted=True`` always wins. ``allow_local=True`` is explicit
+    operator consent for a derived-untrusted tool (e.g. dashboard upload
+    checkbox) and only applies when no explicit flag was given.
+    """
+    if untrusted is not None:
+        return bool(untrusted)
+    if allow_local:
+        return False
+    return derive_untrusted(tool_dir)
+
+
+def enforce_local_allowed(tool_dir: str, untrusted: bool | None = None,
+                          allow_local: bool = False) -> None:
+    """Fail closed when advisory in-process execution is disallowed.
+
+    ``untrusted=None`` (the default for every production caller) derives
+    trust from the tool location instead of assuming trusted.
+    """
     if is_strict_isolation():
         raise PermissionError(
             f"MIRAGE strict isolation ({deployment_profile()}) / MIRAGE_REQUIRE_DOCKER forbids advisory "
             f"in-process execution for {tool_dir!r}; use mode='docker'."
         )
-    if untrusted and os.environ.get("MIRAGE_ALLOW_LOCAL_UNTRUSTED", "").strip().lower() not in ("1", "true", "yes"):
+    if effective_untrusted(tool_dir, untrusted, allow_local) and not _local_untrusted_override():
         raise PermissionError(
             f"Refusing to run untrusted tool {tool_dir!r} in advisory mode='local'. "
             "Use mode='docker' for OS-enforced isolation (or set MIRAGE_ALLOW_LOCAL_UNTRUSTED=1 for local dev only)."
@@ -302,9 +359,9 @@ def enforce_local_allowed(tool_dir: str, untrusted: bool = False) -> None:
 
 def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
              extra_env=None, fake_date=None, home_files=None, clean_env=True,
-             untrusted: bool = False):
+             untrusted: bool | None = None, allow_local: bool = False):
     """on_event is called for each event. A policy (see core/policy.py) turns on blocking."""
-    enforce_local_allowed(tool_dir, untrusted=untrusted)
+    enforce_local_allowed(tool_dir, untrusted=untrusted, allow_local=allow_local)
     sqlite_local_mode = monitor.effective_sqlite_local_mode()
     base_resolved = BASE_DIR.resolve()
     tool_file = (base_resolved / tool_dir / "tool.py").resolve()

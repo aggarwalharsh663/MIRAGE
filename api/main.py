@@ -652,7 +652,7 @@ def api_monitor(body: MonitorIn, request: Request):
 
     from core.runner import enforce_local_allowed
     try:
-        enforce_local_allowed(body.tool_dir, untrusted=False)
+        enforce_local_allowed(body.tool_dir)
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
 
@@ -737,7 +737,7 @@ def api_hunt(body: MonitorIn, request: Request):
         raise HTTPException(400, str(exc)) from exc
     from core.runner import enforce_local_allowed
     try:
-        enforce_local_allowed(body.tool_dir, untrusted=False)
+        enforce_local_allowed(body.tool_dir)
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
     hunt_res = hunter.hunt(body.tool_dir, body.args)
@@ -754,7 +754,7 @@ def api_audit(body: AuditIn, request: Request):
     try:
         from core.runner import enforce_local_allowed
         if body.mode == "local":
-            enforce_local_allowed(body.tool_dir, untrusted=False)
+            enforce_local_allowed(body.tool_dir)
         res, rep = access_audit.audit_tool(body.tool_dir, body.grants, mode=body.mode)
         out = {"result": res, "report": rep}
         if body.mode == "local":
@@ -776,7 +776,7 @@ def api_audit_minimal(body: AuditIn, request: Request):
     try:
         from core.runner import enforce_local_allowed
         if body.mode == "local":
-            enforce_local_allowed(body.tool_dir, untrusted=False)
+            enforce_local_allowed(body.tool_dir)
         min_res = access_audit.verify_minimal(body.tool_dir, body.grants, mode=body.mode)
         if body.mode == "local" and isinstance(min_res, dict):
             min_res = {**min_res, "trust_boundary": dict(_ADVISORY_TRUST_BOUNDARY)}
