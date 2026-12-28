@@ -362,6 +362,7 @@ def _attest_docker_evidence(
     exit_code: int,
     timed_out: bool,
     tampered: bool,
+    host_mock_requests: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Host-side HMAC-SHA256 attestation of container output; host key never enters the container."""
     from datetime import datetime
@@ -392,6 +393,16 @@ def _attest_docker_evidence(
                 "time": str(ev.get("ts") or datetime.now().isoformat()),
                 "event": "docker_event",
                 "target": str(ev.get("target", ""))[:4096],
+                "decoy": False,
+                "blocked": False,
+            })
+        for req in (host_mock_requests or ()):
+            method = str(req.get("method", ""))[:16]
+            req_path = str(req.get("path", ""))[:512]
+            writer.append({
+                "time": datetime.now().isoformat(),
+                "event": "host_mock_request",
+                "target": f"{method} {req_path}".strip(),
                 "decoy": False,
                 "blocked": False,
             })
@@ -723,6 +734,7 @@ def _run_docker(
             exit_code=exit_code,
             timed_out=timed_out,
             tampered=tampered,
+            host_mock_requests=mock_requests,
         )
     finally:
         subprocess.run(["docker", "rm", "-f", tool_name], capture_output=True, timeout=10)
@@ -753,6 +765,7 @@ def _run_docker(
             else ("not_observed" if not mock_requests else "failed")
         ),
         "host_observed_mock_request_count": len(mock_requests),
+        "host_observed_requests": list(mock_requests),
         "events_origin": "container_writable_out_dir",
         "events_unforgeable": False,
         "tamper_resistant": False,
