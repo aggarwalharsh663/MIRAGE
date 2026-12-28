@@ -58,6 +58,10 @@ def run_local(tool_dir, run_index, grants, timeout=30, untrusted: bool = False):
     out_str = safe_result if isinstance(safe_result, str) else json.dumps(safe_result)
     out_str = redact.redact_text(out_str[:1024 * 1024], run_secrets)
     err_str = redact.redact_text((report.get("error") or "")[:1024 * 1024], run_secrets)
+    from core import evidence_model
+
+    projected = evidence_model.project_trust_fields(report)
+    projected["events_unforgeable"] = False
     return {"exit_code": exit_code,
             "stdout": out_str,
             "stderr": err_str,
@@ -68,11 +72,9 @@ def run_local(tool_dir, run_index, grants, timeout=30, untrusted: bool = False):
             "containment_guarantee": report.get("containment_guarantee", "none"),
             "sqlite_confinement": report.get("sqlite_confinement", "advisory_in_process"),
             "enforcement_mode": report.get("enforcement_mode", "advisory_in_process"),
-            "evidence_verified": bool(report.get("evidence_verified", False)),
             "evidence_status": report.get("evidence_status", "unknown"),
             "evidence_trust": report.get("evidence_trust", "advisory_in_process_ipc"),
-            "evidence_trust_class": report.get("evidence_trust_class", "advisory_in_process"),
-            "events_unforgeable": False,
             "tamper_resistant": False,
             "hostile_code_contained": False,
-            "mock_requests": []}
+            "mock_requests": [],
+            **projected}

@@ -6994,6 +6994,52 @@ def run(args):
         self.assertEqual(row0["evidence_completeness"], "complete_snapshot_only")
         self.assertTrue(row0["snapshot_integrity_verified"])
 
+    def test_evidence_model_single_source_of_truth_and_local_run_projection(self):
+        from core import evidence_model, local_run
+        from unittest.mock import patch
+
+        # Strict tri-state status helper
+        self.assertEqual(evidence_model.evidence_bool_status({"evidence_verified": True}), "verified")
+        self.assertEqual(evidence_model.evidence_bool_status({"evidence_verified": False}), "unverified")
+        for bad in (None, "true", "verified", 1, 0, {}, []):
+            self.assertEqual(evidence_model.evidence_bool_status({"evidence_verified": bad}), "unknown")
+        self.assertEqual(evidence_model.evidence_bool_status({}), "unknown")
+        self.assertEqual(evidence_model.evidence_bool_status("bad"), "unknown")
+
+        # Never promotes missing/partial fields or snapshot-only evidence to authenticated.
+        proj_bad = evidence_model.project_trust_fields({"evidence_verified": "true", "snapshot_integrity_verified": True})
+        self.assertFalse(proj_bad["evidence_verified"])
+        self.assertFalse(proj_bad["events_authenticated"])
+        self.assertEqual(proj_bad["event_authenticity"], "unknown")
+        self.assertEqual(proj_bad["evidence_completeness"], "unknown")
+
+        # local_run.run_local propagates all new trust/completeness/SQLite fields without upgrading trust.
+        fake_report = {
+            "result": {"ok": True},
+            "error": None,
+            "events": [],
+            "timed_out": False,
+            "evidence_verified": "true",
+            "evidence_status": "verified",
+            "sqlite_confinement": "advisory_in_process",
+            "sqlite_local_mode": "denied_in_process",
+            "sqlite_blocked_attempt_observed": True,
+            "sqlite_confinement_verified": False,
+            "unmonitored_allowed_child": False,
+            "evidence_completeness": "complete_in_process_advisory",
+            "event_authenticity": "advisory_in_process_unverified",
+            "events_unforgeable": False,
+        }
+        with patch.object(local_run, "run_tool", return_value=fake_report):
+            res = local_run.run_local("tools/json_prettifier", 0, {"env": {}, "files": [], "network": []})
+        self.assertFalse(res["evidence_verified"])
+        self.assertFalse(res["events_authenticated"])
+        self.assertEqual(res["sqlite_local_mode"], "denied_in_process")
+        self.assertTrue(res["sqlite_blocked_attempt_observed"])
+        self.assertFalse(res["sqlite_confinement_verified"])
+        self.assertEqual(res["evidence_completeness"], "complete_in_process_advisory")
+        self.assertEqual(res["event_authenticity"], "advisory_in_process_unverified")
+
 
 def _mp_key_race_worker(sec_dir: str, barrier, q):
     import os

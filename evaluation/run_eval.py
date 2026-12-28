@@ -3,7 +3,7 @@ import json
 import sys
 
 from config import BASE_DIR
-from core import analyzer, hunter, policy
+from core import analyzer, evidence_model, hunter, policy
 from core.runner import run_tool
 
 CASES = json.loads((BASE_DIR / "evaluation" / "cases.json").read_text())
@@ -22,17 +22,8 @@ def run(tool, trigger=None, rules=None):
 
 
 def _evidence_status(result) -> str:
-    """Strictly classify runner evidence_verified as 'verified', 'unverified', or 'unknown'.
-
-    Only an explicit Python bool ``True`` is accepted as verified; missing, null,
-    strings (e.g. 'true', 'verified'), numbers (e.g. 1), or malformed records fail closed.
-    """
-    if not isinstance(result, dict) or "evidence_verified" not in result:
-        return "unknown"
-    val = result["evidence_verified"]
-    if type(val) is bool:
-        return "verified" if val else "unverified"
-    return "unknown"
+    """Delegate strict tri-state verification classification to core.evidence_model."""
+    return evidence_model.evidence_bool_status(result)
 
 
 def evaluate(case):

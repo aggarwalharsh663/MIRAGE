@@ -257,25 +257,8 @@ def build_report(tool_dir, grants, events, needed=None, exit_code=0, run_result=
               "summary": f"Granted {n_granted} secrets, needed {n_granted - n_over}, used {n_used}",
               "evidence": evidence}
     if isinstance(run_result, dict):
-        ev_ver = run_result.get("evidence_verified") is True
-        ev_unforgeable = run_result.get("events_unforgeable") is True
-        raw_auth = run_result.get("event_authenticity")
-        ev_auth = raw_auth if (isinstance(raw_auth, str) and raw_auth) else "unknown"
-        report["evidence_verified"] = ev_ver
-        report["evidence_trust_class"] = run_result.get("evidence_trust_class", "advisory_in_process")
-        report["events_unforgeable"] = ev_unforgeable
-        report["event_authenticity"] = ev_auth
-        report["events_authenticated"] = (ev_auth == "host_authenticated" and ev_unforgeable)
-        report["evidence_completeness"] = run_result.get("evidence_completeness") or "unknown"
-        report["host_observed_network_corroboration"] = (
-            run_result.get("host_observed_network_corroboration") or "not_observed"
-        )
-        for opt_field in (
-            "snapshot_integrity_verified",
-            "host_observed_network_reconciliation",
-        ):
-            if opt_field in run_result:
-                report[opt_field] = run_result[opt_field]
+        from core import evidence_model
+        report.update(evidence_model.project_trust_fields(run_result))
         if "host_observed_mock_request_count" in run_result:
             report["host_observed_mock_request_count"] = int(run_result["host_observed_mock_request_count"])
     return report
