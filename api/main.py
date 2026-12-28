@@ -956,11 +956,19 @@ def get_events(request: Request, run_id: int = FPath(ge=1, le=10_000_000), envel
     tenant = _request_tenant(request)
     found(db.get_run(run_id, tenant_id=tenant))
     events_out = redact.sanitize_output(db.get_events(run_id, tenant_id=tenant), redact.collect_runtime_secrets(), redact_keys=True)
+    prov = _events_provenance_summary(events_out)
     headers = {
         "X-MIRAGE-Trust-Class": _ADVISORY_TRUST_BOUNDARY["evidence_trust_class"],
         "X-MIRAGE-Events-Unforgeable": "false",
         "X-MIRAGE-Tamper-Resistant": "false",
         "X-MIRAGE-Hostile-Code-Contained": "false",
+        "X-MIRAGE-Event-Authenticity": "advisory_in_process_unverified",
+        "X-MIRAGE-All-Events-Host-Authenticated": "true" if prov["all_events_host_authenticated"] else "false",
+        "X-MIRAGE-Host-Observed-Events": str(prov["host_observed_events"]),
+        "X-MIRAGE-Unauthenticated-Host-Label-Events": str(prov["unauthenticated_host_label_events"]),
+        "X-MIRAGE-Events-Contract": (
+            "envelope-v1" if envelope else "legacy-bare-list; opt-in-envelope=?envelope=true"
+        ),
     }
     if envelope:
         body = {
@@ -969,7 +977,7 @@ def get_events(request: Request, run_id: int = FPath(ge=1, le=10_000_000), envel
                 **_ADVISORY_TRUST_BOUNDARY,
                 "event_authenticity": "advisory_in_process_unverified",
             },
-            "provenance_summary": _events_provenance_summary(events_out),
+            "provenance_summary": prov,
         }
         return JSONResponse(content=body, headers=headers)
     return JSONResponse(content=events_out, headers=headers)

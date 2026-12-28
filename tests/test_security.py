@@ -6701,9 +6701,16 @@ def run(args):
             self.assertEqual(r_list.status_code, 200, r_list.text)
             self.assertIsInstance(r_list.json(), list)
             self.assertEqual(len(r_list.json()), 3)
+            # Default bare-list response STILL exposes full provenance & trust boundary via headers.
+            self.assertEqual(r_list.headers["x-mirage-event-authenticity"], "advisory_in_process_unverified")
+            self.assertEqual(r_list.headers["x-mirage-all-events-host-authenticated"], "false")
+            self.assertEqual(r_list.headers["x-mirage-host-observed-events"], "0")
+            self.assertEqual(r_list.headers["x-mirage-unauthenticated-host-label-events"], "1")
+            self.assertIn("opt-in-envelope=?envelope=true", r_list.headers["x-mirage-events-contract"])
 
             r_env = client.get("/runs/1/events?envelope=true", headers=hdrs)
             self.assertEqual(r_env.status_code, 200, r_env.text)
+            self.assertEqual(r_env.headers["x-mirage-events-contract"], "envelope-v1")
             body = r_env.json()
             self.assertIsInstance(body, dict)
             self.assertEqual(len(body["events"]), 3)
