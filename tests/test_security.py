@@ -6547,13 +6547,18 @@ def run(args):
             pol_allow["processes"] = [allowed_name, "__mirage_allowed_missing_xyz__"]
             pol_deny = policy.build({"name": "spawn_pol"}, rel_dir)
 
-            # 1. Policy-allowed spawn succeeds -> NOT flagged as unmonitored_child_process.
+            # 1. Policy-allowed spawn succeeds -> NOT tampered, BUT evidence MUST be downgraded
+            #    as incomplete (unmonitored_allowed_child) because child file/net I/O is unobserved.
             r_allow = run_tool(rel_dir, args={"mode": "run_allowed", "bin": allowed_bin}, policy=pol_allow, timeout=15)
-            self.assertTrue(r_allow["evidence_verified"], r_allow)
             self.assertFalse(r_allow["tamper_detected"], r_allow)
             self.assertEqual(r_allow["unresolved_spawn_count"], 0)
             if os.name == "posix":
                 self.assertGreaterEqual(r_allow["policy_allowed_spawn_count"], 1, r_allow)
+                self.assertTrue(r_allow["unmonitored_allowed_child"], r_allow)
+                self.assertFalse(r_allow["evidence_verified"], r_allow)
+                self.assertEqual(r_allow["evidence_status"], "incomplete")
+                self.assertEqual(r_allow["evidence_reason"], "unmonitored_allowed_child")
+                self.assertEqual(r_allow["evidence_completeness"], "incomplete_unmonitored_allowed_child")
             else:
                 self.assertTrue(
                     any(e.get("event") == "process_create" and not e.get("blocked") for e in r_allow["events"]),
@@ -6566,6 +6571,7 @@ def run(args):
             self.assertTrue(r_fail["evidence_verified"], r_fail)
             self.assertFalse(r_fail["tamper_detected"], r_fail)
             self.assertEqual(r_fail["unresolved_spawn_count"], 0)
+            self.assertFalse(r_fail["unmonitored_allowed_child"])
 
             # 3. Policy-blocked spawn -> PermissionError, not unmonitored_child_process tamper.
             r_blk = run_tool(rel_dir, args={"mode": "blocked"}, policy=pol_deny, timeout=15)

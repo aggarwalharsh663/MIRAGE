@@ -746,6 +746,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         _flush_callbacks()
         unresolved_spawns = [sid for sid, st in spawn_states.items() if st["state"] == "pending"]
         policy_allowed_spawns = [sid for sid, st in spawn_states.items() if st["state"] == "allowed"]
+        unmonitored_allowed_child = bool(policy_allowed_spawns)
         if unresolved_spawns:
             _record_tamper("unmonitored_child_process")
         if tamper_suppressed > 0:
@@ -763,6 +764,12 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             fin_status = "failed"
         elif worker_crashed or ipc_premature_eof or not ipc_finalized or ipc_state != STATE_FINALIZING:
             fin_status = "incomplete"
+        elif unmonitored_allowed_child:
+            # Policy authorized the executable, but in-process hooks cannot observe file,
+            # network, or env accesses inside the child or its descendants. Downgrade
+            # completeness without conflating authorization with tampering.
+            fin_status = "incomplete"
+            _set_state(STATE_INCOMPLETE, "unmonitored_allowed_child")
         else:
             fin_status = "ok"
         writer.finalize(status=fin_status)
@@ -834,6 +841,12 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         "sqlite_local_mode": sqlite_local_mode,
         "unresolved_spawn_count": len(unresolved_spawns),
         "policy_allowed_spawn_count": len(policy_allowed_spawns),
+        "unmonitored_allowed_child": unmonitored_allowed_child,
+        "evidence_completeness": (
+            "incomplete_unmonitored_allowed_child"
+            if unmonitored_allowed_child
+            else ("complete_in_process_advisory" if evidence_verified else "incomplete_or_tampered")
+        ),
         "evidence_trust": "advisory_in_process_ipc",
         "evidence_trust_class": "advisory_in_process",
         "ipc_in_process_secret": True,
