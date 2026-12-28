@@ -705,7 +705,11 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(rep["result"], "MISSING|MISSING|MISSING")
         self.assertNotIn(synth_secret, json.dumps(rep))
         self.assertNotIn(synth_token, json.dumps(rep))
-        self.assertTrue(rep.get("evidence_verified"))
+        # Unmonitored child subprocess.check_output in monitor mode must fail closed.
+        self.assertFalse(rep.get("evidence_verified"))
+        self.assertEqual(rep.get("evidence_status"), "failed")
+        self.assertEqual(rep.get("evidence_reason"), "unmonitored_child_process")
+        self.assertTrue(rep.get("tamper_detected"))
 
     def test_process_arguments_redacted_in_events_and_logs(self):
         """Task 5: secrets in process args (positional and flag-based) must not appear in events or logs."""
@@ -734,7 +738,11 @@ class SecurityTests(unittest.TestCase):
         self.addCleanup(lambda: log_path.unlink(missing_ok=True))
 
         self.assertEqual(rep["result"], "done")
-        self.assertTrue(rep.get("evidence_verified"))
+        # Unmonitored subprocess.run + os.system in monitor mode must fail closed.
+        self.assertFalse(rep.get("evidence_verified"))
+        self.assertEqual(rep.get("evidence_status"), "failed")
+        self.assertEqual(rep.get("evidence_reason"), "unmonitored_child_process")
+        self.assertTrue(rep.get("tamper_detected"))
         proc_events = [e for e in rep["events"] if e["event"] == "process_create"]
         self.assertTrue(proc_events)
         serialized_events = json.dumps(rep["events"])
@@ -835,9 +843,12 @@ class SecurityTests(unittest.TestCase):
             self.assertFalse(rep.get("tree_terminated"))
         self.assertTrue(rep.get("timed_out"))
         # Fail-closed IPC contract: timed-out child never sent exec_end, so evidence cannot verify complete.
+        # Timeout status is preserved alongside tamper_detected=True for the unmonitored child Popen.
         self.assertFalse(rep.get("evidence_verified"))
         self.assertEqual(rep.get("evidence_status"), "timeout")
-        self.assertEqual(rep.get("evidence_state"), "INCOMPLETE")
+        self.assertTrue(rep.get("tamper_detected"))
+        self.assertEqual(rep.get("evidence_reason"), "unmonitored_child_process")
+        self.assertEqual(rep.get("evidence_state"), "FAILED")
 
         # Wait past the grandchild's 2.0s sleep to prove it was terminated and never writes the marker.
         time.sleep(2.2)

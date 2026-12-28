@@ -773,7 +773,10 @@ def health():
 def _request_tenant(request: Request) -> str | None:
     if api_security.deployment_profile() == "local":
         return None
-    return api_security.principal_tenant(getattr(request.state, "principal", None))
+    try:
+        return api_security.principal_tenant(getattr(request.state, "principal", None))
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
 
 
 @app.post("/tools")
@@ -803,7 +806,29 @@ def submit_tool(body: ToolIn, request: Request):
 
 @app.post("/runs")
 def create_run(body: RunIn, request: Request):
+    """Run an approved tool in advisory mode='local'.
+
+    Disabled in strict isolation profiles (multi-tenant, external, or MIRAGE_REQUIRE_DOCKER=1)
+    with structured code `strict_profile_local_runs_disabled`; use `POST /api/audit` with
+    `mode="docker"` for OS-isolated execution.
+    """
     _check_rate_limit(request, "runs", int(os.getenv("MIRAGE_RATE_LIMIT_RUNS", "30")))
+    from core.runner import is_strict_isolation
+    if is_strict_isolation():
+        raise HTTPException(
+            403,
+            detail={
+                "code": "strict_profile_local_runs_disabled",
+                "message": (
+                    "POST /runs executes in advisory mode='local' and is disabled in strict profiles "
+                    "(multi-tenant, external, or MIRAGE_REQUIRE_DOCKER=1). "
+                    "Use POST /api/audit with mode='docker' for OS-isolated execution."
+                ),
+                "profile": api_security.deployment_profile(),
+                "recommended_endpoint": "/api/audit",
+                "recommended_mode": "docker",
+            },
+        )
     if len(json.dumps(body.args).encode("utf-8")) > MAX_ARGS_BYTES:
         raise HTTPException(413, "args payload too large")
     tenant = _request_tenant(request)
@@ -856,6 +881,7 @@ def get_events(request: Request, run_id: int = FPath(ge=1, le=10_000_000)):
         content=events_out,
         headers={
             "X-MIRAGE-Trust-Class": _ADVISORY_TRUST_BOUNDARY["evidence_trust_class"],
+            "X-MIRAGE-Events-Unforgeable": "false",
             "X-MIRAGE-Tamper-Resistant": "false",
             "X-MIRAGE-Hostile-Code-Contained": "false",
         },

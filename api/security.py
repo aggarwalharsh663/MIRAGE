@@ -170,6 +170,8 @@ def validate_deployment_config() -> dict[str, object]:
                 return True
             except ValueError:
                 return False
+        if len(name) > 253 or any(not (1 <= len(lbl) <= 63) for lbl in name.split(".")):
+            return False
         return bool(_host_re.match(name))
 
     if not raw_hosts:
@@ -182,6 +184,9 @@ def validate_deployment_config() -> dict[str, object]:
             for h in hosts:
                 if any(ch in h for ch in ("@", "?", "#", "/", "\\")) or "://" in h or any(c.isspace() for c in h):
                     errors.append(f"MIRAGE_ALLOWED_HOSTS contains invalid host: {h!r}")
+                    break
+                if h.endswith(":"):
+                    errors.append(f"MIRAGE_ALLOWED_HOSTS contains empty explicit port: {h!r}")
                     break
                 try:
                     ph = urlparse(f"https://{h}")
@@ -215,6 +220,7 @@ def validate_deployment_config() -> dict[str, object]:
                     break
                 if (
                     po.scheme != "https"
+                    or (po.netloc or "").endswith(":")
                     or not _valid_hostname(o_host)
                     or (o_port is not None and not (1 <= o_port <= 65535))
                     or po.path not in ("", "/")
@@ -255,10 +261,18 @@ def validate_tenant_id(tenant: str) -> str:
 
 
 def principal_tenant(principal: dict | None) -> str:
-    """Derive a collision-free validated tenant ID from the authenticated principal."""
+    """Derive a collision-free validated tenant ID from an authenticated principal (fail closed).
+
+    Never returns the reserved ``'default'`` tenant from missing principals or untrusted claims.
+    """
     if not isinstance(principal, dict):
-        return "default"
-    raw = str(principal.get("tenant") or principal.get("sub") or "default").strip()
+        raise PermissionError("authenticated principal required for tenant resolution")
+    raw_val = principal.get("tenant") or principal.get("sub")
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        raise PermissionError("authenticated principal missing tenant identity")
+    raw = raw_val.strip()
+    if raw == "default":
+        raise PermissionError("reserved tenant ID 'default' cannot be derived from claims")
     if _TENANT_ID_RE.match(raw) and not raw.startswith("h-"):
         return raw
     return "h-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:22]

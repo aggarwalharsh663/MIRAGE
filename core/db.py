@@ -181,6 +181,20 @@ def _migrate_tools_unique_constraint(con: sqlite3.Connection) -> None:
             skip_index_names.add(str(idx["name"]))
     if not has_single_path_unique:
         return
+    import re as _re
+    tbl_sql_row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='tools'"
+    ).fetchone()
+    tbl_sql = (tbl_sql_row["sql"] or "") if tbl_sql_row else ""
+    if _re.search(r"\bCHECK\s*\(", tbl_sql, _re.I):
+        raise RuntimeError(
+            "Refusing tools migration: legacy table contains CHECK constraint(s) that cannot be safely reconstructed"
+        )
+    xinfo = con.execute("PRAGMA table_xinfo(tools)").fetchall()
+    if any(col["hidden"] in (2, 3) for col in xinfo):
+        raise RuntimeError(
+            "Refusing tools migration: legacy table contains GENERATED column(s) that cannot be safely reconstructed"
+        )
     table_info = con.execute("PRAGMA table_info(tools)").fetchall()
     extra_defs: list[str] = []
     extra_cols: list[str] = []

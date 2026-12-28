@@ -743,8 +743,19 @@ def _run_docker(
         "evidence_verified": bool(attest["verified"]),
         "evidence_status": str(attest["status"]),
         "evidence_trust": "host_attested_container_snapshot",
+        "evidence_trust_class": "host_attested_container_snapshot",
+        "snapshot_integrity": "verified" if bool(attest["verified"]) else "failed",
+        "event_schema_valid": not tampered and not timed_out,
+        "event_authenticity": "container_authored_unverified",
+        "host_observed_network_corroboration": "corroborated" if (use_mock_net and mock_requests and not tampered) else ("not_observed" if not mock_requests else "failed"),
         "events_origin": "container_writable_out_dir",
         "events_unforgeable": False,
+        "tamper_resistant": False,
+        "hostile_code_contained": True,
+        "evidence_summary": (
+            "OS-isolated container execution; host HMAC attests collected snapshot integrity only, "
+            "not authenticity of container-authored events."
+        ),
         "sqlite_confinement": "os_container_isolated",
         "enforcement_mode": "docker_seccomp_allowlist",
         "timed_out": timed_out,

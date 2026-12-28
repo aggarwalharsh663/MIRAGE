@@ -723,10 +723,11 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
                 "decoy": False,
                 "blocked": True,
             })
-        if tamper_count > 0 or events_capped or ipc_state == STATE_FAILED:
-            fin_status = "failed"
-        elif timed_out:
+        tamper_detected = bool(tamper_count > 0 or events_capped or ipc_state == STATE_FAILED)
+        if timed_out:
             fin_status = "timeout"
+        elif tamper_detected:
+            fin_status = "failed"
         elif worker_crashed or ipc_premature_eof or not ipc_finalized or ipc_state != STATE_FINALIZING:
             fin_status = "incomplete"
         else:
@@ -746,7 +747,7 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
     evidence_verified = (
         fin_status == "ok"
         and bool(ver_res["valid"])
-        and tamper_count == 0
+        and not tamper_detected
         and not events_capped
         and ipc_authenticated
         and ipc_finalized
@@ -757,7 +758,11 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         evidence_reason = "ok"
         verified_events = ver_res["events"]
     else:
-        final_state = STATE_FAILED if (fin_status == "failed" or ver_res["status"] in ("invalid", "verification_error")) else STATE_INCOMPLETE
+        final_state = (
+            STATE_FAILED
+            if (tamper_detected or fin_status == "failed" or ver_res["status"] in ("invalid", "verification_error"))
+            else STATE_INCOMPLETE
+        )
         evidence_status = fin_status if fin_status in ("failed", "incomplete", "timeout") else ver_res["status"]
         evidence_reason = ipc_reason if (ipc_reason and ipc_reason not in ("ok", "finalized", "not_started")) else ver_res["reason"]
         verified_events = ver_res["events"] if ver_res["valid"] else list(events)
@@ -779,6 +784,8 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
         "evidence_integrity_status": "chain_intact" if evidence_verified else evidence_status,
         "evidence_state": final_state,
         "evidence_reason": evidence_reason,
+        "tamper_detected": tamper_detected,
+        "tamper_count": tamper_count,
         "evidence_summary": (
             "advisory_in_process (log chain intact; not tamper-proof against hostile same-process Python)"
             if evidence_verified
