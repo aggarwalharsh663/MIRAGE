@@ -189,14 +189,24 @@ def resolve_secret_path(
         legacy = BASE_DIR / "data" / legacy_filename
         if legacy.exists() and not legacy.is_symlink():
             try:
-                st = os.lstat(legacy)
-                if stat.S_ISREG(st.st_mode):
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(legacy), flags)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        return target
+                    raw = os.read(fd, 1024 * 1024 + 1)
+                finally:
+                    os.close(fd)
+                if len(raw) > 1024 * 1024:
+                    _log.warning("security_event=secret_migration_failed detail=file=%s err=too_large", new_filename)
+                    return target
+                if raw:
                     if not target.exists():
-                        raw = legacy.read_bytes()
-                        if raw:
-                            atomic_write_secret(target, raw)
-                            _log.info("security_event=secret_migrated detail=file=%s", new_filename)
-                    legacy.unlink(missing_ok=True)
+                        atomic_write_secret(target, raw)
+                        _log.info("security_event=secret_migrated detail=file=%s", new_filename)
+                    if target.exists():
+                        legacy.unlink(missing_ok=True)
             except OSError as exc:
                 _log.warning("security_event=secret_migration_failed detail=file=%s err=%s", new_filename, type(exc).__name__)
     return target

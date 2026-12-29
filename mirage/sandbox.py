@@ -706,7 +706,11 @@ def _attest_docker_evidence(
             if not tampered:
                 for ln in raw_bytes.decode("utf-8").splitlines():
                     if ln.strip():
-                        parsed_events.append(json.loads(ln))
+                        obj = json.loads(ln)
+                        if not isinstance(obj, dict):
+                            tampered = True
+                            continue
+                        parsed_events.append(obj)
                 if len(parsed_events) > MAX_EVENTS_COUNT:
                     tampered = True
                     parsed_events = parsed_events[:MAX_EVENTS_COUNT]

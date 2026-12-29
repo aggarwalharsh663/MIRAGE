@@ -117,7 +117,7 @@ SENSITIVE_FIELD_RE = re.compile(
     r"jwt|otp|otp_codes?|pin|pin_codes?|cvv|cvv_codes?|cvc|ssn|seed_phrase|mnemonic|recovery_codes?|auth_codes?|"
     r"verification_codes?|totp|totp_codes?|totp_secret|mfa_codes?|2fa_codes?|security_codes?|"
     r"access_codes?|reset_codes?|authorization_codes?)"
-    r"(?:_hash|_pem|_der|_lists*|_values?)?$"
+    r"(?:_hash|_pem|_der|_lists*|_values*)?$"
 )
 
 
@@ -193,7 +193,7 @@ _TEXT_KEY_GROUP = (
     r"x-auth-token|x-access-token|x-csrf-token|set[_-]?cookie|(?:session[_-]?)?cookie(?:[_-]?values?|s)?|"
     # Short names need a separator/start boundary so "spin"/"shipping" stay readable.
     r"(?:[A-Za-z0-9_-]{1,32}[_-])?(?:jwt|otp|totp|pin|cvv|cvc|ssn|sig)|"
-    r"auth|pwd|pgpassword|pg[_-]?dsn|dsn|creds|sid)(?:[_-]?(?:lists*|values?))?"
+    r"auth|pwd|pgpassword|pg[_-]?dsn|dsn|creds|sid)(?:[_-]?(?:lists*|values*))?"
 )
 
 _SECRET_PATTERNS = (
@@ -500,6 +500,19 @@ def classify_process_args(executable: Any, argv: Any) -> str | None:
         return any(a.startswith(short) and len(a) > len(short) and not a.startswith("--")
                    for a in rest)
 
+    def _has_combined_short(*flags: str) -> bool:
+        # e.g. curl -sK/tmp/cfg, curl -so/tmp/out, curl -sO
+        for a in rest:
+            if not a.startswith("-") or a.startswith("--") or len(a) < 2:
+                continue
+            body = a[1:]
+            for idx, ch in enumerate(body):
+                if not ch.isalnum():
+                    break
+                if ch in flags and (idx > 0 or idx + 1 < len(body)):
+                    return True
+        return False
+
     base = exe_base or argv0_base
     if base == "git" or base.startswith("git-"):
         for arg in rest:
@@ -539,7 +552,8 @@ def classify_process_args(executable: Any, argv: Any) -> str | None:
                 "--trace-ascii", "--dump-header", "-D", "--cookie-jar",
                 "--netrc-file", "--libcurl", "--engine", "--cert", "--key",
                 "--cacert", "--capath", "--crlfile", "--pinnedpubkey") \
-                or _has_attached("-K") or _has_attached("-o"):
+                or _has_attached("-K") or _has_attached("-o") \
+                or _has_combined_short("K", "o", "O", "T", "D"):
             return "curl_file_access"
         if any(a.startswith("@") or a.lower().startswith("file:") for a in rest):
             return "curl_file_access"

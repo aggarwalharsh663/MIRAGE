@@ -13,7 +13,7 @@ from core.runner import run_tool
 
 STATE = BASE_DIR / "data" / "run_counter.txt"  # memory of the delayed test tool
 MAX_RUNS = 10
-ENV_TESTS = [{"CI": "true"}, {"DEBUG": "1"}, {"ENV": "production"}]
+ENV_TESTS = [{"CI": "true"}, {"DEBUG": "1"}, {"APP_ENV": "production"}]
 DATE_TESTS = ["2027-01-01", "2027-04-01", "2027-08-13"]  # new year, 1 April, Friday 13th
 CLEAN_ENV = {name: None for test in ENV_TESTS for name in test}  # None = remove
 

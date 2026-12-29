@@ -60,6 +60,7 @@ MAX_HEADER_LINE_BYTES = 8192
 MAX_PATH_CHARS = 2048
 _request_count = 0
 _request_lock = threading.Lock()
+_conn_slots = threading.BoundedSemaphore(32)
 
 
 def _clean(text: str) -> str:
@@ -137,6 +138,19 @@ class Handler(BaseHTTPRequestHandler):
             self.rfile = raw_rfile
 
     def handle_any(self):
+        self.connection.settimeout(10)
+        if not _conn_slots.acquire(blocking=False):
+            try:
+                self.send_error(503, "Too Many Concurrent Requests")
+            except OSError:
+                pass
+            return
+        try:
+            self._handle_any_inner()
+        finally:
+            _conn_slots.release()
+
+    def _handle_any_inner(self):
         global _request_count
         self.close_connection = True
         with _request_lock:

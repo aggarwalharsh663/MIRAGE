@@ -64,12 +64,22 @@ def timeline_rows(events):
 def _is_loopback_host(host):
     if not host or not isinstance(host, str):
         return False
-    host = host.strip().strip("[]").lower()
-    if host in ("localhost",):
+    host = host.strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        if end == -1:
+            return False
+        rest = host[end + 1:]
+        if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+            return False
+        host = host[1:end]
+    elif host.count(":") == 1:
+        name, port = host.rsplit(":", 1)
+        if not port.isdigit():
+            return False
+        host = name
+    if host == "localhost":
         return True
-    # Host header form host:port (but not bare IPv6).
-    if host.count(":") == 1:
-        host = host.rsplit(":", 1)[0].strip("[]")
     try:
         addr = ipaddress.ip_address(host)
     except ValueError:
@@ -426,8 +436,28 @@ with tab_monitor:
             # execution as uploading it: same explicit consent, bound to the
             # exact current tool.py+manifest bytes.
             picked_mine = st.checkbox(_consent_label, key=f"picked-consent-{tool_dir}")
-            consent_fingerprint = _tool_fingerprint(tool_dir)
-            upload_consent = bool(picked_mine and consent_fingerprint)
+            fp_key = f"picked-consent-fp-{tool_dir}"
+            current_fp = _tool_fingerprint(tool_dir)
+            if not picked_mine:
+                st.session_state.pop(fp_key, None)
+                consent_fingerprint = None
+                upload_consent = False
+            elif current_fp is None:
+                st.session_state.pop(fp_key, None)
+                consent_fingerprint = None
+                upload_consent = False
+            elif fp_key not in st.session_state:
+                st.session_state[fp_key] = current_fp
+                consent_fingerprint = current_fp
+                upload_consent = True
+            elif st.session_state[fp_key] != current_fp:
+                st.session_state.pop(fp_key, None)
+                consent_fingerprint = None
+                upload_consent = False
+                st.warning("Uploaded tool changed on disk; uncheck and re-check consent to authorize the new contents.")
+            else:
+                consent_fingerprint = current_fp
+                upload_consent = True
             if not upload_consent:
                 st.warning("Uploaded tools need the consent checkbox above before Run/Block/Hunt.")
     else:

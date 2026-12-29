@@ -281,10 +281,30 @@ def build_report(tool_dir, grants, events, needed=None, exit_code=0, run_result=
 
 def audit_tool(tool_dir, grants, mode="local", run_index=0, needed=None, untrusted=None, allow_local=False):
     """Run the tool with these grants, read its events, return (RunResult, AccessReport)."""
+    import os
+    import stat
+    from pathlib import Path
     from mirage.sandbox import run_tool
     result = run_tool(tool_dir, run_index, grants, mode=mode, untrusted=untrusted, allow_local=allow_local)
-    with open(result["events_path"], encoding="utf-8") as f:
-        events = [json.loads(line) for line in f if line.strip()]
+    events_path = result.get("events_path") if isinstance(result, dict) else None
+    if not events_path or not isinstance(events_path, (str, Path)):
+        raise ValueError("missing or invalid events_path in run result")
+    ep = Path(events_path)
+    st = os.lstat(ep)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError("events_path must be a regular non-symlink file")
+    if st.st_size > 32 * 1024 * 1024:
+        raise ValueError("events_path exceeds maximum allowed size")
+    events = []
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(ep), flags)
+    try:
+        with os.fdopen(fd, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    events.append(json.loads(line))
+    except Exception:
+        raise
     return result, build_report(tool_dir, grants, events, needed, exit_code=result["exit_code"], run_result=result)
 
 

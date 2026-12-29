@@ -301,6 +301,14 @@ def _fingerprint_inner(value, hasher, state, depth=0, attr_names=frozenset(), fu
         _fp_feed(hasher, b"class",
                  f"{id(value)}:{value.__module__}.{value.__qualname__}".encode())
         _fingerprint(tuple(id(b) for b in value.__bases__), hasher, state, depth + 1)
+        cls_dict = value.__dict__
+        for attr_name in sorted(cls_dict):
+            if attr_name in ("__weakref__", "__dict__", "__doc__"):
+                continue
+            attr_val = cls_dict[attr_name]
+            _fp_feed(hasher, b"class-attr", f"{attr_name}:{id(attr_val)}".encode())
+            if type(attr_val) is types.FunctionType:
+                _fingerprint(attr_val.__code__, hasher, state, depth + 1)
     elif t.__name__ == "Pattern" and t.__module__ == "re":
         _fp_feed(hasher, b"regex", f"{value.pattern!r}:{value.flags}".encode())
     elif isinstance(value, os.PathLike):
@@ -490,6 +498,9 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                     if type(method) is types.FunctionType:
                         _fp_feed(hasher, b"patch-method", method_name.encode())
                         _fingerprint(method.__code__, hasher, state)
+                    elif method is not None:
+                        _fp_feed(hasher, b"patch-method-obj",
+                                 f"{method_name}:{id(method)}".encode())
             for _emit_attr in ("_emit", "_write_emit", "_real", "_verify"):
                 if hasattr(expected, _emit_attr):
                     _fp_feed(hasher, b"patch-attr",
@@ -989,15 +1000,18 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                 sid = getattr(_spawn_ctx, "spawn_id", None)
                 if sid:
                     spawn_extra["spawn_id"] = sid
-            # CPython 3.14 on Windows emits a sentinel _winapi.CreateProcess(None, '\x01', None)
-            # inside an already-authorized subprocess.Popen call. Skip only that exact sentinel
-            # when a wrapped spawn_id is active; direct calls and real command lines stay enforced.
+            # CPython on Windows emits a sentinel _winapi.CreateProcess(None, '<ctrl>', None)
+            # (e.g. '\x01' on 3.14, '\x02' on 3.12) inside an already-authorized subprocess.Popen
+            # call. Skip only that exact single-control-char sentinel when a wrapped spawn_id is
+            # active; direct calls and real command lines stay enforced.
             if (
                 event == "_winapi.CreateProcess"
                 and sid
                 and len(args) >= 2
                 and args[0] is None
-                and args[1] == "\x01"
+                and isinstance(args[1], str)
+                and len(args[1]) == 1
+                and ord(args[1]) < 32
             ):
                 return
             write("process_create", _format_process_event_fn(event, args), **spawn_extra)

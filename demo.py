@@ -65,7 +65,9 @@ def main():
         else:
             print("Card: pick json_prettifier > Run x5 > Block and rerun > Hunt. Ctrl+C stops.")
             procs.append(subprocess.Popen([sys.executable, "-m", "streamlit", "run",
-                                           "dashboard/app.py", "--server.port", str(opts.port)], cwd=BASE))
+                                           "dashboard/app.py",
+                                           "--server.address", "127.0.0.1",
+                                           "--server.port", str(opts.port)], cwd=BASE))
             procs[-1].wait()
     except KeyboardInterrupt:
         pass
