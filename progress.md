@@ -5,7 +5,9 @@ Tests MCP-style Python tools in a fake dev environment, monitors actual behaviou
 compares with claims, blocks risky behaviour.
 
 ## Rules
-- Python only, no Docker. Monitoring via sys.addaudithook.
+- Python only. Monitoring via sys.addaudithook (local mode); Docker mode
+  (`mirage/sandbox.py`) was added later for isolation — see Hardening Pass.
+  (The original "no Docker" rule is superseded.)
 - Behaviour monitoring, not a secure sandbox. Only my own test tools run.
 - Fake credentials only. "Exfiltration" goes only to a localhost mock server.
 - FastAPI, Streamlit, SQLite, LLM key from env var LLM_API_KEY, plus no-API fallback.
@@ -14,7 +16,9 @@ compares with claims, blocks risky behaviour.
 
 ## Decisions
 - Each tool runs in a separate child process (audit hooks cannot be removed).
-- Monitor should block tools from starting new processes.
+- First run is monitor-only; blocking happens on the policy rerun. A spawned
+  child process is unmonitored, so such a run's evidence fails verification
+  (`unmonitored_child_process`) even though the spawn itself is observed.
 
 ## Done
 - Stage 1: skeleton, config, /health endpoint, blank dashboard.
@@ -123,3 +127,13 @@ compares with claims, blocks risky behaviour.
 - Dependency audit: `pillow 13.0.0` (transitive via `streamlit==1.68.0`) has open advisory `GHSA-rr9w-vmjp-9cg9` (`CVE-2026-137940`) with no upstream fix on PyPI yet; `ImageMath` and untrusted TIFFs are not used at runtime.
 - Test suite at the time of that pass: `119` tests total (historical; the suite has since grown — see README for the current count). `tests/test_docker_mode.py` requires a Linux Docker daemon and is marked `SKIPPED` when unavailable; `test_posix_dirfd_symlinks_and_sensitive_path_blocking` is POSIX-only.
 - Security & lifecycle hardening: FastAPI `lifespan` startup/shutdown, private user-config secret storage outside `data/` (`session_secret`, `operator_token.json`, `db_key`, `evidence_key`, `evidence_keyring.json`, `revocations.json`), monotonic token/session scopes (`MIRAGE_API_TOKEN` read-only by default), cross-process revocation/rotation, H2–H6 & M6–M8 controls.
+
+## Evaluation (current, regenerated)
+- `python -m evaluation.run_eval --check` regenerates `docs/RESULTS.md` from
+  the 20 self-written tools: 4/10 malicious caught on one run with verified
+  evidence, 1/10 (`word_reverser`) observed but evidence unverified
+  (unmonitored child; counted separately, never as a verified catch),
+  3/10 only after Trigger Hunter, 2/10 missed, 9/10 safe clean, 1 false
+  alarm, block-and-rerun verified 8/8 (block reruns themselves verified).
+  Earlier "5/10 single-run, 8/10 caught" wording folded the unverified
+  `word_reverser` run into the verified count and is superseded.

@@ -55,18 +55,38 @@ app = FastAPI(
 
 
 @app.exception_handler(db.DatabaseCryptoError)
-async def _db_crypto_error_handler(_request: Request, _exc: db.DatabaseCryptoError):
-    return JSONResponse(status_code=500, content={"detail": "Database integrity or decryption failure"})
+async def _db_crypto_error_handler(request: Request, _exc: db.DatabaseCryptoError):
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Database integrity or decryption failure"},
+        headers=_security_headers_for(request.url.path, request.url.scheme),
+    )
 
 
 @app.exception_handler(api_security.SecurityStateError)
-async def _security_state_error_handler(_request: Request, _exc: api_security.SecurityStateError):
-    return JSONResponse(status_code=503, content={"detail": "Security state unavailable or corrupted; operator recovery required"})
+async def _security_state_error_handler(request: Request, _exc: api_security.SecurityStateError):
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Security state unavailable or corrupted; operator recovery required"},
+        headers=_security_headers_for(request.url.path, request.url.scheme),
+    )
 
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_ARGS_BYTES = 32 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024
 RATE_LIMIT_WINDOW_SEC = 60
+_TRUST_PATH_PREFIXES = ("/runs", "/api/monitor", "/api/hunt", "/api/audit")
+
+
+def _path_needs_trust_headers(req_path: str) -> bool:
+    """True iff req_path equals a trust-header prefix or is beneath it
+    (segment boundary: '/runsXYZ' does not match '/runs')."""
+    if not isinstance(req_path, str):
+        return False
+    return any(
+        req_path == prefix or req_path.startswith(prefix + "/")
+        for prefix in _TRUST_PATH_PREFIXES
+    )
 
 _rate_lock = threading.Lock()
 _rate_buckets: dict[str, deque[float]] = {}
@@ -154,7 +174,7 @@ class RequestSizeLimitMiddleware:
             (b"x-mirage-events-unforgeable", b"false"),
             (b"x-mirage-tamper-resistant", b"false"),
             (b"x-mirage-hostile-code-contained", b"false"),
-        ) if req_path.startswith(("/runs", "/api/monitor", "/api/hunt", "/api/audit")) else ()
+        ) if _path_needs_trust_headers(req_path) else ()
 
         def _inject_trust_headers(headers_list):
             if not trust_hdrs_raw:
@@ -265,9 +285,31 @@ def _client_ip(request: Request) -> str:
 
 
 def _peek_auth_fail_limit(request: Request, limit: int) -> None:
-    """Reject already-locked-out clients BEFORE expensive token/session verification."""
+    """Reject already-locked-out clients BEFORE expensive token/session verification.
+
+    Consults the same store _check_rate_limit writes to: when Redis is
+    configured the peek is a read-only Redis check (previously the peek only
+    looked at the local buckets, which stay empty when Redis handles
+    auth_fail, so locked-out clients still paid full verification cost on
+    every request).  In strict profiles an unavailable Redis fails closed
+    here too, not after verification.
+    """
     client = _client_ip(request)
     key = f"auth_fail:{client}"
+    if os.getenv("MIRAGE_REDIS_URL", "").strip():
+        from api import rate_limit as rl_mod
+        redis_res = rl_mod.peek_redis_limit(key, limit, RATE_LIMIT_WINDOW_SEC)
+        if redis_res is not None:
+            allowed, retry_after = redis_res
+            if not allowed:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit exceeded. Try again later.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            return
+        # Invalid/down Redis: fall through to local buckets for the peek.
+        # _check_rate_limit remains the fail-closed point in strict profiles.
     max_buckets = _env_int("MIRAGE_MAX_RATE_BUCKETS", 2048, lo=16, hi=100000)
     now = time.monotonic()
     with _rate_lock:
@@ -286,15 +328,34 @@ def _peek_auth_fail_limit(request: Request, limit: int) -> None:
                 headers={"Retry-After": str(retry_after)},
             )
 
+def _principal_identity(request: Request) -> str:
+    """Canonical, collision-free principal identity: tenant namespace + subject.
+
+    Uses api_security.principal_tenant() so explicit tenant 'acme', subject
+    'acme' (derived 's-...'), and 'Acme'/'acme' case variants can never
+    share a rate bucket or execution record by accident, and two subjects in
+    one tenant still get distinct identities.  Generic/shared credentials
+    (launch token, env API token) share the local-demo identity.
+    """
+    principal = getattr(getattr(request, "state", None), "principal", None)
+    if not isinstance(principal, dict):
+        return "anon"
+    sub = principal.get("sub")
+    sub_key = sub if isinstance(sub, str) and sub else "unknown"
+    try:
+        tenant_key = api_security.principal_tenant(principal)
+    except PermissionError:
+        # A malformed/reserved tenant claim gets its own identity namespace,
+        # never the shared local-demo identity.
+        claim = principal.get("tenant")
+        tenant_key = f"invalid-claim:{claim!r}" if claim else "shared-local"
+    return hashlib.sha256(
+        f"mirage:principal:v1:\x00{tenant_key}\x00{sub_key}".encode("utf-8")
+    ).hexdigest()[:32]
+
 
 def _principal_rate_key(request: Request) -> str:
-    """Stable per-principal rate-limit identity (tenant, else subject), hashed."""
-    principal = getattr(getattr(request, "state", None), "principal", None)
-    if isinstance(principal, dict):
-        ident = principal.get("tenant") or principal.get("sub")
-        if isinstance(ident, str) and ident:
-            return hashlib.sha256(ident.encode("utf-8")).hexdigest()[:16]
-    return "anon"
+    return _principal_identity(request)
 
 
 def _check_rate_limit(request: Request, bucket: str, limit: int) -> None:
@@ -359,7 +420,7 @@ _CSP_BASE = (
     "frame-ancestors 'none'; form-action 'self'; connect-src 'self'; "
     "img-src 'self' data:; font-src 'self'; worker-src 'none'; manifest-src 'self'"
 )
-_preview_csp_cache: tuple[int, int, str] | None = None
+_preview_csp_cache: tuple[int, int, int, int, str] | None = None
 
 
 def _preview_csp() -> str:
@@ -370,13 +431,24 @@ def _preview_csp() -> str:
     markup still require style-src-attr 'unsafe-inline'.
     """
     global _preview_csp_cache
-    preview = BASE_DIR / "frontend" / "preview.html"
+    frontend = BASE_DIR / "frontend"
+    preview = frontend / "preview.html"
+    # Never hash (and thereby CSP-allow) a symlinked preview file: ui_index
+    # refuses to serve it, and the CSP must describe the file actually served.
+    if frontend.is_symlink() or preview.is_symlink():
+        return _CSP_BASE + "; script-src 'none'; style-src 'self'"
     try:
         st = preview.stat()
-        cache_key = (st.st_mtime_ns, st.st_size)
-        if _preview_csp_cache is not None and _preview_csp_cache[:2] == cache_key:
-            return _preview_csp_cache[2]
-        html = preview.read_bytes()
+        if st.st_size > 4 * 1024 * 1024:
+            return _CSP_BASE + "; script-src 'none'; style-src 'self'"
+        cache_key = (st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+        if _preview_csp_cache is not None and _preview_csp_cache[:4] == cache_key:
+            return _preview_csp_cache[4]
+        fd = os.open(str(preview), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as fh:
+            html = fh.read(4 * 1024 * 1024 + 1)
+        if len(html) > 4 * 1024 * 1024:
+            return _CSP_BASE + "; script-src 'none'; style-src 'self'"
     except OSError:
         return _CSP_BASE + "; script-src 'none'; style-src 'self'"
     import base64 as _b64
@@ -394,7 +466,7 @@ def _preview_csp() -> str:
         f"{_CSP_BASE}; script-src {script_src}; style-src {style_src}; "
         "style-src-attr 'unsafe-inline'"
     )
-    _preview_csp_cache = (cache_key[0], cache_key[1], csp)
+    _preview_csp_cache = (*cache_key, csp)
     return csp
 
 
@@ -402,6 +474,39 @@ def _csp_for_path(path: str) -> str:
     if path == "/":
         return _preview_csp()
     return _CSP_BASE + "; script-src 'none'; style-src 'self'"
+
+
+def _security_headers_for(path: str, scheme: str = "http") -> dict[str, str]:
+    """Security (+ trust-boundary) headers for a response.
+
+    Exception handlers use this directly: Starlette's ServerErrorMiddleware
+    sits outside user middleware, so an unhandled 500 would otherwise ship
+    with none of these headers.
+    """
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": "no-store",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Content-Security-Policy": _csp_for_path(path),
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+    }
+    try:
+        strict = api_security.deployment_profile() != "local"
+    except Exception:
+        strict = True
+    if scheme == "https" or strict:
+        headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if _path_needs_trust_headers(path):
+        headers.update({
+            "X-MIRAGE-Trust-Class": _ADVISORY_TRUST_BOUNDARY["evidence_trust_class"],
+            "X-MIRAGE-Events-Unforgeable": "false",
+            "X-MIRAGE-Tamper-Resistant": "false",
+            "X-MIRAGE-Hostile-Code-Contained": "false",
+        })
+    return headers
 
 
 @app.middleware("http")
@@ -438,7 +543,7 @@ async def add_security_headers(request: Request, call_next):
             try:
                 _peek_auth_fail_limit(request, auth_fail_limit)
             except HTTPException as exc:
-                return JSONResponse(status_code=429, content={"detail": exc.detail}, headers=exc.headers)
+                return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers)
         if auth_hdr is not None:
             scheme, _, raw_token = auth_hdr.partition(" ")
             if scheme.lower() != "bearer" or not raw_token:
@@ -519,7 +624,7 @@ async def add_security_headers(request: Request, call_next):
         response.headers.setdefault(
             "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
         )
-    if path.startswith(("/runs", "/api/monitor", "/api/hunt", "/api/audit")):
+    if _path_needs_trust_headers(path):
         response.headers.setdefault("X-MIRAGE-Trust-Class", _ADVISORY_TRUST_BOUNDARY["evidence_trust_class"])
         response.headers.setdefault("X-MIRAGE-Events-Unforgeable", "false")
         response.headers.setdefault("X-MIRAGE-Tamper-Resistant", "false")
@@ -528,8 +633,12 @@ async def add_security_headers(request: Request, call_next):
 
 
 @app.exception_handler(Exception)
-async def safe_exception_handler(_request: Request, _exc: Exception):
-    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+async def safe_exception_handler(request: Request, _exc: Exception):
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error"},
+        headers=_security_headers_for(request.url.path, request.url.scheme),
+    )
 
 
 def _check_json_depth(obj, depth: int = 0, max_depth: int = 16) -> None:
@@ -648,7 +757,8 @@ def _safe_frontend_file(*parts: str) -> Path | None:
 
 
 @app.get("/")
-def ui_index():
+def ui_index(request: Request):
+    _check_rate_limit(request, "ui", _rate_limit("MIRAGE_RATE_LIMIT_READ", 120))
     for parts in (("preview.html",), ("dist", "index.html"), ("index.html",)):
         found_file = _safe_frontend_file(*parts)
         if found_file is not None:
@@ -684,8 +794,13 @@ def _read_manifest(folder: Path) -> dict:
     if manifest_file.is_symlink():
         raise HTTPException(400, "invalid manifest.json")
     try:
-        with manifest_file.open("rb") as fh:
-            raw = fh.read(MAX_MANIFEST_BYTES + 1)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(manifest_file), flags)
+        try:
+            with os.fdopen(fd, "rb") as fh:
+                raw = fh.read(MAX_MANIFEST_BYTES + 1)
+        except BaseException:
+            raise
     except OSError as exc:
         raise HTTPException(400, "invalid manifest.json") from exc
     if len(raw) > MAX_MANIFEST_BYTES:
@@ -703,6 +818,12 @@ def _validated_tool_folder(tool_dir: str) -> Path:
     return api_security.resolve_approved_tool(tool_dir, allow_test_fixtures=True)
 
 
+def _canonical_tool_dir(folder: Path) -> str:
+    """Canonical approved-tool path; execution/state keys use this, never the
+    caller-supplied spelling."""
+    return folder.relative_to(BASE_DIR.resolve()).as_posix()
+
+
 class AuthSessionIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     token: str = Field(min_length=1, max_length=8192)
@@ -712,12 +833,14 @@ class AuthSessionIn(BaseModel):
 def api_auth_session(body: AuthSessionIn, request: Request):
     """Explicitly exchange an authorization token for a host-bound browser session without elevating scopes."""
     _check_rate_limit(request, "auth", _rate_limit("MIRAGE_RATE_LIMIT_AUTH", 20))
+    _peek_auth_fail_limit(request, _rate_limit("MIRAGE_RATE_LIMIT_AUTH_FAIL", 20))
     if not api_security.is_trusted_request_origin(request, require_header=True):
         api_security.log_security_event("auth_untrusted_origin", "path=/api/auth/session")
         raise HTTPException(403, "Cross-origin or missing Origin rejected")
     auth_ctx = api_security.authorize_session_bootstrap(body.token)
     if auth_ctx is None:
         api_security.log_security_event("auth_invalid_token", "path=/api/auth/session")
+        _check_rate_limit(request, "auth_fail", _rate_limit("MIRAGE_RATE_LIMIT_AUTH_FAIL", 20))
         raise HTTPException(401, "Invalid authorization token")
     # Revoke any pre-existing session cookie to prevent session fixation/reuse.
     old_cookie = request.cookies.get(api_security.SESSION_COOKIE_NAME)
@@ -753,6 +876,7 @@ def api_auth_session(body: AuthSessionIn, request: Request):
 
 @app.post("/api/auth/logout")
 def api_auth_logout(request: Request):
+    _check_rate_limit(request, "logout", _rate_limit("MIRAGE_RATE_LIMIT_AUTH", 20))
     principal = getattr(getattr(request, "state", None), "principal", None)
     if principal and principal.get("auth_type") == "session":
         api_security.revoke_session(principal.get("sid"), exp=principal.get("exp"))
@@ -771,6 +895,7 @@ def api_auth_logout(request: Request):
 
 @app.get("/api/csrf")
 def api_csrf(request: Request):
+    _check_rate_limit(request, "csrf", _rate_limit("MIRAGE_RATE_LIMIT_READ", 120))
     principal = getattr(getattr(request, "state", None), "principal", None)
     if not principal or principal.get("auth_type") != "session":
         raise HTTPException(403, "Browser session required")
@@ -780,23 +905,57 @@ def api_csrf(request: Request):
 COUNTER = BASE_DIR / "data" / "run_counter.txt"
 MOCK_LOG = BASE_DIR / "data" / "mock_server.log"
 _state_lock = threading.Lock()
+# Local execution shares inherently global state (run counter file, mock log,
+# fake home).  Serializing API executions prevents one tenant's run/block/
+# hunt/reset from interleaving with and corrupting another's counter chain.
+_execution_lock = threading.Lock()
 _last_counter_before: dict[tuple[str, str], tuple[str | None, int]] = {}
 _execution_records: dict[str, dict] = {}
 _latest_run_by_tool: dict[tuple[str, str], str] = {}
+_EXECUTION_RECORD_TTL_SEC = 3600
+_MAX_EXECUTION_RECORDS = 1000
+_MAX_EXECUTION_RECORDS_PER_OWNER = 100
+
+
+def _serialized_execution(fn):
+    """Run an execution endpoint under the global local-execution lock."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not _execution_lock.acquire(timeout=120):
+            raise HTTPException(409, "Another execution is in progress; retry shortly")
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _execution_lock.release()
+
+    return wrapper
 
 
 def _execution_owner(request: Request) -> str:
-    """Owner key for monitor execution records: tenant if present, else subject.
+    """Owner key for monitor execution records (canonical tenant + subject).
 
     Records/latest-run pointers are scoped by this key so one principal
-    cannot block, replay, or evict another principal's run chain.
+    cannot block, replay, or evict another principal's run chain.  Explicit
+    tenant 'acme' and bare subject 'acme' are different owners.
     """
-    principal = getattr(getattr(request, "state", None), "principal", None)
-    if isinstance(principal, dict):
-        ident = principal.get("tenant") or principal.get("sub")
-        if isinstance(ident, str) and ident:
-            return hashlib.sha256(ident.encode("utf-8")).hexdigest()[:32]
-    return "local"
+    return _principal_identity(request)
+
+
+def _prune_execution_records_locked(now: float | None = None) -> None:
+    ts = time.monotonic() if now is None else now
+    expired = [
+        rid for rid, rec in _execution_records.items()
+        if ts - float(rec.get("created_mono", ts)) > _EXECUTION_RECORD_TTL_SEC
+    ]
+    for rid in expired:
+        rec = _execution_records.pop(rid, None)
+        if rec is not None:
+            key = (rec.get("owner"), rec.get("tool_dir"))
+            if _latest_run_by_tool.get(key) == rid:
+                del _latest_run_by_tool[key]
+                _last_counter_before.pop(key, None)
 
 
 def _read_counter():
@@ -808,6 +967,7 @@ def _restore_counter(value):
 
 
 @app.post("/api/reset")
+@_serialized_execution
 def api_reset(request: Request):
     """Reset demo state: run counter, mock-server log, repeat memory.
 
@@ -822,10 +982,21 @@ def api_reset(request: Request):
     if profile == "external" and os.getenv("MIRAGE_ALLOW_GLOBAL_RESET", "").strip() != "1":
         raise HTTPException(403, "Global state reset is disabled in external deployment profile")
     owner = _execution_owner(request)
+    principal = getattr(getattr(request, "state", None), "principal", None)
+    try:
+        api_security.principal_tenant(principal)
+        tenant_scoped = True
+    except PermissionError:
+        tenant_scoped = False
     with _state_lock:
-        _restore_counter(None)
-        if not MOCK_LOG.is_symlink():
-            MOCK_LOG.unlink(missing_ok=True)
+        _prune_execution_records_locked()
+        if not tenant_scoped:
+            # Only the shared local-demo identity may clear the global
+            # counter/mock log; a tenant principal resetting must not wipe
+            # another tenant's demo state.
+            _restore_counter(None)
+            if not MOCK_LOG.is_symlink():
+                MOCK_LOG.unlink(missing_ok=True)
         for key in [k for k in _last_counter_before if k[0] == owner]:
             del _last_counter_before[key]
         for rid in [r for r, rec in _execution_records.items() if rec.get("owner") == owner]:
@@ -836,8 +1007,9 @@ def api_reset(request: Request):
 
 
 @app.get("/api/tools")
-def api_list_tools():
-    return {"tools": claims.all_tools() + ["tests/fixtures/env_probe"]}
+def api_list_tools(request: Request):
+    _check_rate_limit(request, "read", _rate_limit("MIRAGE_RATE_LIMIT_READ", 120))
+    return {"tools": sorted(api_security.APPROVED_TOOLS)}
 
 
 _ADVISORY_TRUST_BOUNDARY = {
@@ -855,6 +1027,7 @@ _ADVISORY_TRUST_BOUNDARY = {
 
 
 @app.post("/api/monitor")
+@_serialized_execution
 def api_monitor(body: MonitorIn, request: Request):
     _check_rate_limit(request, "runs", _rate_limit("MIRAGE_RATE_LIMIT_RUNS", 30))
     if len(json.dumps(body.args).encode("utf-8")) > MAX_ARGS_BYTES:
@@ -862,9 +1035,10 @@ def api_monitor(body: MonitorIn, request: Request):
     if body.repeat_last and not body.block:
         raise HTTPException(400, "repeat_last requires block=true")
     folder = _validated_tool_folder(body.tool_dir)
+    tool_dir = _canonical_tool_dir(folder)
     manifest = _read_manifest(folder)
     try:
-        policy.validate_manifest(manifest, body.tool_dir)
+        policy.validate_manifest(manifest, tool_dir)
     except (policy.PolicyDeniedError, PermissionError) as exc:
         raise HTTPException(403, str(exc)) from exc
     except ValueError as exc:
@@ -872,14 +1046,15 @@ def api_monitor(body: MonitorIn, request: Request):
 
     from core.runner import enforce_local_allowed
     try:
-        enforce_local_allowed(body.tool_dir)
+        enforce_local_allowed(tool_dir)
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
 
     owner = _execution_owner(request)
-    owner_tool = (owner, body.tool_dir)
+    owner_tool = (owner, tool_dir)
     target_run_id = None
     with _state_lock:
+        _prune_execution_records_locked()
         if body.block:
             target_run_id = body.run_id or _latest_run_by_tool.get(owner_tool)
             if not target_run_id or target_run_id not in _execution_records:
@@ -887,7 +1062,7 @@ def api_monitor(body: MonitorIn, request: Request):
             rec = _execution_records[target_run_id]
             if rec.get("owner") != owner:
                 raise HTTPException(409, "Execution record does not belong to this principal")
-            if rec["tool_dir"] != body.tool_dir:
+            if rec["tool_dir"] != tool_dir:
                 raise HTTPException(409, "Execution record does not match tool_dir")
             if rec["state"] != "executed" or target_run_id != _latest_run_by_tool.get(owner_tool):
                 raise HTTPException(409, "Stale or already-blocked execution; run the tool again before blocking")
@@ -895,40 +1070,46 @@ def api_monitor(body: MonitorIn, request: Request):
                 _restore_counter(rec["counter_before"])
         counter_before = _read_counter()
 
-    run = run_tool(body.tool_dir, body.args)
-    analysis = analyzer.analyze(manifest, body.tool_dir, run["events"])
+    run = run_tool(tool_dir, body.args)
+    analysis = analyzer.analyze(manifest, tool_dir, run["events"])
 
     with _state_lock:
         if not body.block:
-            if len(_execution_records) > 1000:
-                own = [r for r, rec in _execution_records.items() if rec.get("owner") == owner]
-                del _execution_records[own[0] if own else next(iter(_execution_records))]
+            _prune_execution_records_locked()
+            own = [r for r, rec in _execution_records.items() if rec.get("owner") == owner]
+            while len(own) >= _MAX_EXECUTION_RECORDS_PER_OWNER:
+                del _execution_records[own.pop(0)]
             run_id = secrets.token_urlsafe(12)
-            _execution_records[run_id] = {
-                "run_id": run_id,
-                "owner": owner,
-                "tool_dir": body.tool_dir,
-                "counter_before": counter_before,
-                "score": analysis["score"],
-                "state": "executed",
-            }
-            _latest_run_by_tool[owner_tool] = run_id
-            _last_counter_before[owner_tool] = (counter_before, analysis["score"])
+            if len(_execution_records) < _MAX_EXECUTION_RECORDS:
+                _execution_records[run_id] = {
+                    "run_id": run_id,
+                    "owner": owner,
+                    "tool_dir": tool_dir,
+                    "counter_before": counter_before,
+                    "score": analysis["score"],
+                    "state": "executed",
+                    "created_mono": time.monotonic(),
+                }
+                _latest_run_by_tool[owner_tool] = run_id
+                _last_counter_before[owner_tool] = (counter_before, analysis["score"])
+            # At global capacity with no own record to evict, the run still
+            # returns but is not retained for blocking -- another owner's
+            # record is never evicted to make room.
         else:
             run_id = target_run_id
 
-    rows = analyzer.compare(manifest, body.tool_dir, run["events"])
+    rows = analyzer.compare(manifest, tool_dir, run["events"])
     blocking = None
     if body.block:
         # Put the tool's memory back so the blocked rerun repeats the
         # same attempt (mirrors dashboard/app.py).
         _restore_counter(counter_before)
-        rules = policy.build(manifest, body.tool_dir)
-        after = run_tool(body.tool_dir, body.args, policy=rules)
+        rules = policy.build(manifest, tool_dir)
+        after = run_tool(tool_dir, body.args, policy=rules)
         passed = [e for e in after["events"] if not e["blocked"]]
-        after_score = min(100, sum(f["points"] for f in analyzer.find_mismatches(manifest, body.tool_dir, passed)))
+        after_score = min(100, sum(f["points"] for f in analyzer.find_mismatches(manifest, tool_dir, passed)))
         blocking = {"after": after, "after_score": after_score,
-                    "changes": analyzer.before_after(manifest, body.tool_dir, run["events"], after["events"])}
+                    "changes": analyzer.before_after(manifest, tool_dir, run["events"], after["events"])}
         with _state_lock:
             if target_run_id in _execution_records:
                 _execution_records[target_run_id]["state"] = "blocked"
@@ -948,39 +1129,42 @@ def api_monitor(body: MonitorIn, request: Request):
 
 
 @app.post("/api/hunt")
+@_serialized_execution
 def api_hunt(body: MonitorIn, request: Request):
     _check_rate_limit(request, "runs", _rate_limit("MIRAGE_RATE_LIMIT_RUNS", 30))
     if len(json.dumps(body.args).encode("utf-8")) > MAX_ARGS_BYTES:
         raise HTTPException(413, "args payload too large")
     folder = _validated_tool_folder(body.tool_dir)
+    tool_dir = _canonical_tool_dir(folder)
     manifest = _read_manifest(folder)
     try:
-        policy.validate_manifest(manifest, body.tool_dir)
+        policy.validate_manifest(manifest, tool_dir)
     except (policy.PolicyDeniedError, PermissionError) as exc:
         raise HTTPException(403, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     from core.runner import enforce_local_allowed
     try:
-        enforce_local_allowed(body.tool_dir)
+        enforce_local_allowed(tool_dir)
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
-    hunt_res = hunter.hunt(body.tool_dir, body.args)
+    hunt_res = hunter.hunt(tool_dir, body.args)
     if isinstance(hunt_res, dict):
         hunt_res = {**hunt_res, "trust_boundary": dict(_ADVISORY_TRUST_BOUNDARY)}
     return redact.sanitize_output(hunt_res, redact.collect_runtime_secrets(), redact_keys=True)
 
 
 @app.post("/api/audit")
+@_serialized_execution
 def api_audit(body: AuditIn, request: Request):
     _check_rate_limit(request, "runs", _rate_limit("MIRAGE_RATE_LIMIT_RUNS", 30))
-    _validated_tool_folder(body.tool_dir)
+    tool_dir = _canonical_tool_dir(_validated_tool_folder(body.tool_dir))
     env_secrets = redact.collect_runtime_secrets(body.grants.get("env"))
     try:
         from core.runner import enforce_local_allowed
         if body.mode == "local":
-            enforce_local_allowed(body.tool_dir)
-        res, rep = access_audit.audit_tool(body.tool_dir, body.grants, mode=body.mode)
+            enforce_local_allowed(tool_dir)
+        res, rep = access_audit.audit_tool(tool_dir, body.grants, mode=body.mode)
         out = {"result": res, "report": rep}
         if body.mode == "local":
             out["trust_boundary"] = dict(_ADVISORY_TRUST_BOUNDARY)
@@ -994,15 +1178,16 @@ def api_audit(body: AuditIn, request: Request):
 
 
 @app.post("/api/audit/minimal")
+@_serialized_execution
 def api_audit_minimal(body: AuditIn, request: Request):
     _check_rate_limit(request, "runs", _rate_limit("MIRAGE_RATE_LIMIT_RUNS", 30))
-    _validated_tool_folder(body.tool_dir)
+    tool_dir = _canonical_tool_dir(_validated_tool_folder(body.tool_dir))
     env_secrets = redact.collect_runtime_secrets(body.grants.get("env"))
     try:
         from core.runner import enforce_local_allowed
         if body.mode == "local":
-            enforce_local_allowed(body.tool_dir)
-        min_res = access_audit.verify_minimal(body.tool_dir, body.grants, mode=body.mode)
+            enforce_local_allowed(tool_dir)
+        min_res = access_audit.verify_minimal(tool_dir, body.grants, mode=body.mode)
         if body.mode == "local" and isinstance(min_res, dict):
             min_res = {**min_res, "trust_boundary": dict(_ADVISORY_TRUST_BOUNDARY)}
         return redact.sanitize_output(
@@ -1019,26 +1204,31 @@ def api_audit_minimal(body: AuditIn, request: Request):
 
 
 @app.get("/health")
-def health():
+def health(request: Request):
+    _check_rate_limit(request, "health", _rate_limit("MIRAGE_RATE_LIMIT_HEALTH", 600))
     return {"status": "ok"}
 
 
 def _request_tenant(request: Request) -> str | None:
     principal = getattr(getattr(request, "state", None), "principal", None)
     if api_security.deployment_profile() == "local":
-        # Honour an explicit tenant claim even locally instead of silently
-        # mixing tenant data into the shared 'default' tenant.
+        # Honour explicit *and* subject-derived tenant identity even locally
+        # instead of mixing a signed-in subject's data into the shared
+        # 'default' tenant.  Only generic/shared credentials (launch token,
+        # env API token) use the local default tenant.
         if isinstance(principal, dict) and principal.get("tenant"):
             try:
                 return api_security.principal_tenant(principal)
             except PermissionError as exc:
                 raise HTTPException(403, str(exc)) from exc
-        return None
+        try:
+            return api_security.principal_tenant(principal)
+        except PermissionError:
+            return None
     try:
         return api_security.principal_tenant(principal)
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
-
 
 @app.post("/tools")
 def submit_tool(body: ToolIn, request: Request):
@@ -1060,6 +1250,7 @@ def submit_tool(body: ToolIn, request: Request):
 
 
 @app.post("/runs")
+@_serialized_execution
 def create_run(body: RunIn, request: Request):
     """Run an approved tool in advisory mode='local'.
 
@@ -1208,19 +1399,6 @@ def get_events(request: Request, run_id: int = FPath(ge=1, le=10_000_000), envel
         }
         return JSONResponse(content=body, headers=headers)
     return JSONResponse(content=events_out, headers=headers)
-
-
-_TRUST_PATH_PREFIXES = ("/runs", "/api/monitor", "/api/hunt", "/api/audit")
-
-
-def _path_needs_trust_headers(req_path: str) -> bool:
-    """Return True iff req_path equals a trust-header prefix or is a descendant path segment beneath it."""
-    if not isinstance(req_path, str):
-        return False
-    for prefix in _TRUST_PATH_PREFIXES:
-        if req_path == prefix or req_path.startswith(prefix + "/"):
-            return True
-    return False
 
 
 class _TrustHeadersMiddleware:

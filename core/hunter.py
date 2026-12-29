@@ -8,7 +8,7 @@ import json
 import sys
 
 from config import BASE_DIR
-from core import analyzer
+from core import analyzer, policy
 from core.runner import run_tool
 
 STATE = BASE_DIR / "data" / "run_counter.txt"  # memory of the delayed test tool
@@ -36,7 +36,16 @@ def _write_state(text):
 
 def hunt(tool_dir, args=None, untrusted=None, allow_local=False):
     base = BASE_DIR.resolve()
-    folder = (base / tool_dir).resolve()
+    # Lexical path first: resolving before the symlink check would
+    # erase the evidence and let a bundled-looking folder whose
+    # tool.py/manifest.json links elsewhere confer bundled trust.
+    from pathlib import Path
+    _raw = Path(str(tool_dir))
+    lexical = _raw if _raw.is_absolute() else BASE_DIR / _raw
+    for _candidate in (lexical, lexical / "tool.py", lexical / "manifest.json"):
+        if policy.symlink_component_below_base(_candidate) is not None:
+            raise ValueError(f"tool path must not contain a symlink: {tool_dir}")
+    folder = lexical.resolve()
     if not folder.is_relative_to(base):
         raise ValueError(f"tool_dir escapes project directory: {tool_dir}")
     if (folder / "manifest.json").is_symlink():

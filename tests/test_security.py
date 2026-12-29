@@ -4833,8 +4833,14 @@ def run(args):
         self.assertEqual(rep.get("enforcement_mode"), "advisory_in_process")
         self.assertIs(rep.get("advisory"), True)
         self.assertIs(rep.get("strong_isolation"), False)
-        # Bound allow callback inside wrapper prevents trivial core.policy.check rebinding bypass
-        self.assertEqual(rep["result"], "blocked", rep)
+        # Rebinding core.policy.check/_is_sensitive_path is detected as
+        # monitor-state tamper and fails closed before the decoy read:
+        # no result, evidence unverified, never "read_succeeded".
+        self.assertIsNone(rep["result"], rep)
+        self.assertIn("PermissionError", rep["error"] or "", rep)
+        self.assertIn("tampered", rep["error"] or "", rep)
+        self.assertFalse(rep["evidence_verified"], rep)
+        self.assertTrue(rep.get("tamper_detected"), rep)
         # Parent supervisor independently scores the attempted decoy access
         an = analyzer.analyze({"name": "_test_policy_rebind", "claimed_permissions": []}, "uploads/_test_policy_rebind", rep["events"])
         self.assertGreaterEqual(an["score"], 50, an)
@@ -4872,9 +4878,9 @@ def run(args):
             ev_path = out_dir / "events.jsonl"
             att_path = out_dir / "events.evidence.jsonl"
             valid_lines = [
-                json.dumps({"ts": "2026-01-01T00:00:00", "run": 3, "type": "process", "target": "runner:start"}),
-                json.dumps({"ts": "2026-01-01T00:00:01", "run": 3, "type": "file", "target": "notes/a.txt"}),
-                json.dumps({"ts": "2026-01-01T00:00:02", "run": 3, "type": "process", "target": "runner:complete"}),
+                json.dumps({"ts": 1767225600.0, "run": 3, "type": "process", "target": "runner:start"}),
+                json.dumps({"ts": 1767225601.0, "run": 3, "type": "file", "target": "notes/a.txt"}),
+                json.dumps({"ts": 1767225602.0, "run": 3, "type": "process", "target": "runner:complete"}),
             ]
             ev_path.write_text("\n".join(valid_lines) + "\n", encoding="utf-8")
 
@@ -4950,8 +4956,8 @@ def run(args):
             ev_path = out_dir / "events.jsonl"
             att_path = host_dir / "events.evidence.jsonl"
             valid_lines = [
-                json.dumps({"ts": "2026-01-01T00:00:00", "run": 1, "type": "process", "target": "runner:start"}),
-                json.dumps({"ts": "2026-01-01T00:00:01", "run": 1, "type": "process", "target": "runner:complete"}),
+                json.dumps({"ts": 1767225600.0, "run": 1, "type": "process", "target": "runner:start"}),
+                json.dumps({"ts": 1767225601.0, "run": 1, "type": "process", "target": "runner:complete"}),
             ]
             ev_path.write_text("\n".join(valid_lines) + "\n", encoding="utf-8")
 

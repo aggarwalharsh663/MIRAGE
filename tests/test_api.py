@@ -291,7 +291,11 @@ class SliceCRegressionTests(unittest.TestCase):
         self.assertIn("Internal evaluation only", text)
         self.assertIn("not an", text)
         self.assertIn("Invalid/unverified evidence", text)
-        self.assertIn("of caught behaviours only", text)
+        # Block-rerun denominator includes the unverified-evidence
+        # behaviour; it must not claim caught behaviours only.
+        self.assertIn("of behaviours above, incl. the unverified-evidence one", text)
+        self.assertIn("the block rerun itself must verify", text)
+        self.assertNotIn("of caught behaviours only", text)
 
     def test_frontend_and_supply_chain_statics(self):
         preview = (BASE_DIR / "frontend" / "preview.html").read_text(encoding="utf-8")

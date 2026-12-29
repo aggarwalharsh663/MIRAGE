@@ -59,30 +59,84 @@ def db_protected_paths(db_path: Path | None = None) -> tuple[str, ...]:
 
 
 def secrets_dir() -> Path:
-    """Return the CWD-independent, application-private directory for credentials and keys."""
+    """Return the CWD-independent, application-private directory for credentials and keys.
+
+    The default location is validated exactly like an operator override:
+    a relative ``XDG_CONFIG_HOME``/``LOCALAPPDATA`` (which would resolve
+    against the process CWD, possibly a tool directory) is refused, and the
+    resulting directory must lie outside the application/tool directory.
+    By default this is ``~/.config/mirage/secrets`` (POSIX) or
+    ``%LOCALAPPDATA%\\mirage\\secrets`` (Windows) -- which is why the Docker
+    mount guard in mirage.sandbox refuses ``~/.config``/AppData trees.
+    """
     override = os.getenv("MIRAGE_SECRETS_DIR", "").strip()
     if override:
         return validate_secret_location(Path(override), env_var="MIRAGE_SECRETS_DIR")
     if os.name == "nt":
         root = os.getenv("LOCALAPPDATA", "").strip()
+        env_var = "LOCALAPPDATA"
         base = Path(root) if root else (Path.home() / "AppData" / "Local")
     else:
         root = os.getenv("XDG_CONFIG_HOME", "").strip()
+        env_var = "XDG_CONFIG_HOME"
         base = Path(root) if root else (Path.home() / ".config")
-    return (base.resolve() / "mirage" / "secrets")
+    if root and not Path(root).is_absolute():
+        raise PermissionError(f"{env_var} must be an absolute path: {root!r}")
+    if not base.is_absolute():
+        raise PermissionError(f"cannot determine absolute secrets base directory: {base!r}")
+    candidate = base / "mirage" / "secrets"
+    # Same outside-BASE_DIR / non-symlink-final-component validation as an
+    # explicit override; resolve only after validation so a symlinked
+    # ~/.config (common with dotfiles) keeps working at its real location.
+    validate_secret_location(candidate, env_var=env_var)
+    return candidate.resolve()
 
 
 def ensure_private_dir(path: Path) -> Path:
-    """Create a private directory, rejecting symlinks and applying 0o700."""
-    if path.is_symlink():
+    """Create a private directory, rejecting symlinks/junctions, applying 0o700.
+
+    Missing ancestors are created one at a time with 0o700 (instead of
+    ``mkdir(parents=True)`` under the ambient umask) and checked for
+    symlink/junction substitution; pre-existing ancestors are left alone
+    (chmodding a user's existing ~/.config would be a side effect), the
+    final directory is always tightened to 0o700 via an O_NOFOLLOW fd
+    where available so a swapped symlink is never chmodded through.
+    """
+    def _is_link(p: Path) -> bool:
+        checker = getattr(path_guard, "_is_symlink_or_junction", None)
+        return checker(p) if checker is not None else p.is_symlink()
+
+    if _is_link(path):
         raise PermissionError(f"refusing symlink secrets directory: {path}")
-    path.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink():
+    missing: list[Path] = []
+    cursor = path
+    while not cursor.exists():
+        missing.append(cursor)
+        if cursor.parent == cursor:
+            break
+        cursor = cursor.parent
+    for directory in reversed(missing):
+        if _is_link(directory):
+            raise PermissionError(f"refusing symlink secrets directory: {directory}")
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        if _is_link(directory) or not directory.is_dir():
+            raise PermissionError(f"refusing symlink secrets directory: {directory}")
+    if _is_link(path) or not path.is_dir():
         raise PermissionError(f"refusing symlink secrets directory: {path}")
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
+    if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+    else:
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
     return path
 
 
@@ -101,17 +155,18 @@ def atomic_write_secret(path: Path, data: bytes) -> None:
         fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             os.write(fd, data)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            os.fsync(fd)
         finally:
             os.close(fd)
-        try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
+        if path.is_symlink():
+            tmp_path.unlink(missing_ok=True)
+            raise PermissionError(f"refusing to overwrite symlink secret file: {path}")
+        # Permissions were set on the tmp fd before publication; never chmod
+        # the destination path afterwards (a swapped symlink would be
+        # followed). os.replace itself replaces a symlink, not its target.
         os.replace(tmp_path, path)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
 
 
 def resolve_secret_path(

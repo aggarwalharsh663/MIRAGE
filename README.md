@@ -36,7 +36,7 @@ activating the venv (it finds `.venv` itself).
 | `python demo.py` | Start the dashboard (port 8501) and the fake attacker server (port 9999) |
 | `python demo.py --cli` | Play the whole demo in the terminal, no browser. **Use this as the backup if the dashboard fails** |
 | `python demo.py --reset` | Reset the demo state (run counter, attacker log) |
-| `python -m unittest discover -s tests -t .` | Run the unit test suite (`215` tests discovered: `210` non-Docker + `5` Docker tests in `tests/test_docker_mode.py`; on Windows without a Linux Docker daemon, Docker tests and POSIX-only tests are skipped — skipped tests are not counted as passed) |
+| `python -m unittest discover -s tests -t .` | Run the unit test suite (`282` tests discovered: `277` non-Docker + `5` Docker tests in `tests/test_docker_mode.py`; on Windows without a Linux Docker daemon, Docker tests and POSIX-only tests are skipped — skipped tests are not counted as passed) |
 | `python -m evaluation.run_eval --check` | Re-run the 20-tool evaluation and write `docs/RESULTS.md` (about 25 seconds) |
 
 ## Run the demo (Team MOSAC · UDGAM 2027 · IIT Jammu)
@@ -208,7 +208,8 @@ local fake server). Full table with every tool: [`docs/RESULTS.md`](docs/RESULTS
 
 | | Result |
 |---|---|
-| Malicious tools caught on a single normal run | 5 of 10 |
+| Malicious tools caught on a single normal run (verified evidence) | 4 of 10 |
+| Malicious behaviour observed on a single run, evidence unverified (`word_reverser` spawns an unmonitored child) | 1 of 10 |
 | Malicious tools caught only after Trigger Hunter | 3 of 10 |
 | Malicious tools **missed** | **2 of 10** |
 | Safe tools correctly left clean | 9 of 10 |
@@ -356,7 +357,7 @@ tools/                   10 safe test tools
 malicious_tools/         10 deliberately malicious test tools (fake data, localhost only)
 evaluation/              cases.json + run_eval.py (caught / missed / false-alarm table)
 docs/                    RESULTS.md, DEMO_SCRIPT.md, JUDGE_QA.md
-tests/                   215 unit & security tests (local, POSIX-only, and Docker)
+tests/                   282 unit & security tests (local, POSIX-only, and Docker)
 progress.md              build log
 ```
 

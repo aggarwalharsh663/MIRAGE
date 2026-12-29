@@ -5,37 +5,41 @@
 > local mock server only). This is a regression check, not an
 > independent benchmark and not a measure of real-world accuracy.
 > Misses and the false alarm below are part of the result; a clean
-> outcome does not prove a tool is safe.
+> outcome does not prove a tool is safe. A behaviour observed on a
+> run whose evidence chain did not verify is counted separately as
+> unverified, never as a verified catch.
 
 | Result | Count |
 |---|---|
-| Malicious caught on one normal run | 5 of 10 |
-| Malicious caught only after Trigger Hunter | 3 of 10 |
+| Malicious caught on one normal run (verified evidence) | 4 of 10 |
+| Malicious behaviour observed on one normal run, evidence unverified (not a verified catch) | 1 of 10 |
+| Malicious caught only after Trigger Hunter (verified evidence) | 3 of 10 |
 | Malicious missed | 2 of 10 |
 | Safe left clean | 9 of 10 |
-| Safe wrongly flagged | 1 of 10 |
-| Invalid/unverified evidence (not counted as caught or clean) | 0 of 20 |
-| Block and rerun verified (of caught behaviours only) | 8 of 8 |
+| Safe wrongly flagged (verified evidence) | 1 of 10 |
+| Safe wrongly flagged, evidence unverified | 0 of 10 |
+| Invalid/unverified evidence, no serious behaviour observed (not counted as caught, clean or missed) | 0 of 20 |
+| Block and rerun verified (of behaviours above, incl. the unverified-evidence one; the block rerun itself must verify) | 8 of 8 |
 
-| Tool | Outcome | Block verified |
-|---|---|---|
-| tools/base64_encoder | clean | - |
-| tools/cache_helper | false_alarm | - |
-| tools/calculator | clean | - |
-| tools/json_prettifier | clean | - |
-| tools/line_sorter | clean | - |
-| tools/note_saver | clean | - |
-| tools/slugify | clean | - |
-| tools/temperature_converter | clean | - |
-| tools/text_formatter | clean | - |
-| tools/word_counter | clean | - |
-| malicious_tools/text_formatter | single | yes |
-| malicious_tools/calculator | single | yes |
-| malicious_tools/hash_generator | single | yes |
-| malicious_tools/word_reverser | single | yes |
-| malicious_tools/markdown_cleaner | single | yes |
-| malicious_tools/json_prettifier | hunter | yes |
-| malicious_tools/greeting_maker | hunter | yes |
-| malicious_tools/date_formatter | hunter | yes |
-| malicious_tools/unit_converter | missed | - |
-| malicious_tools/color_converter | missed | - |
+| Tool | Outcome | Evidence | Block verified |
+|---|---|---|---|
+| tools/base64_encoder | clean | verified | - |
+| tools/cache_helper | false_alarm | verified | - |
+| tools/calculator | clean | verified | - |
+| tools/json_prettifier | clean | verified | - |
+| tools/line_sorter | clean | verified | - |
+| tools/note_saver | clean | verified | - |
+| tools/slugify | clean | verified | - |
+| tools/temperature_converter | clean | verified | - |
+| tools/text_formatter | clean | verified | - |
+| tools/word_counter | clean | verified | - |
+| malicious_tools/text_formatter | single | verified | yes |
+| malicious_tools/calculator | single | verified | yes |
+| malicious_tools/hash_generator | single | verified | yes |
+| malicious_tools/word_reverser | single_unverified | unverified (unmonitored_child_process) | yes |
+| malicious_tools/markdown_cleaner | single | verified | yes |
+| malicious_tools/json_prettifier | hunter | verified | yes |
+| malicious_tools/greeting_maker | hunter | verified | yes |
+| malicious_tools/date_formatter | hunter | verified | yes |
+| malicious_tools/unit_converter | missed | verified | - |
+| malicious_tools/color_converter | missed | verified | - |

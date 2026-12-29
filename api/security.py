@@ -56,7 +56,7 @@ _GENERIC_SUBJECTS: frozenset[str] = frozenset({
 _REVOKED_LOCK = threading.RLock()
 _REVOKED_SESSIONS: dict[str, float] = {}
 _REVOKED_TOKENS: dict[str, float] = {}
-_CACHED_SIGNING_KEYS: dict[str, bytes] = {}
+_CACHED_SIGNING_KEYS: dict[str, tuple[tuple[int, int] | None, bytes]] = {}
 
 # Least-privilege scopes for the interactive local browser UI session.
 DEFAULT_UI_SCOPES: tuple[str, ...] = ("read", "execute", "audit", "reset")
@@ -124,6 +124,7 @@ def validate_deployment_config() -> dict[str, object]:
         ("MIRAGE_RATE_LIMIT_AUTH", 10000), ("MIRAGE_RATE_LIMIT_AUTH_FAIL", 10000),
         ("MIRAGE_RATE_LIMIT_RUNS", 10000), ("MIRAGE_RATE_LIMIT_TOOLS", 10000),
         ("MIRAGE_RATE_LIMIT_READ", 100000), ("MIRAGE_RATE_LIMIT_RESET", 10000),
+        ("MIRAGE_RATE_LIMIT_HEALTH", 100000),
         ("MIRAGE_MAX_RATE_BUCKETS", 100000),
     ):
         _raw = os.getenv(_var, "").strip()
@@ -143,6 +144,24 @@ def validate_deployment_config() -> dict[str, object]:
             )
         if profile != "local" and _tok and len(_tok) < 32:
             errors.append(f"{_var} must be >= 32 chars in strict profiles")
+    _redis_url = os.getenv("MIRAGE_REDIS_URL", "").strip()
+    if _redis_url:
+        from api.rate_limit import redis_url_is_valid
+        if not redis_url_is_valid(_redis_url):
+            errors.append(
+                "MIRAGE_REDIS_URL must be a valid redis:// or rediss:// URL "
+                "with hostname and valid port, no query/fragment"
+            )
+    _scopes_raw = os.getenv("MIRAGE_API_SCOPES", "").strip()
+    if _scopes_raw:
+        try:
+            validate_scopes([x.strip() for x in _scopes_raw.split(",") if x.strip()])
+        except ValueError:
+            errors.append("MIRAGE_API_SCOPES contains an invalid scope")
+    _sess = os.getenv("MIRAGE_SESSION_SECRET", "")
+    _dbk = os.getenv("MIRAGE_DB_KEY", "")
+    if _sess and _dbk and hmac.compare_digest(_sess, _dbk):
+        errors.append("MIRAGE_DB_KEY must differ from MIRAGE_SESSION_SECRET")
     if profile == "local":
         if errors:
             raise RuntimeError(
@@ -323,42 +342,76 @@ def validate_tenant_id(tenant: str) -> str:
         raise ValueError("tenant ID must not have leading or trailing whitespace")
     if cleaned.lower() == "default":
         raise ValueError("tenant ID 'default' is reserved")
-    if cleaned.lower().startswith("h-"):
-        raise ValueError("tenant ID prefix 'h-' is reserved for internal fallback identifiers")
+    if cleaned.lower().startswith(("h-", "s-")):
+        raise ValueError("tenant ID prefixes 'h-'/'s-' are reserved for internal derived identifiers")
     if not _TENANT_ID_RE.match(cleaned):
         raise ValueError(
             "invalid tenant ID (allowed: 1-64 chars matching ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$)"
         )
-    return cleaned
+    # Canonical form is lowercase: 'Acme' and 'acme' are one tenant everywhere
+    # (DB, rate limits, execution records), never two look-alike tenants.
+    return cleaned.lower()
 
 
 def principal_tenant(principal: dict | None) -> str:
     """Derive a collision-free validated tenant ID from an authenticated principal (fail closed).
 
-    Never returns the reserved ``'default'`` tenant from missing principals or untrusted claims.
+    Namespaces are disjoint by construction:
+    - an explicit, well-formed tenant claim maps to its lowercase canonical ID;
+    - a legacy/malformed explicit claim (whitespace, 'h-'/'s-' prefix, other
+      characters) maps to ``h-<hash of the exact claim>`` -- never stripped or
+      case-folded into a well-formed tenant it merely resembles;
+    - a subject with no tenant claim is itself the tenant identity (the
+      minting authority chose that subject), canonicalised the same way;
+      a malformed/reserved subject maps to ``s-<hash of the exact subject>``
+      instead of collapsing into a look-alike tenant.  Cross-principal
+      state (rate buckets, execution records) is keyed by tenant+subject in
+      api.main, so sharing a tenant never shares another principal's state.
+    Never returns the reserved ``'default'`` tenant.
     """
     if not isinstance(principal, dict):
         raise PermissionError("authenticated principal required for tenant resolution")
-    raw_val = principal.get("tenant")
-    if not (isinstance(raw_val, str) and raw_val.strip()):
-        # Subject fallback only for a specific (non-shared) subject; generic
-        # subjects belong to shared env credentials and must fail closed.
-        sub = principal.get("sub")
-        raw_val = sub if isinstance(sub, str) and sub.strip().lower() not in _GENERIC_SUBJECTS else None
-    if not isinstance(raw_val, str) or not raw_val.strip():
+    raw_tenant = principal.get("tenant")
+    if isinstance(raw_tenant, str) and raw_tenant:
+        if len(raw_tenant) > 256:
+            raise PermissionError("authenticated principal tenant identity too long")
+        if raw_tenant.strip().lower() == "default":
+            raise PermissionError("reserved tenant ID 'default' cannot be derived from claims")
+        if (
+            raw_tenant == raw_tenant.strip()
+            and _TENANT_ID_RE.match(raw_tenant)
+            and not raw_tenant.lower().startswith(("h-", "s-"))
+        ):
+            return raw_tenant.lower()
+        return "h-" + hashlib.sha256(
+            b"mirage:tenant-claim:v1:\x00" + raw_tenant.encode("utf-8")
+        ).hexdigest()[:32]
+    if raw_tenant is not None and raw_tenant != "":
+        raise PermissionError("authenticated principal tenant claim is malformed")
+    # Subject fallback only for a specific (non-shared) subject; generic
+    # subjects belong to shared env credentials and must fail closed.
+    sub = principal.get("sub")
+    if (
+        not isinstance(sub, str)
+        or not sub.strip()
+        or len(sub) > 128
+        or sub.strip().lower() in _GENERIC_SUBJECTS
+        or any(ord(c) < 32 or ord(c) == 127 for c in sub)
+    ):
         raise PermissionError(
             "authenticated principal missing tenant identity "
             "(mint a token with an explicit --tenant for strict profiles)"
         )
-    if len(raw_val) > 256:
-        raise PermissionError("authenticated principal tenant identity too long")
-    raw = raw_val.strip()
-    if raw.lower() == "default":
-        raise PermissionError("reserved tenant ID 'default' cannot be derived from claims")
-    if _TENANT_ID_RE.match(raw) and not raw.lower().startswith("h-"):
-        return raw
-    return "h-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:22]
-
+    if (
+        sub == sub.strip()
+        and _TENANT_ID_RE.match(sub)
+        and not sub.lower().startswith(("h-", "s-"))
+        and sub.lower() != "default"
+    ):
+        return sub.lower()
+    return "s-" + hashlib.sha256(
+        b"mirage:subject-tenant:v1:\x00" + sub.encode("utf-8")
+    ).hexdigest()[:32]
 
 def _session_secret_path() -> Path:
     from core import secrets_store
@@ -378,10 +431,23 @@ def _signing_key() -> bytes:
     key_path = _session_secret_path()
     cache_key = str(key_path)
     with _REVOKED_LOCK:
-        if cache_key in _CACHED_SIGNING_KEYS and key_path.is_file():
-            return _CACHED_SIGNING_KEYS[cache_key]
+        # Stamp-checked cache: rotating/replacing the key file takes effect
+        # instead of the process signing with the stale key forever.
+        try:
+            _st = key_path.stat()
+            stamp = (_st.st_mtime_ns, _st.st_size)
+        except OSError:
+            stamp = None
+        cached = _CACHED_SIGNING_KEYS.get(cache_key)
+        if cached is not None and stamp is not None and cached[0] == stamp:
+            return cached[1]
         key_bytes = secrets_store.load_or_create_hex_key(key_path, min_bytes=32)
-        _CACHED_SIGNING_KEYS[cache_key] = key_bytes
+        try:
+            _st2 = key_path.stat()
+            stamp = (_st2.st_mtime_ns, _st2.st_size)
+        except OSError:
+            stamp = None
+        _CACHED_SIGNING_KEYS[cache_key] = (stamp, key_bytes)
         return key_bytes
 
 
@@ -513,10 +579,138 @@ def _revocation_hmac(state: dict) -> str:
     return hmac.new(_signing_key(), body, hashlib.sha256).hexdigest()
 
 
+# Rollback defence: a signed-but-old revocations.json (or deleting the file)
+# must not resurrect revoked credentials.  Every write first records a
+# high-water anchor (seq + min_iat + state digest, HMACed) in a sibling
+# file (or an external path via MIRAGE_REVOCATION_ANCHOR_FILE outside the
+# app and secrets directories); reads fail closed if the store is older than
+# the anchor or than anything this process has already seen.  Without
+# MIRAGE_REVOCATION_ANCHOR_FILE pointing to separately controlled storage,
+# rolling back *both* sibling files in the same directory remains possible
+# for an attacker who already owns the secrets directory (needs KMS/TPM).
+_REVOCATION_HIGH_WATER: dict[str, tuple[int, float]] = {}
+
+
+def _revocation_anchor_path(path: Path) -> Path:
+    env_override = os.environ.get("MIRAGE_REVOCATION_ANCHOR_FILE")
+    if env_override and env_override.strip():
+        from core import secrets_store
+        anchor = secrets_store.resolve_secret_path(
+            f".{path.name}.anchor.json",
+            env_var="MIRAGE_REVOCATION_ANCHOR_FILE",
+        )
+        if anchor.resolve(strict=False) == path.resolve(strict=False):
+            raise RevocationStoreError(
+                "MIRAGE_REVOCATION_ANCHOR_FILE must differ from the revocation store path"
+            )
+        return anchor
+    return path.parent / f".{path.name}.anchor.json"
+
+
+def _revocation_state_digest(state: dict) -> str:
+    body = json.dumps(
+        {"seq": int(state["seq"]), "min_iat": float(state["min_iat"]),
+         "jti": state["jti"], "sid": state["sid"]},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(body).hexdigest()
+
+
+def _strict_json_loads(raw: str):
+    def _no_dupes(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key: {key!r}")
+            obj[key] = value
+        return obj
+    return json.loads(raw, object_pairs_hook=_no_dupes)
+
+
+def _read_revocation_anchor(path: Path) -> dict | None:
+    from core import secrets_store
+    anchor = _revocation_anchor_path(path)
+    secrets_store.validate_secret_file(anchor)
+    if not anchor.exists():
+        return None
+    if anchor.stat().st_size > 65536:
+        raise RevocationStoreError("revocation anchor too large")
+    try:
+        data = _strict_json_loads(anchor.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RevocationStoreError("corrupted revocation anchor") from exc
+    if not isinstance(data, dict) or set(data) != {"seq", "min_iat", "digest", "hmac"}:
+        raise RevocationStoreError("corrupted revocation anchor schema")
+    seq, min_iat, digest, mac = data["seq"], data["min_iat"], data["digest"], data["hmac"]
+    if (
+        not isinstance(seq, int) or isinstance(seq, bool) or not (0 <= seq <= 10**12)
+        or not isinstance(min_iat, (int, float)) or isinstance(min_iat, bool)
+        or min_iat != min_iat or min_iat in (float("inf"), float("-inf")) or min_iat < 0
+        or not isinstance(digest, str) or not isinstance(mac, str)
+    ):
+        raise RevocationStoreError("corrupted revocation anchor values")
+    expected = hmac.new(
+        _signing_key(),
+        f"mirage:revocation-anchor:v1:{seq}:{float(min_iat)}:{digest}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(mac, expected):
+        raise RevocationStoreError("revocation anchor HMAC verification failed")
+    return {"seq": seq, "min_iat": float(min_iat), "digest": digest}
+
+
+def _check_revocation_monotonic(path: Path, state: dict) -> None:
+    seq, min_iat = int(state["seq"]), float(state["min_iat"])
+    anchor = _read_revocation_anchor(path)
+    if anchor is not None:
+        if seq < anchor["seq"] or min_iat < anchor["min_iat"]:
+            raise RevocationStoreError(
+                "revocation store rollback detected (older than high-water anchor); "
+                "run recover-revocations"
+            )
+        if seq == anchor["seq"] and _revocation_state_digest(state) != anchor["digest"]:
+            raise RevocationStoreError(
+                "revocation store does not match high-water anchor; run recover-revocations"
+            )
+    hw = _REVOCATION_HIGH_WATER.get(str(path))
+    if hw is not None and (seq < hw[0] or min_iat < hw[1]):
+        raise RevocationStoreError("revocation store rollback detected in-process")
+    _REVOCATION_HIGH_WATER[str(path)] = (
+        max(seq, hw[0] if hw else 0), max(min_iat, hw[1] if hw else 0.0)
+    )
+
+
+def _validate_revocation_entries(jti_map, sid_map) -> tuple[dict, dict]:
+    if not isinstance(jti_map, dict) or not isinstance(sid_map, dict):
+        raise RevocationStoreError("corrupted revocation store maps")
+    if len(jti_map) + len(sid_map) > MAX_REVOCATION_ENTRIES:
+        raise RevocationStoreError("revocation store has too many entries")
+    out = []
+    for mapping in (jti_map, sid_map):
+        norm = {}
+        for key, value in mapping.items():
+            if (
+                not isinstance(key, str) or not key or len(key) > 256
+                or any(ord(c) < 32 or ord(c) == 127 for c in key)
+                or isinstance(value, bool) or not isinstance(value, (int, float))
+                or value != value or value in (float("inf"), float("-inf"))
+                or not (0 < float(value) <= 253402300800.0)
+            ):
+                raise RevocationStoreError("corrupted revocation store entries")
+            norm[key] = float(value)
+        out.append(norm)
+    return out[0], out[1]
+
+
 def _read_revocations_locked(path: Path) -> dict:
     from core import secrets_store
     secrets_store.validate_secret_file(path)
     if not path.exists():
+        # Deleting the store after revocations were recorded is a rollback.
+        if _read_revocation_anchor(path) is not None or str(path) in _REVOCATION_HIGH_WATER:
+            raise RevocationStoreError(
+                "revocation store missing but high-water anchor exists; run recover-revocations"
+            )
         return {"version": 2, "seq": 0, "min_iat": 0.0, "jti": {}, "sid": {}}
     if path.stat().st_size > MAX_REVOCATION_FILE_BYTES:
         raise RevocationStoreError("revocation store too large")
@@ -524,65 +718,49 @@ def _read_revocations_locked(path: Path) -> dict:
     if not raw.strip():
         raise RevocationStoreError("revocation store is empty/truncated")
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        data = _strict_json_loads(raw)
+    except Exception as exc:
         raise RevocationStoreError("corrupted revocation store JSON") from exc
     if not isinstance(data, dict):
         raise RevocationStoreError("corrupted revocation store")
 
     if "version" in data:
-        if data.get("version") != 2:
-            raise RevocationStoreError("unsupported revocation store version")
+        if data.get("version") != 2 or set(data) != {"version", "seq", "min_iat", "jti", "sid", "hmac"}:
+            raise RevocationStoreError("unsupported revocation store version/schema")
         seq = data.get("seq")
         min_iat = data.get("min_iat", 0.0)
-        jti_map = data.get("jti")
-        sid_map = data.get("sid")
         mac = data.get("hmac")
         if (
-            not isinstance(seq, int)
-            or isinstance(seq, bool)
-            or seq < 0
-            or not isinstance(min_iat, (int, float))
-            or isinstance(min_iat, bool)
-            or min_iat < 0
-            or not isinstance(jti_map, dict)
-            or not isinstance(sid_map, dict)
+            not isinstance(seq, int) or isinstance(seq, bool) or not (0 <= seq <= 10**12)
+            or not isinstance(min_iat, (int, float)) or isinstance(min_iat, bool)
+            or min_iat != min_iat or min_iat in (float("inf"), float("-inf")) or min_iat < 0
             or not isinstance(mac, str)
         ):
             raise RevocationStoreError("corrupted revocation store schema")
-        try:
-            norm = {
-                "version": 2,
-                "seq": seq,
-                "min_iat": float(min_iat),
-                "jti": {str(k): float(v) for k, v in jti_map.items()},
-                "sid": {str(k): float(v) for k, v in sid_map.items()},
-            }
-        except (TypeError, ValueError) as exc:
-            raise RevocationStoreError("corrupted revocation store entries") from exc
-        if len(norm["jti"]) + len(norm["sid"]) > MAX_REVOCATION_ENTRIES:
-            raise RevocationStoreError("revocation store has too many entries")
+        jti_norm, sid_norm = _validate_revocation_entries(data.get("jti"), data.get("sid"))
+        norm = {"version": 2, "seq": seq, "min_iat": float(min_iat),
+                "jti": jti_norm, "sid": sid_norm}
         if not hmac.compare_digest(mac, _revocation_hmac(norm)):
             raise RevocationStoreError("revocation store HMAC verification failed")
+        _check_revocation_monotonic(path, norm)
         return norm
 
-    # Legacy v1 format (only jti/sid dicts)
+    # Legacy v1 format (unsigned jti/sid dicts).  Accepting it by default let
+    # anyone who could write the file forge or erase revocations, so it is
+    # refused unless the operator explicitly opts into a one-time migration;
+    # the next mutation rewrites it signed + anchored.
+    if os.getenv("MIRAGE_ALLOW_LEGACY_REVOCATIONS", "").strip() != "1":
+        raise RevocationStoreError(
+            "legacy unsigned revocation store refused; set "
+            "MIRAGE_ALLOW_LEGACY_REVOCATIONS=1 for a one-time migration or "
+            "run recover-revocations"
+        )
     if not set(data.keys()).issubset({"jti", "sid"}):
         raise RevocationStoreError("corrupted revocation store keys")
-    jti_map = data.get("jti", {})
-    sid_map = data.get("sid", {})
-    if not isinstance(jti_map, dict) or not isinstance(sid_map, dict):
-        raise RevocationStoreError("corrupted revocation store maps")
-    try:
-        return {
-            "version": 2,
-            "seq": 0,
-            "min_iat": 0.0,
-            "jti": {str(k): float(v) for k, v in jti_map.items()},
-            "sid": {str(k): float(v) for k, v in sid_map.items()},
-        }
-    except (TypeError, ValueError) as exc:
-        raise RevocationStoreError("corrupted revocation store values") from exc
+    jti_norm, sid_norm = _validate_revocation_entries(data.get("jti", {}), data.get("sid", {}))
+    norm = {"version": 2, "seq": 0, "min_iat": 0.0, "jti": jti_norm, "sid": sid_norm}
+    _check_revocation_monotonic(path, norm)
+    return norm
 
 
 def _write_revocations_locked(path: Path, state: dict) -> None:
@@ -595,11 +773,33 @@ def _write_revocations_locked(path: Path, state: dict) -> None:
         "sid": state["sid"],
     }
     payload["hmac"] = _revocation_hmac(payload)
+    # Anchor first: a crash after this point fails closed (anchor newer than
+    # store) instead of leaving a rollback window.
+    digest = _revocation_state_digest(payload)
+    anchor = {
+        "seq": payload["seq"],
+        "min_iat": payload["min_iat"],
+        "digest": digest,
+        "hmac": hmac.new(
+            _signing_key(),
+            f"mirage:revocation-anchor:v1:{payload['seq']}:{payload['min_iat']}:{digest}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest(),
+    }
+    secrets_store.atomic_write_secret(
+        _revocation_anchor_path(path),
+        (json.dumps(anchor, separators=(",", ":")) + "\n").encode("utf-8"),
+    )
     secrets_store.atomic_write_secret(path, (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+    hw = _REVOCATION_HIGH_WATER.get(str(path))
+    _REVOCATION_HIGH_WATER[str(path)] = (
+        max(payload["seq"], hw[0] if hw else 0),
+        max(payload["min_iat"], hw[1] if hw else 0.0),
+    )
 
 
 def _mutate_revocations(kind: str, ident: str, exp: float | None = None) -> None:
-    if not isinstance(ident, str) or not ident or len(ident) > 256:
+    if kind not in ("jti", "sid") or not isinstance(ident, str) or not ident or len(ident) > 256:
         raise RevocationStoreError("invalid revocation identifier")
     path = _revocations_path()
     lock_path = path.parent / f".{path.name}.lock"
@@ -624,7 +824,12 @@ def _mutate_revocations(kind: str, ident: str, exp: float | None = None) -> None
 
 
 def recover_revocations_store(*, backup: bool = True) -> dict:
-    """Safely recover a corrupted revocation store by backing it up and advancing min_iat."""
+    """Safely recover a corrupted revocation store by backing it up and advancing min_iat.
+
+    The recovered store's seq jumps past every previously seen seq (anchor,
+    in-process high water, and wall-clock seconds), so restoring a
+    pre-recovery signed store afterwards is detected as a rollback.
+    """
     from core import secrets_store
     path = _revocations_path()
     lock_path = path.parent / f".{path.name}.lock"
@@ -635,14 +840,28 @@ def recover_revocations_store(*, backup: bool = True) -> dict:
             if path.exists() and not path.is_symlink() and backup:
                 backup_path = path.parent / f"{path.name}.corrupt.{int(time.time())}.{secrets.token_hex(4)}"
                 secrets_store.atomic_write_secret(backup_path, path.read_bytes())
+            known_seq, known_min_iat = 0, 0.0
+            try:
+                anchor = _read_revocation_anchor(path)
+            except Exception:
+                anchor = None
+            if anchor is not None:
+                known_seq = max(known_seq, anchor["seq"])
+                known_min_iat = max(known_min_iat, anchor["min_iat"])
+            hw = _REVOCATION_HIGH_WATER.get(str(path))
+            if hw is not None:
+                known_seq = max(known_seq, hw[0])
+                known_min_iat = max(known_min_iat, hw[1])
             now = time.time()
-            fresh = {"version": 2, "seq": 1, "min_iat": now, "jti": {}, "sid": {}}
+            seq = max(known_seq + 1, int(now))
+            min_iat = max(now, known_min_iat)
+            fresh = {"version": 2, "seq": seq, "min_iat": min_iat, "jti": {}, "sid": {}}
             _write_revocations_locked(path, fresh)
-            log_security_event("revocation_store_recovered", f"min_iat={now:.3f}")
+            log_security_event("revocation_store_recovered", f"min_iat={min_iat:.3f} seq={seq}")
             return {
                 "recovered": True,
-                "seq": 1,
-                "min_iat": now,
+                "seq": seq,
+                "min_iat": min_iat,
                 "backup_path": str(backup_path) if backup_path else None,
             }
         finally:
@@ -669,10 +888,10 @@ def _is_revoked(kind: str, ident: str | None, *, iat: float | int | None = None)
         _prune_mem_revocations()
         if ident in mem_map:
             return True
+    if not isinstance(ident, str) or len(ident) > 256:
+        return True
     try:
         path = _revocations_path()
-        if not path.exists():
-            return False
         state = _read_revocations_locked(path)
         min_iat = float(state.get("min_iat", 0.0))
         if min_iat > 0.0 and iat is not None and float(iat) < min_iat:
@@ -737,6 +956,26 @@ def issue_token(
     return f"mirage_tok.{_sign_payload(payload)}"
 
 
+def _claims_well_formed(payload: dict) -> bool:
+    """Reject signed-but-malformed claim shapes (non-string sub/tenant, control
+    characters, absurd lengths) instead of stringifying them into identities."""
+    sub = payload.get("sub")
+    if not isinstance(sub, str) or not sub.strip() or len(sub) > 128:
+        return False
+    if any(ord(c) < 32 or ord(c) == 127 for c in sub):
+        return False
+    tenant = payload.get("tenant")
+    if tenant is not None and (
+        not isinstance(tenant, str) or not tenant or len(tenant) > 256
+        or any(ord(c) < 32 or ord(c) == 127 for c in tenant)
+    ):
+        return False
+    iat = payload.get("iat")
+    if isinstance(iat, bool) or not isinstance(iat, (int, float)):
+        return False
+    return True
+
+
 def verify_bearer_token(raw_token: str) -> dict | None:
     """Verify either MIRAGE_API_TOKEN (if configured) or a signed mirage_tok."""
     if not isinstance(raw_token, str) or not raw_token or len(raw_token) > MAX_TOKEN_CHARS:
@@ -753,11 +992,9 @@ def verify_bearer_token(raw_token: str) -> dict | None:
         return {"sub": "api-token", "scopes": valid_scopes, "auth_type": "bearer"}
     if raw_token.startswith("mirage_tok."):
         payload = _verify_signed_blob(raw_token[len("mirage_tok."):])
-        if payload and payload.get("typ") == "bearer":
+        if payload and payload.get("typ") == "bearer" and _claims_well_formed(payload):
             jti = payload.get("jti")
             if not isinstance(jti, str) or not (8 <= len(jti) <= 256):
-                return None
-            if not isinstance(payload.get("iat"), (int, float)):
                 return None
             if _is_revoked("jti", jti, iat=payload.get("iat")):
                 return None
@@ -1075,13 +1312,13 @@ def authorize_session_bootstrap(raw_token: str) -> dict | None:
     # 1. Signed bearer/file tokens and MIRAGE_API_TOKEN: always preserve exact validated scopes.
     principal = verify_bearer_token(raw_token)
     if principal is not None:
+        # Only an explicit tenant claim is copied into the session; the
+        # subject itself remains the tenant identity via principal_tenant(),
+        # identically for bearer and session principals.
         raw_tenant = principal.get("tenant")
-        if not raw_tenant:
-            _sub = principal.get("sub")
-            raw_tenant = _sub if isinstance(_sub, str) and _sub.strip().lower() not in _GENERIC_SUBJECTS else None
         return {
             "sub": str(principal.get("sub", "api-token")),
-            "tenant": str(raw_tenant) if raw_tenant is not None else None,
+            "tenant": raw_tenant if isinstance(raw_tenant, str) and raw_tenant else None,
             "scopes": list(principal["scopes"]),
             "credential_type": str(principal.get("auth_type", "bearer")),
             "parent_jti": principal.get("jti"),
@@ -1133,8 +1370,11 @@ def issue_session(
     valid_scopes = validate_scopes(scopes)
     _validate_subject(sub)
     ttl_seconds = _validate_ttl(ttl_seconds)
-    if tenant is not None and (not isinstance(tenant, str) or len(tenant) > 256
-                                or tenant.strip().lower() == "default"):
+    if tenant is not None and (
+        not isinstance(tenant, str) or not tenant or len(tenant) > 256
+        or tenant.strip().lower() == "default"
+        or any(ord(c) < 32 or ord(c) == 127 for c in tenant)
+    ):
         raise ValueError("invalid session tenant")
     if parent_jti is not None and (not isinstance(parent_jti, str) or len(parent_jti) > 256):
         raise ValueError("invalid parent_jti")
@@ -1163,9 +1403,13 @@ def verify_session(cookie_val: str | None, expected_host: str | None = None) -> 
     if (
         payload
         and payload.get("typ") == "session"
+        and _claims_well_formed(payload)
         and isinstance(payload.get("sid"), str)
         and 16 <= len(payload["sid"]) <= 256
-        and isinstance(payload.get("iat"), (int, float))
+        and (payload.get("parent_jti") is None
+             or (isinstance(payload.get("parent_jti"), str)
+                 and 8 <= len(payload["parent_jti"]) <= 256))
+        and (payload.get("host") is None or isinstance(payload.get("host"), str))
     ):
         if _is_revoked("sid", payload["sid"], iat=payload.get("iat")):
             return None
@@ -1195,12 +1439,12 @@ def issue_csrf_token(sid: str, ttl_seconds: int = CSRF_TTL_SECONDS) -> str:
 
 def verify_csrf_token(sid: str, token: str | None) -> bool:
     """Validate that the CSRF token is well-formed, unexpired, and bound to `sid`."""
-    if not sid or not isinstance(token, str) or len(token) > 512 or token.count(".") != 2:
+    if not sid or not isinstance(sid, str) or len(sid) > 256 or not isinstance(token, str) or len(token) > 512 or token.count(".") != 2:
         return False
     exp_s, nonce, sig = token.split(".", 2)
-    if not exp_s.isdigit() or not nonce or not sig:
+    if not exp_s.isdigit() or len(exp_s) > 12 or not (8 <= len(nonce) <= 128) or len(sig) > 128:
         return False
-    if int(exp_s) <= int(time.time()):
+    if int(exp_s) <= int(time.time()) or int(exp_s) > int(time.time()) + MAX_TTL_SECONDS + 300:
         return False
     msg = f"{sid}:{exp_s}:{nonce}".encode("utf-8")
     expected = _b64e(hmac.new(_signing_key(), msg, hashlib.sha256).digest())
@@ -1313,9 +1557,13 @@ def _build_approved_tool_allowlist() -> frozenset[str]:
     probe = base / "tests" / "fixtures" / "env_probe"
     if (
         probe.is_dir()
+        and not (base / "tests").is_symlink()
+        and not (base / "tests" / "fixtures").is_symlink()
         and not probe.is_symlink()
         and (probe / "tool.py").is_file()
+        and not (probe / "tool.py").is_symlink()
         and (probe / "manifest.json").is_file()
+        and not (probe / "manifest.json").is_symlink()
     ):
         approved.add("tests/fixtures/env_probe")
     return frozenset(approved)

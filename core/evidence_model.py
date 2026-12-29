@@ -24,6 +24,7 @@ OPTIONAL_BOOL_TRUST_FIELDS = (
     "native_load_unmonitored",
     "sqlite_unmonitored",
     "tamper_detected",
+    "timed_out",
 )
 OPTIONAL_STR_TRUST_FIELDS = (
     "host_observed_network_reconciliation",
@@ -49,6 +50,10 @@ def _strict_token(value: Any, default: str) -> str:
         return default
     lowered = value.lower()
     return lowered if _TOKEN_RE.fullmatch(lowered) else default
+
+
+def _is_token(value: Any) -> bool:
+    return isinstance(value, str) and bool(_TOKEN_RE.fullmatch(value.lower()))
 
 
 def evidence_bool_status(result: Any) -> str:
@@ -93,13 +98,40 @@ def project_trust_fields(
     # incomplete / timeout status, tamper, or an unmonitored native / sqlite
     # / child subsystem downgrades verified -- projection never upgrades.
     status = _strict_token(source.get("evidence_status"), "")
+    # Non-boolean trust flags are malformed claims, not "false": a
+    # container-authored ``tamper_detected: "true"`` / ``1`` /
+    # ``"false"`` must downgrade verified instead of projecting to
+    # False while evidence_verified rides through as True.  The same
+    # applies to malformed token fields and to present-but-unknown
+    # status/completeness values.
+    malformed_bool = any(
+        key in source and type(source[key]) is not bool
+        for key in OPTIONAL_BOOL_TRUST_FIELDS + ("events_unforgeable",)
+    )
+    malformed_token = any(
+        key in source and not _is_token(source[key])
+        for key in OPTIONAL_STR_TRUST_FIELDS + (
+            "evidence_trust_class", "event_authenticity",
+            "evidence_completeness", "host_observed_network_corroboration",
+            "evidence_status",
+        )
+    )
     downgrade = (
-        ev_comp.startswith("incomplete")
-        or status in ("failed", "incomplete", "timeout", "invalid", "verification_error")
+        malformed_bool
+        or malformed_token
+        or ("evidence_completeness" in source and not ev_comp.startswith("complete"))
+        or ("evidence_status" in source and status not in ("verified", "ok"))
         or source.get("tamper_detected") is True
+        or source.get("timed_out") is True
         or source.get("unmonitored_allowed_child") is True
         or source.get("native_load_unmonitored") is True
         or source.get("sqlite_unmonitored") is True
+        or source.get("snapshot_integrity_verified") is False
+        or (
+            source.get("sqlite_confinement_verified") is True
+            and _strict_token(source.get("sqlite_confinement"), "unknown")
+            not in ("os_container_isolated", "host_isolated")
+        )
     )
     if downgrade:
         ev_ver = False

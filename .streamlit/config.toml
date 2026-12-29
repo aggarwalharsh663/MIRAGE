@@ -4,8 +4,17 @@
 # is set, or MIRAGE_DASHBOARD_ALLOW_LOCAL=1 with this loopback bind.
 [server]
 address = "127.0.0.1"
+# Cross-origin access limited to this dashboard's own loopback origins:
+# the dashboard executes local code, so no other origin may open its socket.
 enableCORS = true
+corsAllowedOrigins = ["http://127.0.0.1:8501", "http://localhost:8501"]
 enableXsrfProtection = true
+# Uploads are tool.py (<=256 KiB) + manifest.json (<=64 KiB); cap at 1 MiB.
+maxUploadSize = 1
+maxMessageSize = 10
+
+[browser]
+gatherUsageStats = false
 
 [theme]
 base = "dark"

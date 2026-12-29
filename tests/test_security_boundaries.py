@@ -233,9 +233,14 @@ class C6c47b1FixRegressionTests(unittest.TestCase):
             for fmt in (redact.format_process_event, container_runner._format_process_event):
                 out = fmt("os.system", (cmd,))
                 self.assertNotIn(self.SENTINEL, out, (fmt, cmd, out))
-        # Empty / quote-only inputs stay empty, no crash.
-        for cmd in ("", " ", '"', "'", '""', "''", '"" arg'):
-            self.assertNotIn("arg", redact.format_process_event("os.system", (cmd,)))
+        # Empty / quote-only inputs stay empty, no crash.  Use a sentinel
+        # that is not a substring of the mirage:args_denied marker itself
+        # (plain "arg" false-positives on that marker).
+        leak_sentinel = "ARGLEAKSENTINEL"
+        for cmd in ("", " ", '"', "'", '""', "''", f'"" {leak_sentinel}',
+                    f'" {leak_sentinel}'):
+            for fmt in (redact.format_process_event, container_runner._format_process_event):
+                self.assertNotIn(leak_sentinel, fmt("os.system", (cmd,)), (fmt, cmd))
 
     def test_quoted_spaced_path_preserved_and_glued_quote_not_split(self):
         out = redact.format_process_event(
@@ -367,10 +372,20 @@ class C6c47b1FixRegressionTests(unittest.TestCase):
             ("_winapi.CreateProcess", (None, '"C:\\Program Files\\git.exe" --version')),
             ("os.system", (b"git status",)),
             ("os.system", (123,)),
+            # Dangerous-argument neighbours / argv0 mismatch must carry the
+            # same mirage:args_denied marker in the container mirror.
+            ("os.system", ("git -c core.sshCommand=evil clone x",)),
+            ("subprocess.Popen", ("/bin/echo", ["git", "status"])),
+            ("subprocess.Popen", ("git", ["git", "-c", "core.sshCommand=evil", "clone"])),
+            ("os.spawn", (0, "/usr/bin/git", ["git", "status"])),
+            ("os.system", ('"" arg',)),
         ]
         for event, args in cases:
             self.assertEqual(container_runner._format_process_event(event, args),
                              redact.format_process_event(event, args), (event, args))
+        self.assertIn("mirage:args_denied:git_config",
+                      container_runner._format_process_event(
+                          "os.system", ("git -c core.sshCommand=evil clone x",)))
 
 
 class UntrustedBoundaryEnforcementTests(unittest.TestCase):

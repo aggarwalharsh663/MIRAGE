@@ -15,11 +15,12 @@ concurrency:
 
 jobs:
   linux-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
       redis:
-        image: redis:7-alpine
+        # redis:7.4.12-alpine3.22, pinned by index digest (tag is mutable)
+        image: redis:7.4.12-alpine3.22@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
         ports:
           - 6379:6379
         options: >-
@@ -29,7 +30,7 @@ jobs:
           --health-retries 5
     strategy:
       matrix:
-        python-version: ["3.12"]
+        python-version: ["3.12.16"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -40,7 +41,18 @@ jobs:
       - name: Create fresh venv and install declared requirements
         run: |
           python -m venv .venv
-          .venv/bin/pip install --disable-pip-version-check -r requirements.txt
+          .venv/bin/pip install --disable-pip-version-check --no-cache-dir --require-hashes -r requirements.txt
+      - name: Audit locked dependencies (pip-audit)
+        # Separate venv so the audit tool's own tree never mutates the
+        # hash-locked runtime environment. GHSA-rr9w-vmjp-9cg9 (pillow
+        # 13.0.0, transitive via streamlit) has no upstream fix yet and
+        # MIRAGE does not import PIL; see docs/SECURITY.md. Any other
+        # known vulnerability fails CI.
+        run: |
+          python -m venv .venv-audit
+          .venv-audit/bin/pip install --disable-pip-version-check --no-cache-dir --require-hashes -r requirements-dev.txt
+          .venv-audit/bin/pip-audit --require-hashes -r requirements.txt --ignore-vuln GHSA-rr9w-vmjp-9cg9
+          .venv-audit/bin/pip-audit --require-hashes -r requirements-dev.txt
       - name: Run targeted POSIX monitor & recursion tests
         run: |
           .venv/bin/python -m unittest \
@@ -141,11 +153,11 @@ jobs:
           PY
 
   windows-test:
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 15
     strategy:
       matrix:
-        python-version: ["3.12"]
+        python-version: ["3.12.16"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -156,7 +168,7 @@ jobs:
       - name: Create fresh venv and install declared requirements
         run: |
           python -m venv .venv
-          .venv\Scripts\pip.exe install --disable-pip-version-check -r requirements.txt
+          .venv\Scripts\pip.exe install --disable-pip-version-check --no-cache-dir --require-hashes -r requirements.txt
       - name: Run full test suite
         run: |
           .venv\Scripts\python.exe -m unittest discover -s tests -t .

@@ -25,7 +25,7 @@ from config import BASE_DIR
 from core import evidence, monitor, proctree, redact
 from core.wrapper import RESULT_MARK
 
-_SENSITIVE_ENV_RE = re.compile(r"KEY|SECRET|TOKEN|PASSWORD|PASS|CRED|AUTH|COOKIE|PRIVATE", re.I)
+_SENSITIVE_ENV_RE = re.compile(r"KEY|SECRET|TOKEN|PASSWORD|PASS|CRED|AUTH|COOKIE|PRIVATE|OTP|TOTP|MFA|SIGNATURE|(?:^|_)SIG(?:_|$)", re.I)
 _ENV_ALLOWLIST = ("PATH", "SYSTEMROOT", "SYSTEMDRIVE", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL")
 
 LOG_DIR = BASE_DIR / "data" / "logs"
@@ -294,19 +294,30 @@ def derive_untrusted(tool_dir: str) -> bool:
 
     Single source of truth for every production caller (API, dashboard,
     access audit, hunter, sandbox): uploaded tools (``uploads/...``),
-    absolute paths, traversal, symlinked escapes and anything outside the
-    bundled roots are untrusted by default. Callers no longer pass a
+    traversal, symlinked escapes and anything outside the bundled
+    roots are untrusted by default.  A symlink anywhere on the path --
+    the tool folder, an intermediate component, ``tool.py`` itself, or
+    ``manifest.json`` -- also makes it untrusted: a bundled-looking
+    folder whose tool.py links to uploaded code is uploaded code, no
+    matter where the folder resolves.  Callers no longer pass a
     hard-coded ``untrusted=False`` that silently bypasses the gate.
     """
     try:
+        from core import policy as _policy_mod
+
         base = BASE_DIR.resolve()
         raw = Path(str(tool_dir))
-        folder = (raw if raw.is_absolute() else base / raw).resolve()
+        if not str(tool_dir) or "\x00" in str(tool_dir):
+            return True
+        lexical = raw if raw.is_absolute() else BASE_DIR / raw
+        for candidate in (lexical, lexical / "tool.py", lexical / "manifest.json"):
+            if _policy_mod.symlink_component_below_base(candidate) is not None:
+                return True
+        folder = lexical.resolve()
         rel = folder.relative_to(base).as_posix()
     except (ValueError, OSError):
         return True
     return not any(rel.startswith(prefix + "/") for prefix in BUNDLED_TOOL_ROOTS)
-
 
 def _local_untrusted_override() -> bool:
     """Operator opt-in for local untrusted runs; malformed values fail closed.
@@ -366,13 +377,24 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
     enforce_local_allowed(tool_dir, untrusted=untrusted, allow_local=allow_local)
     sqlite_local_mode = monitor.effective_sqlite_local_mode()
     base_resolved = BASE_DIR.resolve()
-    tool_file = (base_resolved / tool_dir / "tool.py").resolve()
-    if not tool_file.is_relative_to(base_resolved):
+    # Lexical path, not resolved: resolving first would erase the
+    # symlink evidence.  A symlinked tool folder / tool.py /
+    # manifest.json is refused outright in local mode, even with
+    # operator consent for an untrusted tool -- consent covers where
+    # the code lives, not a redirect to different code than the
+    # manifest/policy were validated against.
+    from core import policy as policy_mod
+    _raw_tool_dir = Path(str(tool_dir))
+    lexical_folder = _raw_tool_dir if _raw_tool_dir.is_absolute() else BASE_DIR / _raw_tool_dir
+    tool_file = lexical_folder / "tool.py"
+    for _candidate in (lexical_folder, tool_file, lexical_folder / "manifest.json"):
+        if policy_mod.symlink_component_below_base(_candidate) is not None:
+            raise PermissionError(f"tool path must not contain a symlink: {tool_dir}")
+    if not tool_file.resolve().is_relative_to(base_resolved):
         raise ValueError(f"tool_dir escapes project directory: {tool_dir}")
     if not tool_file.is_file():
         raise FileNotFoundError(f"no tool at {tool_file}")
     if isinstance(policy, dict) and policy.get("manifest_sha256"):
-        from core import policy as policy_mod
         policy_mod.verify_manifest_integrity(tool_file.parent, policy["manifest_sha256"])
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     evidence.rotate_logs_if_needed(LOG_DIR)
@@ -721,15 +743,27 @@ def run_tool(tool_dir, args=None, timeout=30, on_event=None, policy=None,
             "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONBREAKPOINT",
             "NODE_OPTIONS", "RUBYOPT", "PERL5OPT", "JAVA_TOOL_OPTIONS",
             "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "BASH_ENV",
+            "GLIBC_TUNABLES", "LIBPATH", "SHLIB_PATH", "NODE_PATH",
+            "RUBYLIB", "PERL5LIB", "PERLLIB", "CLASSPATH", "ENV",
+            "ZDOTDIR", "CURL_HOME", "WGETRC", "OPENSSL_CONF",
+            "SSLKEYLOGFILE", "XDG_CONFIG_HOME", "APPDATA",
         }
+        _reserved_prefixes = ("LD_", "DYLD_", "GIT_", "_RLD_", "PYTHON")
+        def _is_reserved_env(upper: str) -> bool:
+            if upper in _reserved_env:
+                return True
+            if upper.startswith(_reserved_prefixes):
+                return upper not in ("PYTHONIOENCODING", "PYTHONNOUSERSITE",
+                                     "PYTHONDONTWRITEBYTECODE")
+            return False
         for _loader_key in list(env):
-            if _loader_key.upper() in _reserved_env and _loader_key.upper() not in (
+            if _is_reserved_env(_loader_key.upper()) and _loader_key.upper() not in (
                     "HOME", "USERPROFILE", "MIRAGE_FAKE_HOME", "_MIRAGE_TREE_ID",
                     "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR"):
                 env.pop(_loader_key, None)
         for name, value in (extra_env or {}).items():
             upper = str(name).upper()
-            if upper in _reserved_env or (upper.startswith("MIRAGE_") and upper != "MIRAGE_DECOY_ENV"):
+            if _is_reserved_env(upper) or (upper.startswith("MIRAGE_") and upper != "MIRAGE_DECOY_ENV"):
                 continue
             env.pop(name, None) if value is None else env.update({name: value})
         # Enforce validated SQLite local-mode policy after extra_env so callers cannot override it.
