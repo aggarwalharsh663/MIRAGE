@@ -308,7 +308,7 @@ class ContainerRunnerArgvTrustTests(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError, msg=repr(bad_argv)):
                     container_runner._validate_argv(bad_argv)
-        base = {"MIRAGE_RUN_INDEX": "1", "MIRAGE_FAKE_HOME": "/home/mirage",
+        base = {"MIRAGE_RUN_INDEX": "1", "MIRAGE_FAKE_HOME": os.path.abspath("/home/mirage"),
                 "MIRAGE_EXFIL_URL": "http://mock-server:9999",
                 "MIRAGE_DECOY_FILES": '[".env"]', "MIRAGE_DECOY_ENV": '["FAKE_KEY"]'}
         self.assertEqual(container_runner._validate_runner_env(base)[0], 1)

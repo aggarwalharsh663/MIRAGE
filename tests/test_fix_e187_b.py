@@ -334,7 +334,10 @@ class MockServerTest(unittest.TestCase):
     def test_symlinked_log_not_followed(self):
         target = self.log.parent / "target.log"
         target.write_text("keep", encoding="utf-8")
-        self.log.symlink_to(target)
+        try:
+            self.log.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
         self.assertEqual(self._raw(b"GET /x HTTP/1.1\r\nHost: a\r\n\r\n"), 200)
         self.assertEqual(target.read_text(encoding="utf-8"), "keep")
 
@@ -403,7 +406,10 @@ class DbAadAndKeyTest(unittest.TestCase):
         wal.unlink(missing_ok=True)
         target = self.db_path.parent / "elsewhere"
         target.write_text("keep")
-        wal.symlink_to(target)
+        try:
+            wal.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
         with self.assertRaises(db.DatabaseCryptoError):
             with db.connect():
                 pass

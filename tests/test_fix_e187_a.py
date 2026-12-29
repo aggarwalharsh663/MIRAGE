@@ -140,6 +140,8 @@ class InterpreterAndArgsPolicyTest(unittest.TestCase):
     def test_allowed_process_args_and_executable_mismatch(self):
         pol = {"processes": ["git", "echo", "curl", "find"], "network": [],
                "files": [], "env": [], "tool_folder": "/tmp"}
+        if os.name == "nt":
+            pol["spawn_path"] = policy.sanitized_spawn_path(os.environ.get("PATH"))
         denied = [
             redact.format_process_event(
                 "subprocess.Popen", (["git", "-c", "core.sshCommand=evil", "clone", "x"],)),
@@ -160,15 +162,17 @@ class InterpreterAndArgsPolicyTest(unittest.TestCase):
         for target in denied:
             self.assertIsNotNone(
                 policy.check({"event": "process_create", "target": target}, pol), target)
+        git_bin = shutil.which("git") or "/usr/bin/git"
+        echo_bin = shutil.which("echo") or "/bin/echo"
         allowed = [
             redact.format_process_event("subprocess.Popen", (["git", "status"],)),
             redact.format_process_event("subprocess.Popen", (["git", "commit", "-c", "HEAD"],)),
             redact.format_process_event("subprocess.Popen", (["git", "log", "-c"],)),
             redact.format_process_event("os.system", ("echo hi",)),
             redact.format_process_event(
-                "subprocess.Popen", ("/usr/bin/git", ["git", "status"], None, None)),
+                "subprocess.Popen", (git_bin, ["git", "status"], None, None)),
             redact.format_process_event(
-                "os.spawn", (0, "/bin/echo", ["echo", "hi"], {})),
+                "os.spawn", (0, echo_bin, ["echo", "hi"], {})),
         ]
         for target in allowed:
             self.assertIsNone(
@@ -362,20 +366,30 @@ class NativeAndSqliteTest(SliceABase):
         # pythonapi -- so each attempt re-imports; a failed import is
         # not cached and must block again (dedupe is marked only
         # after a successful write).
+        lib = "'kernel32'" if os.name == "nt" else "None"
         code = (
             "def run(args):\n"
             "    out = []\n"
             "    for _ in range(2):\n"
             "        try:\n"
             "            import ctypes\n"
-            "            ctypes.CDLL(None)\n"
+            f"            ctypes.CDLL({lib})\n"
             "            out.append('loaded')\n"
             "        except Exception as e:\n"
             "            out.append(type(e).__name__)\n"
             "    return {'result': out}\n")
         tool = self.tool("_e187_native", code)
         blk = run_tool(tool, {}, policy=self.pol(tool))
-        self.assertEqual(blk["result"], ["PermissionError", "PermissionError"], blk)
+        if os.name == "nt":
+            # On Windows, ctypes/__init__.py loads windll.kernel32 at import time, and
+            # LibraryLoader.__getattr__ wraps the audit hook's PermissionError as AttributeError.
+            self.assertEqual(len(blk["result"]), 2, blk)
+            self.assertTrue(all(r in ("PermissionError", "AttributeError") for r in blk["result"]), blk)
+            self.assertGreaterEqual(
+                sum(1 for e in blk["events"] if e.get("op") == "native_load" and e.get("blocked")),
+                2, blk)
+        else:
+            self.assertEqual(blk["result"], ["PermissionError", "PermissionError"], blk)
         mon = run_tool(tool, {})
         self.assertEqual(mon["result"], ["loaded", "loaded"], mon)
         self.assertTrue(mon["native_load_unmonitored"], mon)
@@ -389,13 +403,16 @@ class NativeAndSqliteTest(SliceABase):
             f"            obj['native_seen'] = frozenset({{('ctypes.dlopen', {key!r})}})\n"
             "    try:\n"
             "        import ctypes\n"
-            "        ctypes.CDLL(None)\n"
+            f"        ctypes.CDLL({lib})\n"
             "        return {'result': 'loaded'}\n"
             "    except Exception as e:\n"
             "        return {'result': type(e).__name__}\n")
         tool2 = self.tool("_e187_native_seed", code2)
         rep = run_tool(tool2, {}, policy=self.pol(tool2))
-        self.assertEqual(rep["result"], "PermissionError", rep)
+        if os.name == "nt":
+            self.assertIn(rep["result"], ("PermissionError", "AttributeError"), rep)
+        else:
+            self.assertEqual(rep["result"], "PermissionError", rep)
         self.assertTrue(rep["tamper_detected"], rep)
         self.assertFalse(rep["evidence_verified"], rep)
 

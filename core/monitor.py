@@ -984,10 +984,22 @@ def install(log_path, decoy_paths, allow=None, decoy_env=(), event_sink=None, se
                 write("socket_connect", repr((str(host), 0)), op="dns")
         elif event in PROCESS_EVENTS:
             spawn_extra = {}
+            sid = None
             if event not in ("os.fork", "os.forkpty"):
                 sid = getattr(_spawn_ctx, "spawn_id", None)
                 if sid:
                     spawn_extra["spawn_id"] = sid
+            # CPython 3.14 on Windows emits a sentinel _winapi.CreateProcess(None, '\x01', None)
+            # inside an already-authorized subprocess.Popen call. Skip only that exact sentinel
+            # when a wrapped spawn_id is active; direct calls and real command lines stay enforced.
+            if (
+                event == "_winapi.CreateProcess"
+                and sid
+                and len(args) >= 2
+                and args[0] is None
+                and args[1] == "\x01"
+            ):
+                return
             write("process_create", _format_process_event_fn(event, args), **spawn_extra)
             # Spawn environment: Popen/posix_spawn are sanitized by the
             # wrappers below, but os.exec/os.spawn/os.system bypass
